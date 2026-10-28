@@ -57,7 +57,7 @@ Prioridade: evento > notificação > tela cheia (`Hidden`) > aberta (`open`) > m
 
 Com a ilha aberta (`Mode::is_panel`), botões redondos ficam fora dela (`nav_layer`): calendário e Claude à esquerda, mixer à direita, ♪ (player) embaixo quando há mídia. A região de input aberta (`input_zone`) é um retângulo que cobre a ilha, os botões e o vão até eles, para o cursor não sair da superfície no caminho. O cabeçalho das páginas só tem hora, data e bateria. Ao trocar de página, a região de input vira a união da página antiga com a nova (o cursor fica onde estava o botão clicado, ex. o ♪ abaixo do mixer, que é mais alto que o player).
 
-O botão do dispositivo (player e mixer) abre um menu suspenso por cima da página (`with_output_menu`): uma camada transparente que fecha ao clicar fora + o menu ancorado no botão. Escolher uma saída faz `pactl set-default-sink`.
+O botão do dispositivo (player e mixer) abre um menu suspenso (`menu_layer`), uma camada própria no fim do `Stack` em coordenadas da superfície (`menu_origin`): mudar a estrutura da página para encaixar o menu fazia o iced recriar o estado dela e a ilha engasgava. No player o menu abre para baixo, saindo da ilha (a região de mouse inclui o menu, `update_menu_zone`), e tem um atalho "Mixer de volume"; no mixer abre abaixo do botão no topo. Uma camada transparente por baixo fecha ao clicar fora. Escolher uma saída faz `pactl set-default-sink`.
 
 ## Renderização (`view_window`)
 

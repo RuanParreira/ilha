@@ -40,7 +40,7 @@ use crate::volume::{self, AppStream, AppVolume, Volume};
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
 /// superfície a cada quadro fazia o conteúdo tremer.
 const SURFACE_W: u32 = 700;
-const SURFACE_H: u32 = 390;
+const SURFACE_H: u32 = 430;
 /// Altura da linha de cards "Hoje" / "Agora" (iguais lado a lado).
 const TOP_CARDS_HEIGHT: f32 = 96.0;
 /// Botões redondos de navegação fora da ilha: lado, vão até a ilha e a
@@ -65,7 +65,14 @@ const DAY_CELL: f32 = 26.0;
 const PLAYER_ART: f32 = 148.0;
 const PLAYER_ART_RADIUS: f32 = 28.0;
 /// Largura do menu de saídas de áudio.
-const OUTPUT_MENU_WIDTH: f32 = 340.0;
+const OUTPUT_MENU_WIDTH: f32 = 260.0;
+/// Recuo do conteúdo das páginas até a borda da ilha (16 + 4).
+const PAGE_INSET: f32 = 20.0;
+/// No player, o menu começa este tanto acima da borda de baixo da ilha
+/// (logo abaixo do botão do dispositivo).
+const PLAYER_MENU_LIFT: f32 = 6.0;
+/// No mixer, topo do menu (logo abaixo do botão do dispositivo).
+const MIXER_MENU_TOP: f32 = 88.0;
 /// Largura máxima do botão da saída de áudio (o nome é cortado com "…").
 const OUTPUT_CHIP_MAX: f32 = 220.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
@@ -481,6 +488,16 @@ impl Ilha {
             }
             None => volume::set(percent),
         }
+    }
+
+    /// No player o menu sai da ilha: a região de mouse inclui o menu aberto.
+    fn update_menu_zone(&self) -> Task<Message> {
+        let mut zone = input_zone(self.shown);
+        if self.output_menu {
+            let items = self.volume.as_ref().map_or(0, |v| v.outputs.len()) + 1;
+            zone.push(menu_rect(self.shown, items));
+        }
+        set_input_zone(self.surface, Some(bounding_box(zone.into_iter())))
     }
 
     /// Fecha a ilha aberta e devolve o foco do teclado (desligar e religar a
@@ -1095,19 +1112,51 @@ impl Ilha {
         let Some(volume) = &self.volume else {
             return widget::Space::new().into();
         };
-        let items = volume
+        let mut items = volume
             .outputs
             .iter()
-            .map(|o| output_button(&o.description, o.name.clone(), o.name == volume.sink, alpha))
+            .map(|o| {
+                menu_item(
+                    o.name == volume.sink,
+                    None,
+                    &o.description,
+                    Message::SelectOutput(o.name.clone()),
+                    alpha,
+                )
+            })
             .collect::<Vec<_>>();
-        container(widget::column::with_children(items).spacing(2))
+        // No player, um atalho para o mixer (como no Vorssaint).
+        if self.shown == Mode::Expanded {
+            items.push(
+                container(widget::Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fixed(1.0))
+                    .class(cosmic::theme::Container::custom(move |_| {
+                        container::Style {
+                            background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into()),
+                            ..Default::default()
+                        }
+                    }))
+                    .apply(container)
+                    .padding([4, 8])
+                    .into(),
+            );
+            items.push(menu_item(
+                false,
+                Some("audio-volume-high-symbolic"),
+                "Mixer de volume",
+                Message::ShowPage(Page::Mixer),
+                alpha,
+            ));
+        }
+        container(widget::column::with_children(items).spacing(1))
             .width(Length::Fixed(OUTPUT_MENU_WIDTH))
-            .padding(6)
+            .padding(5)
             .class(cosmic::theme::Container::custom(move |_| {
                 container::Style {
-                    background: Some(Color::from_rgba(0.11, 0.11, 0.12, alpha).into()),
+                    background: Some(Color::from_rgba(0.13, 0.13, 0.14, 0.98 * alpha).into()),
                     border: Border {
-                        radius: 12.0.into(),
+                        radius: 10.0.into(),
                         width: 1.0,
                         color: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
                     },
@@ -1258,32 +1307,24 @@ impl Ilha {
     /// Conteúdo de `mode` centralizado no topo, no tamanho final do modo
     /// (o texto não se reorganiza enquanto o fundo anima), com opacidade
     /// `alpha`.
-    /// Página com o menu de saídas por cima, ancorado no botão do dispositivo
-    /// (no player fica embaixo à direita, abre para cima; no mixer fica no
-    /// topo à esquerda, abre para baixo). Clicar fora fecha.
-    fn with_output_menu<'a>(
-        &'a self,
-        page: Element<'a, Message>,
-        mode: Mode,
-        alpha: f32,
-    ) -> Element<'a, Message> {
+    /// Menu de saídas como camada própria, em coordenadas da superfície: não
+    /// muda a estrutura da página (mudar fazia o iced recriar o estado dela e
+    /// a ilha "engasgava"). No player abre para baixo do botão do dispositivo,
+    /// saindo da ilha; no mixer, para baixo do botão no topo. Por baixo, uma
+    /// camada transparente fecha o menu ao clicar fora dele.
+    fn menu_layer(&self, alpha: f32) -> Element<'_, Message> {
+        let (left, top) = menu_origin(self.shown);
         let menu = container(self.view_output_menu(alpha))
+            .padding([top as u16, 0, 0, left as u16])
             .width(Length::Fill)
             .height(Length::Fill);
-        let menu = match mode {
-            Mode::Expanded => menu
-                .align_x(Alignment::End)
-                .align_y(Alignment::End)
-                .padding([0, 4, 46, 0]),
-            _ => menu.padding([84, 0, 0, 4]),
-        };
         let dismiss = mouse_area(
             widget::Space::new()
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
         .on_press(Message::CloseOutputMenu);
-        Stack::with_children(vec![page, dismiss.into(), menu.into()])
+        Stack::with_children(vec![dismiss.into(), menu.into()])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -1295,12 +1336,7 @@ impl Ilha {
             a: alpha,
             ..Color::WHITE
         };
-        let page = self.view_content(mode, alpha);
-        let page = match (self.output_menu && mode == self.shown, mode) {
-            (true, Mode::Expanded | Mode::Mixer) => self.with_output_menu(page, mode, alpha),
-            _ => page,
-        };
-        let content = container(page)
+        let content = container(self.view_content(mode, alpha))
             .width(Length::Fixed(mw))
             .height(Length::Fixed(mh))
             .padding([0, 16])
@@ -1629,42 +1665,44 @@ fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
         .into()
 }
 
-/// Uma saída de áudio no menu; a atual tem um ✓.
-fn output_button(
-    description: &str,
-    name: String,
-    current: bool,
+/// Item do menu suspenso: ✓ (ou ícone) à esquerda e o texto.
+fn menu_item(
+    checked: bool,
+    icon_name: Option<&'static str>,
+    label: &str,
+    on_press: Message,
     alpha: f32,
 ) -> Element<'static, Message> {
-    let mut row = widget::row::with_capacity(2)
-        .push(
-            text::body(description.to_owned())
-                .width(Length::Fill)
-                .ellipsize(ONE_LINE),
-        )
-        .align_y(Alignment::Center);
-    if current {
-        row = row.push(faded_icon("object-select-symbolic", 16, alpha));
-    }
+    let lead: Element<'static, Message> = match (checked, icon_name) {
+        (true, _) => faded_icon("object-select-symbolic", 12, alpha).into(),
+        (false, Some(name)) => faded_icon(name, 12, alpha).into(),
+        (false, None) => widget::Space::new().width(Length::Fixed(12.0)).into(),
+    };
+    let row = widget::row::with_children(vec![
+        lead,
+        text::body(label.to_owned())
+            .size(12)
+            .width(Length::Fill)
+            .ellipsize(ONE_LINE)
+            .into(),
+    ])
+    .spacing(8)
+    .align_y(Alignment::Center);
     let style = move |highlighted: bool| button::Style {
         text_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        icon_color: Some(Color {
             a: alpha,
             ..Color::WHITE
         }),
         background: Some(
             Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.12 } else { 0.0 } * alpha).into(),
         ),
-        border_radius: 10.0.into(),
+        border_radius: 6.0.into(),
         ..Default::default()
     };
     button::custom(row)
         .width(Length::Fill)
-        .padding([8, 12])
-        .on_press(Message::SelectOutput(name))
+        .padding([5, 8])
+        .on_press(on_press)
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| style(false)),
             disabled: Box::new(move |_| style(false)),
@@ -1672,6 +1710,34 @@ fn output_button(
             pressed: Box::new(move |_, _| style(true)),
         })
         .into()
+}
+
+/// Canto de cima à esquerda do menu de saídas, em coordenadas da superfície,
+/// logo abaixo do botão do dispositivo de cada página.
+fn menu_origin(mode: Mode) -> (f32, f32) {
+    let (w, h) = mode.size();
+    let island_left = (SURFACE_W as f32 - w) / 2.0;
+    match mode {
+        // Botão no canto de baixo à direita: menu alinhado pela direita.
+        Mode::Expanded => (
+            island_left + w - PAGE_INSET - OUTPUT_MENU_WIDTH,
+            h - PLAYER_MENU_LIFT,
+        ),
+        // Botão no topo à esquerda.
+        _ => (island_left + PAGE_INSET, MIXER_MENU_TOP),
+    }
+}
+
+/// Retângulo do menu de saídas aberto (para a região de mouse).
+fn menu_rect(mode: Mode, items: usize) -> Rectangle {
+    let (x, y) = menu_origin(mode);
+    Rectangle {
+        x,
+        y,
+        width: OUTPUT_MENU_WIDTH,
+        // ~31 px por item + separador + bordas.
+        height: items as f32 * 31.0 + 24.0,
+    }
 }
 
 /// Botão redondo preto fora da ilha; o da página atual tem contorno branco.
@@ -2259,11 +2325,11 @@ impl Application for Ilha {
             }
             Message::ToggleOutputMenu => {
                 self.output_menu = !self.output_menu;
-                Task::none()
+                self.update_menu_zone()
             }
             Message::CloseOutputMenu => {
                 self.output_menu = false;
-                Task::none()
+                self.update_menu_zone()
             }
             Message::Seek(frac) => {
                 self.seek_drag = Some(frac);
@@ -2396,6 +2462,9 @@ impl Application for Ilha {
         layers.push(self.content_layer(self.shown, alpha));
         if self.shown.is_panel() {
             layers.push(self.nav_layer(alpha));
+        }
+        if self.output_menu && matches!(self.shown, Mode::Expanded | Mode::Mixer) {
+            layers.push(self.menu_layer(alpha));
         }
 
         let layers = Stack::with_children(layers)
