@@ -9,6 +9,9 @@ description = "Uma ilha dinâmica para o COSMIC desktop"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures = "0.3"
+notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "time"] }
 tracing = "0.1"

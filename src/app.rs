@@ -24,6 +24,7 @@ use futures::SinkExt;
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::calendar;
+use crate::claude::{self, ClaudeStats, fmt_tokens};
 use crate::fullscreen;
 use crate::media::{self, Command, Media};
 use crate::notifications::{self, Notification};
@@ -35,6 +36,8 @@ use crate::volume::{self, Volume};
 /// superfície a cada quadro fazia o conteúdo tremer.
 const SURFACE_W: u32 = 480;
 const SURFACE_H: u32 = 324;
+/// Laranja do Claude, para o indicador de atividade.
+const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Lado do círculo de cada dia no calendário.
 const DAY_CELL: f32 = 26.0;
 /// Lado da capa do álbum na ilha expandida.
@@ -74,6 +77,8 @@ enum Mode {
     Expanded,
     /// Mouse sobre a ilha sem mídia, ou na página do calendário.
     Calendar,
+    /// Página de consumo do Claude Code.
+    Claude,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -89,6 +94,7 @@ impl Mode {
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (420.0, 176.0),
             Mode::Calendar => (420.0, 308.0),
+            Mode::Claude => (420.0, 216.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -99,6 +105,7 @@ impl Mode {
 pub enum Page {
     Player,
     Calendar,
+    Claude,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +155,8 @@ struct Ilha {
     hovered: bool,
     /// Página da ilha expandida quando há mídia.
     page: Page,
+    /// Consumo do Claude Code; `None` até a primeira leitura (ou sem logs).
+    claude: Option<ClaudeStats>,
     /// Mês exibido no calendário, relativo ao atual.
     month_offset: i32,
     /// Fila de notificações; a da frente é a exibida.
@@ -178,6 +187,7 @@ pub enum Message {
     ArtLoaded(PathBuf, Option<image::Handle>),
     Position(Option<Duration>),
     BatteryChanged(Battery),
+    ClaudeChanged(ClaudeStats),
     ShowPage(Page),
     ShiftMonth(i32),
     NotificationClicked,
@@ -212,10 +222,10 @@ impl Ilha {
         } else if self.fullscreen {
             Mode::Hidden
         } else if self.hovered {
-            if self.media.is_some() && self.page == Page::Player {
-                Mode::Expanded
-            } else {
-                Mode::Calendar
+            match self.page {
+                Page::Player if self.media.is_some() => Mode::Expanded,
+                Page::Claude if self.claude.is_some() => Mode::Claude,
+                _ => Mode::Calendar,
             }
         } else {
             self.resting_mode()
@@ -231,7 +241,12 @@ impl Ilha {
         // Abrir/fechar com o mouse responde com a mola rápida; trocas
         // sozinhas (mídia começou, aviso, tela cheia) com a suave.
         // Notificação "salta" como resposta a algo que chegou; mesma mola.
-        let snappy = |m: Mode| matches!(m, Mode::Expanded | Mode::Calendar | Mode::Notification);
+        let snappy = |m: Mode| {
+            matches!(
+                m,
+                Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Notification
+            )
+        };
         let motion = if snappy(mode) || snappy(self.shown) {
             Motion::SNAPPY
         } else {
@@ -240,7 +255,7 @@ impl Ilha {
         // Troca de página com a ilha aberta (player ↔ calendário): sem
         // crossfade. O botão clicado fica sob o cursor, ainda "aceso", e
         // aparecia sobreposto à página nova enquanto a antiga sumia.
-        let page_switch = |m: Mode| matches!(m, Mode::Expanded | Mode::Calendar);
+        let page_switch = |m: Mode| matches!(m, Mode::Expanded | Mode::Calendar | Mode::Claude);
         self.leaving = if page_switch(mode) && page_switch(self.shown) {
             None
         } else {
@@ -372,15 +387,16 @@ impl Ilha {
         match mode {
             Mode::Expanded => self.view_expanded(alpha),
             Mode::Calendar => self.view_calendar(alpha),
+            Mode::Claude => self.view_claude(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
-                None => self.view_compact(),
+                None => self.view_compact(alpha),
             },
             Mode::Media => self.view_media(alpha),
-            Mode::Compact => self.view_compact(),
+            Mode::Compact => self.view_compact(alpha),
             Mode::Notification => match self.notifications.front() {
                 Some(n) => self.view_notification(n, alpha),
-                None => self.view_compact(),
+                None => self.view_compact(alpha),
             },
             Mode::Hidden => widget::Space::new().into(),
         }
@@ -442,13 +458,106 @@ impl Ilha {
         })
     }
 
-    fn view_compact(&self) -> Element<'_, Message> {
-        text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
+    fn view_compact(&self, alpha: f32) -> Element<'_, Message> {
+        let mut row = widget::row::with_capacity(2)
+            .spacing(8)
+            .align_y(Alignment::Center);
+        if let Some(badge) = self.claude_badge(alpha) {
+            row = row.push(badge);
+        }
+        row.push(text::body(format!(
+            "{}  {}",
+            date_pt_br(&self.now),
+            self.clock()
+        )))
+        .into()
+    }
+
+    /// ✳ laranja enquanto o Claude Code está trabalhando.
+    fn claude_badge(&self, alpha: f32) -> Option<Element<'static, Message>> {
+        self.claude.as_ref().filter(|c| c.active).map(|_| {
+            text::body("✳")
+                .class(cosmic::theme::Text::Color(Color {
+                    a: alpha,
+                    ..CLAUDE_ORANGE
+                }))
+                .into()
+        })
+    }
+
+    fn view_claude(&self, alpha: f32) -> Element<'_, Message> {
+        let Some(stats) = &self.claude else {
+            return self.view_calendar(alpha);
+        };
+        let today = self.now.date_naive();
+        let day = stats.day(today);
+        let week = stats.last_days(today, 7);
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+
+        let status: Element<'_, Message> = if stats.active {
+            text::caption("✳ trabalhando")
+                .class(cosmic::theme::Text::Color(Color {
+                    a: alpha,
+                    ..CLAUDE_ORANGE
+                }))
+                .into()
+        } else {
+            text::caption("parado")
+                .class(cosmic::theme::Text::Color(dim))
+                .into()
+        };
+        let title = widget::row::with_children(vec![
+            text::heading("Claude Code").width(Length::Fill).into(),
+            status,
+        ])
+        .align_y(Alignment::Center);
+
+        let stat = |label: String, value: u64| -> Element<'static, Message> {
+            widget::row::with_children(vec![
+                text::body(label)
+                    .class(cosmic::theme::Text::Color(dim))
+                    .width(Length::Fill)
+                    .ellipsize(ONE_LINE)
+                    .into(),
+                text::heading(format!("{} tokens", fmt_tokens(value))).into(),
+            ])
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let breakdown = text::caption(format!(
+            "entrada {} · saída {} · cache {} gravado, {} lido",
+            fmt_tokens(day.input),
+            fmt_tokens(day.output),
+            fmt_tokens(day.cache_write),
+            fmt_tokens(day.cache_read),
+        ))
+        .class(cosmic::theme::Text::Color(dim))
+        .ellipsize(ONE_LINE);
+
+        let mut rows = vec![
+            self.header(Page::Claude, alpha),
+            title.into(),
+            stat("Hoje".to_owned(), day.total()),
+            breakdown.into(),
+            stat("Últimos 7 dias".to_owned(), week.total()),
+        ];
+        if let Some(session) = &stats.session {
+            rows.push(stat(
+                format!("Sessão · {}", session.project),
+                session.usage.total(),
+            ));
+        }
+
+        widget::column::with_children(rows)
+            .spacing(6)
+            .padding([14, 4])
+            .into()
     }
 
     fn view_media(&self, alpha: f32) -> Element<'_, Message> {
         let Some(media) = &self.media else {
-            return self.view_compact();
+            return self.view_compact(alpha);
         };
         let art: Element<'_, Message> = match &self.art {
             Some((_, handle)) => album_art(handle, 20.0, 5.0, alpha),
@@ -532,8 +641,26 @@ impl Ilha {
         }
     }
 
-    /// Hora, data, bateria e um botão de página à direita.
-    fn header(&self, page_button: Option<Element<'static, Message>>) -> Element<'_, Message> {
+    /// Hora, data, bateria e botões para as outras páginas.
+    fn header(&self, current: Page, alpha: f32) -> Element<'_, Message> {
+        let pages = [
+            (
+                Page::Player,
+                "audio-x-generic-symbolic",
+                self.media.is_some(),
+            ),
+            (Page::Calendar, "x-office-calendar-symbolic", true),
+            (
+                Page::Claude,
+                "utilities-terminal-symbolic",
+                self.claude.is_some(),
+            ),
+        ];
+        // Sem mídia, a página "player" mostra o calendário.
+        let shown = match current {
+            Page::Player if self.media.is_none() => Page::Calendar,
+            page => page,
+        };
         let mut header = widget::row::with_children(vec![
             text::title3(self.clock()).into(),
             text::caption(date_pt_br(&self.now))
@@ -552,8 +679,10 @@ impl Ilha {
             header = header.push(icon::from_name(icon_name).size(14));
             header = header.push(text::caption(format!("{}%", b.percent)));
         }
-        if let Some(button) = page_button {
-            header = header.push(button);
+        for (page, icon_name, available) in pages {
+            if available && page != shown {
+                header = header.push(icon_button(icon_name, Message::ShowPage(page), alpha));
+            }
         }
         header.into()
     }
@@ -561,15 +690,6 @@ impl Ilha {
     fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
         let today = self.now.date_naive();
         let start = calendar::month_start(today, self.month_offset);
-
-        // Com mídia, um botão volta ao player.
-        let back = self.media.is_some().then(|| {
-            icon_button(
-                "audio-x-generic-symbolic",
-                Message::ShowPage(Page::Player),
-                alpha,
-            )
-        });
 
         let title = format!(
             "{} de {}",
@@ -597,7 +717,11 @@ impl Ilha {
                 .collect::<Vec<Element<'_, Message>>>(),
         );
 
-        let mut rows = vec![self.header(back), nav.into(), weekdays.into()];
+        let mut rows = vec![
+            self.header(Page::Calendar, alpha),
+            nav.into(),
+            weekdays.into(),
+        ];
         for week in calendar::grid(start) {
             rows.push(
                 widget::row::with_children(
@@ -618,12 +742,7 @@ impl Ilha {
     }
 
     fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
-        let calendar_button = icon_button(
-            "x-office-calendar-symbolic",
-            Message::ShowPage(Page::Calendar),
-            alpha,
-        );
-        let header = self.header(Some(calendar_button));
+        let header = self.header(Page::Player, alpha);
 
         let Some(media) = &self.media else {
             return self.view_calendar(alpha);
@@ -979,12 +1098,14 @@ impl Application for Ilha {
             event: None,
             event_seq: 0,
             hover_pending: None,
-            // Debug: `ILHA_DEBUG_EXPANDED=calendar` abre já no calendário.
+            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
                 Ok("calendar") => Page::Calendar,
+                Ok("claude") => Page::Claude,
                 _ => Page::Player,
             },
             month_offset: 0,
+            claude: None,
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,
@@ -1099,6 +1220,10 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
+            Message::ClaudeChanged(stats) => {
+                self.claude = Some(stats);
+                Task::none()
+            }
             Message::ShowPage(page) => {
                 self.page = page;
                 self.month_offset = 0;
@@ -1207,6 +1332,7 @@ impl Application for Ilha {
             Subscription::run(volume::watch).map(Message::VolumeChanged),
             Subscription::run(fullscreen::watch).map(Message::Fullscreen),
             Subscription::run(notifications::watch).map(Message::NotificationReceived),
+            Subscription::run(claude::watch).map(Message::ClaudeChanged),
             // A região de input da superfície é exatamente a ilha, então
             // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
             // do iced não detecta a saída quando o cursor deixa a superfície.)

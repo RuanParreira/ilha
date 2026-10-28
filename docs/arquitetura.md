@@ -23,6 +23,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
 | `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? |
 | `src/calendar.rs` | Grade do mês (6 semanas, domingo primeiro) e nomes em pt-BR; tem testes |
+| `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
@@ -38,6 +39,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
 | `Expanded` | cursor sobre a ilha, com mídia, página player | 420×176 |
 | `Calendar` | cursor sobre a ilha sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
+| `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
@@ -77,9 +79,10 @@ Duas molas (`Motion` em `anim.rs`):
 - **UPower**: `PropertiesChanged` no `DisplayDevice`, fallback 60 s. Se `IsPresent` for falso (desktop), a stream termina sem emitir nada.
 - **Volume**: processo filho `pactl subscribe` (reiniciado se morrer); em eventos `on sink #`/`on server`, debounce de 30 ms e leitura de `pactl get-default-sink` + `pactl list sinks` em texto com `LC_ALL=C.UTF-8` (o modo `-f json` do pactl falha com acentos). Primeiro valor é só o estado inicial; depois, mudança de sink = aviso de saída, mudança de % ou mute = aviso de volume. Sem bibliotecas nativas (evita `libpulse-dev`/`libpipewire-dev`) e sem depender de crates GPL do cosmic-settings.
 - **Notificações**: só observa; o servidor continua sendo o `cosmic-notifications` (a ilha não pode invocar ações nem fechar notificações). Clique: dispensa e abre o app com `gtk-launch <desktop-entry>` (id validado: só `[A-Za-z0-9._-]`). Ícone: `image-data` (reduzido a 96 px) > `image-path` > `app_icon` como caminho > `app_icon`/`desktop-entry` como nome de ícone. Decodificação em `spawn_blocking`. Respeita o "Não perturbe" do COSMIC lendo `~/.config/cosmic/com.system76.CosmicNotifications/v1/do_not_disturb`.
+- **Claude Code**: leitura inicial (em `spawn_blocking`) só de arquivos modificados nos últimos 8 dias; depois inotify recursivo em `~/.claude/projects`, debounce de 300 ms, lê do último offset (guarda linha incompleta; arquivo menor que o offset = recomeça). Filtro barato por substring (`"usage"`/`"cwd"`) antes do JSON. "Trabalhando" = escrita ao vivo nos últimos 20 s (a stream acorda sozinha para virar "parado"). Os logs não têm a % do limite do plano. Na ilha fechada, ✳ laranja enquanto ativo.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
 
 ## Segurança / privacidade
 
-Sem rede, sem escrita em disco, sem root. Executa só `pactl` (leitura). Lê metadados de mídia e bateria e **o conteúdo das notificações** (só para exibir; nada é guardado além da fila em memória). Único comando enviado: play/pause/próxima/anterior ao clicar.
+Sem rede, sem escrita em disco, sem root. Executa só `pactl` (leitura). Lê metadados de mídia e bateria, os contadores de tokens dos logs do Claude Code (não o texto das conversas, que é pulado pelo filtro) e **o conteúdo das notificações** (só para exibir; nada é guardado além da fila em memória). Único comando enviado: play/pause/próxima/anterior ao clicar.

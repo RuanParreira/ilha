@@ -19,6 +19,7 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
+- [x] Consumo do Claude Code (hoje, 7 dias, sessão; ✳ quando trabalhando)
 
 ## Próximas features
 
@@ -34,6 +35,11 @@
 - [ ] Decidir convivência com os balões do `cosmic-notifications` (hoje os dois aparecem)
 - [ ] Microfone/câmera em uso (indicador de privacidade)
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada
+
+### Claude Code
+- [ ] % do limite do plano / tempo até resetar (não está nos logs locais; investigar onde o Claude Code expõe)
+- [ ] Gráfico dos últimos 7 dias
+- [ ] Consumo por projeto
 
 ### Comportamento
 - [ ] Suporte a múltiplos monitores (hoje `IcedOutput::Active`)
