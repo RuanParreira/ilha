@@ -6,12 +6,12 @@ use cosmic::iced::widget::canvas::{self, Frame, Geometry, Path};
 use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
 use cosmic::{Renderer, Theme};
 
-const BARS: usize = 4;
-const BAR_WIDTH: f32 = 3.0;
-const GAP: f32 = 2.5;
+const BARS: usize = 6;
+const BAR_WIDTH: f32 = 2.0;
+const GAP: f32 = 2.0;
 /// Velocidade e fase de cada barra: ritmos diferentes parecem música.
-const SPEEDS: [f32; BARS] = [7.3, 9.1, 6.2, 8.4];
-const PHASES: [f32; BARS] = [0.0, 1.7, 3.1, 4.4];
+const SPEEDS: [f32; BARS] = [7.3, 9.1, 6.2, 8.4, 10.2, 6.9];
+const PHASES: [f32; BARS] = [0.0, 1.7, 3.1, 4.4, 2.3, 5.2];
 
 pub const WIDTH: f32 = BARS as f32 * BAR_WIDTH + (BARS - 1) as f32 * GAP;
 pub const HEIGHT: f32 = 14.0;

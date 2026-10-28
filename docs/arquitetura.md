@@ -26,7 +26,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
 | `src/alsa.rs` | Controles de hardware da placa (o mesmo do `alsamixer`) via `amixer -c N scontents`/`sset`; tem testes |
-| `src/wave.rs` | Ondinhas do modo mídia (canvas, 4 barras animadas por senoides; não seguem o som) |
+| `src/wave.rs` | Ondinhas do modo mídia (canvas, 6 barras finas de 2 px animadas por senoides; não seguem o som) |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
 
