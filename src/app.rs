@@ -61,6 +61,8 @@ const DAY_CELL: f32 = 26.0;
 /// Capa no player expandido e o raio dos cantos dela.
 const PLAYER_ART: f32 = 148.0;
 const PLAYER_ART_RADIUS: f32 = 28.0;
+/// Largura do menu de saídas de áudio.
+const OUTPUT_MENU_WIDTH: f32 = 340.0;
 /// Largura máxima do botão da saída de áudio (o nome é cortado com "…").
 const OUTPUT_CHIP_MAX: f32 = 220.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
@@ -100,8 +102,6 @@ enum Mode {
     Calendar,
     /// Página de consumo do Claude Code.
     Claude,
-    /// Escolha da saída de áudio.
-    Output,
     /// Mixer de volume.
     Mixer,
     /// Notificação do sistema (a primeira da fila).
@@ -115,14 +115,14 @@ impl Mode {
     fn is_panel(self) -> bool {
         matches!(
             self,
-            Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Output | Mode::Mixer
+            Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Mixer
         )
     }
 
     /// Página correspondente, para destacar o botão lateral dela.
     fn page(self) -> Option<Page> {
         match self {
-            Mode::Expanded | Mode::Output => Some(Page::Player),
+            Mode::Expanded => Some(Page::Player),
             Mode::Calendar => Some(Page::Calendar),
             Mode::Claude => Some(Page::Claude),
             Mode::Mixer => Some(Page::Mixer),
@@ -139,7 +139,6 @@ impl Mode {
             Mode::Expanded => (544.0, 262.0),
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
-            Mode::Output => (440.0, 236.0),
             Mode::Mixer => (544.0, 326.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
@@ -163,8 +162,6 @@ pub enum Page {
     Player,
     Calendar,
     Claude,
-    /// Lista de saídas de áudio (aberta pelo botão do player).
-    Output,
     /// Mixer: volume geral e por app.
     Mixer,
 }
@@ -220,6 +217,10 @@ struct Ilha {
     seek_drag: Option<f32>,
     /// Slider do mixer sendo arrastado e seu valor.
     mixer_drag: Option<(MixerTarget, u8)>,
+    /// Menu suspenso das saídas de áudio aberto.
+    output_menu: bool,
+    /// Debug: abre o menu de saídas na primeira vez que o player/mixer aparecer.
+    debug_menu: bool,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
     position: Option<Duration>,
     /// Capa já recortada, e o arquivo de onde veio.
@@ -275,6 +276,8 @@ pub enum Message {
     Seek(f32),
     SeekReleased,
     SelectOutput(String),
+    ToggleOutputMenu,
+    CloseOutputMenu,
     MixerVolume(MixerTarget, u8),
     MixerReleased,
     ToggleMute(MixerTarget),
@@ -319,7 +322,6 @@ impl Ilha {
             match self.page {
                 Page::Player if self.media.is_some() => Mode::Expanded,
                 Page::Claude if self.claude.is_some() => Mode::Claude,
-                Page::Output if self.volume.is_some() => Mode::Output,
                 Page::Mixer if self.volume.is_some() => Mode::Mixer,
                 _ => Mode::Calendar,
             }
@@ -352,11 +354,27 @@ impl Ilha {
         } else {
             Some(self.shown)
         };
+        // Trocando de página com a ilha aberta, a região de mouse cobre a
+        // página antiga e a nova: o cursor fica onde estava o botão clicado
+        // (ex.: o ♪ embaixo do mixer, mais alto que o player) e não pode
+        // "sair" da ilha só porque ela encolheu.
+        let zone = if self.shown.is_panel() && mode.is_panel() {
+            bounding_box(input_zone(self.shown).into_iter().chain(input_zone(mode)))
+        } else {
+            input_zone(mode)
+        };
+        // O menu de saídas pertence à página onde foi aberto.
+        if self.shown.is_panel() {
+            self.output_menu = false;
+        }
+        if self.debug_menu && matches!(mode, Mode::Expanded | Mode::Mixer) {
+            self.debug_menu = false;
+            self.output_menu = true;
+        }
         self.shown = mode;
         self.anim.set_target(mode.size(), motion);
         self.anim.restart_fade();
-        // Escondida, não recebe mouse nenhum (lista vazia = sem região de input).
-        set_input_zone(self.surface, Some(input_zone(mode)))
+        set_input_zone(self.surface, Some(zone))
     }
 
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
@@ -517,7 +535,6 @@ impl Ilha {
             Mode::Expanded => self.view_expanded(alpha),
             Mode::Calendar => self.view_calendar(alpha),
             Mode::Claude => self.view_claude(alpha),
-            Mode::Output => self.view_outputs(alpha),
             Mode::Mixer => self.view_mixer(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
@@ -1054,22 +1071,30 @@ impl Ilha {
             .into()
     }
 
-    fn view_outputs(&self, alpha: f32) -> Element<'_, Message> {
+    /// Menu suspenso das saídas de áudio, aberto pelo botão do dispositivo.
+    fn view_output_menu(&self, alpha: f32) -> Element<'_, Message> {
         let Some(volume) = &self.volume else {
-            return self.view_calendar(alpha);
+            return widget::Space::new().into();
         };
-        let mut rows = vec![self.header(alpha), text::heading("Saída de áudio").into()];
-        for output in &volume.outputs {
-            rows.push(output_button(
-                &output.description,
-                output.name.clone(),
-                output.name == volume.sink,
-                alpha,
-            ));
-        }
-        widget::column::with_children(rows)
-            .spacing(6)
-            .padding([14, 4])
+        let items = volume
+            .outputs
+            .iter()
+            .map(|o| output_button(&o.description, o.name.clone(), o.name == volume.sink, alpha))
+            .collect::<Vec<_>>();
+        container(widget::column::with_children(items).spacing(2))
+            .width(Length::Fixed(OUTPUT_MENU_WIDTH))
+            .padding(6)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    background: Some(Color::from_rgba(0.11, 0.11, 0.12, alpha).into()),
+                    border: Border {
+                        radius: 12.0.into(),
+                        width: 1.0,
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+                    },
+                    ..Default::default()
+                }
+            }))
             .into()
     }
 
@@ -1214,13 +1239,49 @@ impl Ilha {
     /// Conteúdo de `mode` centralizado no topo, no tamanho final do modo
     /// (o texto não se reorganiza enquanto o fundo anima), com opacidade
     /// `alpha`.
+    /// Página com o menu de saídas por cima, ancorado no botão do dispositivo
+    /// (no player fica embaixo à direita, abre para cima; no mixer fica no
+    /// topo à esquerda, abre para baixo). Clicar fora fecha.
+    fn with_output_menu<'a>(
+        &'a self,
+        page: Element<'a, Message>,
+        mode: Mode,
+        alpha: f32,
+    ) -> Element<'a, Message> {
+        let menu = container(self.view_output_menu(alpha))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let menu = match mode {
+            Mode::Expanded => menu
+                .align_x(Alignment::End)
+                .align_y(Alignment::End)
+                .padding([0, 4, 46, 0]),
+            _ => menu.padding([84, 0, 0, 4]),
+        };
+        let dismiss = mouse_area(
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseOutputMenu);
+        Stack::with_children(vec![page, dismiss.into(), menu.into()])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
     fn content_layer(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
         let (mw, mh) = mode.size();
         let fg = Color {
             a: alpha,
             ..Color::WHITE
         };
-        let content = container(self.view_content(mode, alpha))
+        let page = self.view_content(mode, alpha);
+        let page = match (self.output_menu && mode == self.shown, mode) {
+            (true, Mode::Expanded | Mode::Mixer) => self.with_output_menu(page, mode, alpha),
+            _ => page,
+        };
+        let content = container(page)
             .width(Length::Fixed(mw))
             .height(Length::Fixed(mh))
             .padding([0, 16])
@@ -1258,6 +1319,11 @@ fn input_zone(mode: Mode) -> Vec<Rectangle> {
         }
         _ => vec![island_rect((w, h))],
     }
+}
+
+/// Menor retângulo que contém todos (nenhum = região vazia).
+fn bounding_box(rects: impl Iterator<Item = Rectangle>) -> Vec<Rectangle> {
+    rects.reduce(|a, b| a.union(&b)).into_iter().collect()
 }
 
 /// Retângulo da ilha em coordenadas da superfície (centralizada, no topo).
@@ -1532,7 +1598,7 @@ fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
         .padding([6, 10])
         .height(Length::Fixed(27.0))
         .width(Length::Shrink)
-        .on_press(Message::ShowPage(Page::Output))
+        .on_press(Message::ToggleOutputMenu)
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| style(false)),
             disabled: Box::new(move |_| style(false)),
@@ -1544,7 +1610,7 @@ fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
         .into()
 }
 
-/// Uma saída de áudio na lista; a atual tem um ✓.
+/// Uma saída de áudio no menu; a atual tem um ✓.
 fn output_button(
     description: &str,
     name: String,
@@ -1571,7 +1637,7 @@ fn output_button(
             ..Color::WHITE
         }),
         background: Some(
-            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.14 } else { 0.07 } * alpha).into(),
+            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.12 } else { 0.0 } * alpha).into(),
         ),
         border_radius: 10.0.into(),
         ..Default::default()
@@ -1949,16 +2015,18 @@ impl Application for Ilha {
             volume_control: None,
             seek_drag: None,
             mixer_drag: None,
+            output_menu: false,
+            // Debug: `ILHA_DEBUG_MENU=1` abre o menu de saídas (player ou mixer).
+            debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
             position: None,
             art: None,
             event: None,
             event_seq: 0,
             hover_pending: None,
-            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|output|mixer` abre já nessa página.
+            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|mixer` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
                 Ok("calendar") => Page::Calendar,
                 Ok("claude") => Page::Claude,
-                Ok("output") => Page::Output,
                 Ok("mixer") => Page::Mixer,
                 _ => Page::Player,
             },
@@ -2031,6 +2099,7 @@ impl Application for Ilha {
             Message::Hover(false) => {
                 self.hover_pending = None;
                 self.hovered = false;
+                self.output_menu = false;
                 // Na próxima abertura, volta ao player e ao mês atual.
                 self.page = Page::Player;
                 self.month_offset = 0;
@@ -2180,7 +2249,15 @@ impl Application for Ilha {
             }
             Message::SelectOutput(name) => {
                 volume::set_default(&name);
-                self.page = Page::Player;
+                self.output_menu = false;
+                Task::none()
+            }
+            Message::ToggleOutputMenu => {
+                self.output_menu = !self.output_menu;
+                Task::none()
+            }
+            Message::CloseOutputMenu => {
+                self.output_menu = false;
                 Task::none()
             }
             Message::Seek(frac) => {

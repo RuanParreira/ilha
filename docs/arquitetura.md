@@ -40,7 +40,6 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Expanded` | cursor sobre a ilha, com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
 | `Calendar` | cursor sobre a ilha sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
-| `Output` | lista de saídas de áudio (botão ▾ do player); clicar faz `pactl set-default-sink` e volta ao player | 440×236 |
 | `Mixer` | volume geral + uma barra vertical por app tocando som (até 4), mudo, seletor de saída | 544×326 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
@@ -56,7 +55,9 @@ Prioridade: evento > notificação > tela cheia (`Hidden`) > `hovered` > mídia 
 
 ## Navegação
 
-Com a ilha aberta (`Mode::is_panel`), botões redondos ficam fora dela (`nav_layer`): calendário e Claude à esquerda, mixer à direita, ♪ (player) embaixo quando há mídia. A região de input aberta (`input_zone`) é um retângulo que cobre a ilha, os botões e o vão até eles, para o cursor não sair da superfície no caminho. O cabeçalho das páginas só tem hora, data e bateria.
+Com a ilha aberta (`Mode::is_panel`), botões redondos ficam fora dela (`nav_layer`): calendário e Claude à esquerda, mixer à direita, ♪ (player) embaixo quando há mídia. A região de input aberta (`input_zone`) é um retângulo que cobre a ilha, os botões e o vão até eles, para o cursor não sair da superfície no caminho. O cabeçalho das páginas só tem hora, data e bateria. Ao trocar de página, a região de input vira a união da página antiga com a nova (o cursor fica onde estava o botão clicado, ex. o ♪ abaixo do mixer, que é mais alto que o player).
+
+O botão do dispositivo (player e mixer) abre um menu suspenso por cima da página (`with_output_menu`): uma camada transparente que fecha ao clicar fora + o menu ancorado no botão. Escolher uma saída faz `pactl set-default-sink`.
 
 ## Renderização (`view_window`)
 

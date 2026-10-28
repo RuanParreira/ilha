@@ -23,7 +23,7 @@
 - [x] Slider do player muda o volume do próprio player (MPRIS) ou, se ele ignorar, só do fluxo do app no mixer
 - [ ] Volume da aba do YouTube em si: só com extensão de navegador (Chrome ignora `Volume` do MPRIS e mistura todas as abas num fluxo)
 - [x] Arrastar a linha do tempo pula o vídeo/música (`SetPosition`, só se o player tiver `CanSeek`)
-- [x] Player redesenhado: capa grande com contorno sutil, play em círculo branco, tempo restante; volume embaixo da capa e lista para trocar a saída de áudio
+- [x] Player redesenhado: capa grande com contorno sutil, play em círculo branco, tempo restante; volume embaixo da capa e menu suspenso para trocar a saída de áudio
 - [x] Consumo do Claude Code em cards (hoje com % do cache, agora/sessão, gráfico de 7 dias; ✳ quando trabalhando)
 
 ## Próximas features
