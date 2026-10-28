@@ -34,7 +34,8 @@
 ### Mídia
 - [ ] Capa via `http(s)://` (Spotify) — exige acesso à rede; decidir antes
 - [ ] Escolher entre vários players
-- [ ] Visualizador/ondas simples enquanto toca
+- [x] Ondinhas animadas na cor da capa no modo mídia
+- [ ] Ondinhas seguindo o som de verdade (exige capturar o áudio do monitor da saída)
 
 ### Sistema
 - [ ] Brilho como aviso transitório

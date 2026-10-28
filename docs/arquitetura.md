@@ -26,6 +26,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
 | `src/alsa.rs` | Controles de hardware da placa (o mesmo do `alsamixer`) via `amixer -c N scontents`/`sset`; tem testes |
+| `src/wave.rs` | Ondinhas do modo mídia (canvas, 4 barras animadas por senoides; não seguem o som) |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
 
@@ -36,7 +37,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | Modo | Quando | Tamanho |
 |---|---|---|
 | `Compact` | padrão | 190×32 (altura do painel) |
-| `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
+| `Media` | (título + ondinhas na cor da capa no lugar do relógio) algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
 | `Expanded` | ilha aberta (clique), com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
 | `Calendar` | ilha aberta sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
@@ -95,6 +96,7 @@ Duas molas (`Motion` em `anim.rs`):
 - **Desbalanço do fone (Fuxi-H3)**: o PipeWire, ao mudar o volume do sistema, mexe só no controle `PCM` (índice 0) da placa; o `PCM 1` fica para trás e o fone desbalanceia. Com "Manter PCM e PCM 1 iguais" (ligado por padrão; preferência em `~/.config/ilha/sync-hardware`, `0` = desligado), a cada mudança da saída padrão a ilha roda `alsa::equalize`: todos os canais dos controles com o mesmo nome recebem o valor do primeiro canal do índice 0.
 - **Microfone**: o mesmo `pactl subscribe` reage a `on source #`; `pactl list sources` (sem `.monitor`) + `get-default-source`. `set-default-source`, `set-source-volume`, `set-source-mute @DEFAULT_SOURCE@ toggle`. O menu suspenso é o mesmo das saídas (`MenuKind::Input`).
 - **Hardware (ALSA)**: a placa vem de `alsa.card` da saída padrão (`pactl list sinks`). A página relê `amixer -c N scontents` a cada 1 s enquanto aberta (reflete mudanças feitas no `alsamixer`); mudar um slider faz `amixer -c N -q sset 'NOME',IDX E%,D%`.
+- **Ondinhas**: tick de 50 ms (~20 fps) só com o modo mídia mostrando algo tocando; ~2% de um núcleo (o tiny-skia redesenha a superfície inteira). Cor = média da capa ponderada pela saturação (`accent_color`), azul se a capa for cinza.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
 

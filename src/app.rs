@@ -36,6 +36,7 @@ use crate::media::{self, Command, Media};
 use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
 use crate::volume::{self, AppStream, AppVolume, Volume};
+use crate::wave::{self, Wave};
 
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
@@ -60,6 +61,10 @@ const MIXER_MAX_PERCENT: u8 = 100;
 const ALSA_MAX_CONTROLS: usize = 3;
 /// Altura máxima das barras do gráfico de tendência.
 const TREND_HEIGHT: f32 = 40.0;
+/// Ondinhas do modo mídia: intervalo entre quadros (~20 fps) e cor quando a
+/// capa não tem cor.
+const WAVE_FRAME: Duration = Duration::from_millis(50);
+const WAVE_DEFAULT: Color = Color::from_rgb(0.35, 0.7, 1.0);
 /// Laranja do Claude, para o indicador de atividade.
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Lado do círculo de cada dia no calendário.
@@ -264,6 +269,9 @@ struct Ilha {
     menu_kind: MenuKind,
     /// Valor do slider do microfone enquanto é arrastado.
     mic_drag: Option<u8>,
+    /// Tempo da animação das ondinhas (s) e quando ela começou.
+    wave_t: f32,
+    wave_start: Instant,
     /// Controles de hardware da placa da saída atual (página Ajustes).
     alsa: Vec<alsa::Control>,
     /// Igualar PCM e PCM 1 sozinho a cada mudança de volume (salvo em disco).
@@ -315,6 +323,7 @@ pub enum Message {
     MediaChanged(Option<Media>),
     MediaCommand(Command),
     PositionTick,
+    WaveTick,
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
     AppVolume(Option<AppVolume>),
@@ -881,7 +890,18 @@ impl Ilha {
                 .width(Length::Fill)
                 .ellipsize(ONE_LINE)
                 .into(),
-            text::caption(self.clock()).into(),
+            // Ondinhas na cor da capa no lugar do relógio.
+            canvas(Wave {
+                t: self.wave_t,
+                playing: media.playing,
+                color: Color {
+                    a: alpha,
+                    ..self.art.as_ref().map_or(WAVE_DEFAULT, |(_, a)| a.accent)
+                },
+            })
+            .width(Length::Fixed(wave::WIDTH))
+            .height(Length::Fixed(wave::HEIGHT))
+            .into(),
         ])
         .spacing(10)
         .align_y(Alignment::Center)
@@ -1861,8 +1881,10 @@ async fn load_art(path: PathBuf) -> Message {
                 ::image::imageops::FilterType::Triangle,
             )
             .into_rgba8();
+        let accent = accent_color(&square);
         Some(Art {
             handle: image::Handle::from_rgba(ART_PIXELS, ART_PIXELS, square.into_raw()),
+            accent,
         })
     })
     .await
@@ -1871,10 +1893,33 @@ async fn load_art(path: PathBuf) -> Message {
     Message::ArtLoaded(path, handle)
 }
 
+/// Cor de destaque da capa: média puxando para os pixels mais saturados e
+/// clareada, para aparecer sobre o preto. Capa sem cor (cinza) = azul padrão.
+fn accent_color(img: &::image::RgbaImage) -> Color {
+    let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
+    for px in img.pixels().step_by(5) {
+        let [r, g, b, _] = px.0.map(|c| f32::from(c) / 255.0);
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let w = chroma * chroma;
+        sum[0] += r * w;
+        sum[1] += g * w;
+        sum[2] += b * w;
+        weight += w;
+    }
+    if weight < 1.0 {
+        return WAVE_DEFAULT;
+    }
+    let [r, g, b] = sum.map(|c| c / weight);
+    let scale = 0.95 / r.max(g).max(b).max(0.01);
+    Color::from_rgb(r * scale, g * scale, b * scale)
+}
+
 /// Capa já recortada.
 #[derive(Debug, Clone)]
 pub struct Art {
     handle: image::Handle,
+    /// Cor de destaque da capa (para as ondinhas do modo mídia).
+    accent: Color,
 }
 
 /// Capa com contorno branco bem sutil por cima.
@@ -2591,6 +2636,8 @@ impl Application for Ilha {
             alsa: Vec::new(),
             menu_kind: MenuKind::Output,
             mic_drag: None,
+            wave_t: 0.0,
+            wave_start: Instant::now(),
             hw_sync: load_hw_sync(),
             // Debug: `ILHA_DEBUG_MENU=1` abre o menu de saídas (player ou mixer).
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
@@ -2696,6 +2743,10 @@ impl Application for Ilha {
                 Task::none()
             }
             Message::PositionTick => self.refresh_player(),
+            Message::WaveTick => {
+                self.wave_t = self.wave_start.elapsed().as_secs_f32();
+                Task::none()
+            }
             Message::Position(position) => {
                 self.position = position;
                 Task::none()
@@ -3076,6 +3127,10 @@ impl Application for Ilha {
                 _ => None,
             }),
         ];
+        // Ondinhas: só redesenha enquanto o modo mídia mostra algo tocando.
+        if self.shown == Mode::Media && self.media.as_ref().is_some_and(|m| m.playing) {
+            subs.push(iced::time::every(WAVE_FRAME).map(|_| Message::WaveTick));
+        }
         // Ajustes de hardware: relê para refletir mudanças feitas por fora
         // (ex.: no `alsamixer`).
         if self.shown == Mode::Hardware {

@@ -9,6 +9,7 @@ mod media;
 mod notifications;
 mod shape;
 mod volume;
+mod wave;
 
 use std::process::{Command, Stdio};
 
