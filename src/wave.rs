@@ -12,6 +12,8 @@ const GAP: f32 = 2.0;
 /// Velocidade e fase de cada barra: ritmos diferentes parecem música.
 const SPEEDS: [f32; BARS] = [7.3, 9.1, 6.2, 8.4, 10.2, 6.9];
 const PHASES: [f32; BARS] = [0.0, 1.7, 3.1, 4.4, 2.3, 5.2];
+/// Multiplica todas as velocidades (1 = original; menor = mais calmo).
+const TEMPO: f32 = 0.75;
 
 pub const WIDTH: f32 = BARS as f32 * BAR_WIDTH + (BARS - 1) as f32 * GAP;
 pub const HEIGHT: f32 = 14.0;
@@ -32,8 +34,9 @@ impl Wave {
             return 0.2;
         }
         // Duas senoides somadas: movimento menos mecânico que uma só.
-        let a = (self.t * SPEEDS[i] + PHASES[i]).sin();
-        let b = (self.t * SPEEDS[i] * 0.53 + PHASES[i] * 2.0).sin();
+        let speed = SPEEDS[i] * TEMPO;
+        let a = (self.t * speed + PHASES[i]).sin();
+        let b = (self.t * speed * 0.53 + PHASES[i] * 2.0).sin();
         (0.55 + 0.3 * a + 0.15 * b).clamp(0.15, 1.0)
     }
 }
