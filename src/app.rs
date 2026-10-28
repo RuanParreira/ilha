@@ -155,6 +155,8 @@ struct Ilha {
     volume: Option<Volume>,
     /// Valor do slider enquanto é arrastado (o `pactl` responde depois).
     volume_drag: Option<u8>,
+    /// Posição (fração) enquanto a linha do tempo é arrastada.
+    seek_drag: Option<f32>,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
     position: Option<Duration>,
     /// Capa já recortada, e o arquivo de onde veio.
@@ -202,6 +204,9 @@ pub enum Message {
     PositionTick,
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
+    /// Arrastando a linha do tempo (fração 0–1).
+    Seek(f32),
+    SeekReleased,
     SelectOutput(String),
     VolumeReleased,
     Position(Option<Duration>),
@@ -868,9 +873,24 @@ impl Ilha {
 
         // Barra grossa com decorrido à esquerda e restante à direita.
         if let Some(length) = media.length {
-            let position = self.position.unwrap_or_default().min(length);
+            // Arrastando, mostra a posição do dedo; senão, a do player.
+            let position = match self.seek_drag {
+                Some(frac) => length.mul_f32(frac),
+                None => self.position.unwrap_or_default().min(length),
+            };
             let frac = position.as_secs_f32() / length.as_secs_f32();
-            details.push(bar(frac, alpha, 8));
+            details.push(if media.seek_id.is_some() {
+                white_slider(
+                    0.0..=1.0f32,
+                    frac,
+                    0.001,
+                    Message::Seek,
+                    Message::SeekReleased,
+                    alpha,
+                )
+            } else {
+                bar(frac, alpha, 8)
+            });
             details.push(
                 widget::row::with_children(vec![
                     text::caption(fmt_duration(position))
@@ -1362,7 +1382,19 @@ fn play_button(icon_name: &'static str, alpha: f32) -> Element<'static, Message>
         .into()
 }
 
-fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
+/// Slider branco de 8px, sem bolinha (a barra inteira é arrastável), no
+/// estilo do Vorssaint. Usado no volume e na linha do tempo.
+fn white_slider<T>(
+    range: std::ops::RangeInclusive<T>,
+    value: T,
+    step: T,
+    on_change: impl Fn(T) -> Message + 'static,
+    on_release: Message,
+    alpha: f32,
+) -> Element<'static, Message>
+where
+    T: Copy + From<u8> + PartialOrd + Into<f64> + num_traits::FromPrimitive + 'static,
+{
     let style = move |_: &cosmic::Theme| slider::Style {
         rail: slider::Rail {
             backgrounds: (
@@ -1380,7 +1412,6 @@ fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
             },
         },
         handle: slider::Handle {
-            // Sem bolinha, como no Vorssaint: a barra inteira é arrastável.
             shape: slider::HandleShape::Circle { radius: 0.0 },
             background: Color {
                 a: alpha,
@@ -1394,8 +1425,12 @@ fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
             color: Color::TRANSPARENT,
         },
     };
-    widget::slider(0..=100u8, percent.min(100), Message::SetVolume)
-        .on_release(Message::VolumeReleased)
+    widget::slider(range, value, on_change)
+        .step(step)
+        // Sem bolinha: sem o recuo de meia bolinha que o trilho teria nas pontas.
+        .handle_width(0.0)
+        .height(14.0)
+        .on_release(on_release)
         .width(Length::Fill)
         .class(cosmic::theme::iced::Slider::Custom {
             active: Rc::new(style),
@@ -1403,6 +1438,17 @@ fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
             dragging: Rc::new(style),
         })
         .into()
+}
+
+fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
+    white_slider(
+        0..=100u8,
+        percent.min(100),
+        1,
+        Message::SetVolume,
+        Message::VolumeReleased,
+        alpha,
+    )
 }
 
 fn volume_icon(percent: u8, muted: bool) -> &'static str {
@@ -1526,6 +1572,7 @@ impl Application for Ilha {
             battery: None,
             volume: None,
             volume_drag: None,
+            seek_drag: None,
             position: None,
             art: None,
             event: None,
@@ -1665,6 +1712,33 @@ impl Application for Ilha {
                 volume::set_default(&name);
                 self.page = Page::Player;
                 Task::none()
+            }
+            Message::Seek(frac) => {
+                self.seek_drag = Some(frac);
+                Task::none()
+            }
+            Message::SeekReleased => {
+                let Some(frac) = self.seek_drag.take() else {
+                    return Task::none();
+                };
+                let target = self.media.as_ref().and_then(|m| {
+                    Some((
+                        m.bus_name.clone(),
+                        m.seek_id.clone()?,
+                        m.length?.mul_f32(frac),
+                    ))
+                });
+                match target {
+                    Some((bus_name, track_id, position)) => {
+                        // Mostra já a nova posição; o próximo tick confirma.
+                        self.position = Some(position);
+                        cosmic::task::future(async move {
+                            media::seek(bus_name, track_id, position).await;
+                            Message::Noop
+                        })
+                    }
+                    None => Task::none(),
+                }
             }
             Message::VolumeReleased => {
                 self.volume_drag = None;

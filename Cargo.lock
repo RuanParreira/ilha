@@ -2659,6 +2659,7 @@ dependencies = [
  "image",
  "libcosmic",
  "notify",
+ "num-traits",
  "serde",
  "serde_json",
  "tokio",

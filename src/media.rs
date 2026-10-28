@@ -9,7 +9,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, SinkExt, StreamExt};
 use zbus::fdo::DBusProxy;
 use zbus::proxy::CacheProperties;
-use zbus::zvariant::OwnedValue;
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, MessageStream};
 
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -26,6 +26,11 @@ trait Player {
     fn play_pause(&self) -> zbus::Result<()>;
     fn next(&self) -> zbus::Result<()>;
     fn previous(&self) -> zbus::Result<()>;
+    /// Pula para `position` (µs) se `track_id` ainda for a faixa atual.
+    fn set_position(&self, track_id: &ObjectPath<'_>, position: i64) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn can_seek(&self) -> zbus::Result<bool>;
 
     #[zbus(property)]
     fn playback_status(&self) -> zbus::Result<String>;
@@ -49,6 +54,8 @@ pub struct Media {
     /// são ignoradas: a ilha não acessa a rede.
     pub art: Option<PathBuf>,
     pub length: Option<Duration>,
+    /// `mpris:trackid`, exigido pelo `SetPosition`; só com `can_seek`.
+    pub seek_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +149,21 @@ pub async fn send(bus_name: String, cmd: Command) {
     }
 }
 
+/// Pula a faixa `track_id` para `position`.
+pub async fn seek(bus_name: String, track_id: String, position: Duration) {
+    let result = async {
+        let conn = Connection::session().await?;
+        let player = player_proxy(&conn, &bus_name).await?;
+        let track = ObjectPath::try_from(track_id.as_str())?;
+        let micros = i64::try_from(position.as_micros()).unwrap_or(i64::MAX);
+        player.set_position(&track, micros).await
+    }
+    .await;
+    if let Err(err) = result {
+        tracing::warn!(?err, %bus_name, "SetPosition falhou");
+    }
+}
+
 /// Posição atual da faixa, ou `None` se o player não informar.
 pub async fn position(bus_name: String) -> Option<Duration> {
     let conn = Connection::session().await.ok()?;
@@ -186,6 +208,11 @@ async fn active_player(conn: &Connection) -> zbus::Result<Option<Media>> {
             playing: status == "Playing",
             art: art_field(&metadata),
             length: length_field(&metadata),
+            seek_id: if player.can_seek().await.unwrap_or(false) {
+                track_id_field(&metadata)
+            } else {
+                None
+            },
         };
 
         if media.playing {
@@ -206,6 +233,16 @@ fn artist_field(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
     let value = metadata.get("xesam:artist")?.try_clone().ok()?;
     let artists = Vec::<String>::try_from(value).ok()?;
     Some(artists.join(", ")).filter(|s| !s.is_empty())
+}
+
+fn track_id_field(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
+    let value = metadata.get("mpris:trackid")?.try_clone().ok()?;
+    // Normalmente um object path; alguns players mandam string.
+    OwnedObjectPath::try_from(value.try_clone().ok()?)
+        .map(|p| p.to_string())
+        .ok()
+        .or_else(|| String::try_from(value).ok())
+        .filter(|id| id.starts_with('/'))
 }
 
 fn art_field(metadata: &HashMap<String, OwnedValue>) -> Option<PathBuf> {
