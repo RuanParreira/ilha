@@ -36,6 +36,8 @@ const ART_SIZE: f32 = 56.0;
 const ART_PIXELS: u32 = 112;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
+/// Tempo com o cursor parado sobre a ilha antes de ela abrir.
+const HOVER_DELAY: Duration = Duration::from_millis(150);
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const LOW_BATTERY: u8 = 15;
@@ -100,6 +102,9 @@ struct Ilha {
     linger: Option<u64>,
     linger_seq: u64,
     hovered: bool,
+    /// Cursor entrou e espera `HOVER_DELAY` para abrir (número de série).
+    hover_pending: Option<u64>,
+    hover_seq: u64,
     /// Modo cujo conteúdo está sendo mostrado.
     shown: Mode,
     anim: IslandAnim,
@@ -110,6 +115,7 @@ pub enum Message {
     MinuteTick,
     Frame(Instant),
     Hover(bool),
+    HoverConfirmed(u64),
     MediaChanged(Option<Media>),
     MediaCommand(Command),
     PositionTick,
@@ -554,6 +560,8 @@ impl Application for Ilha {
             art: None,
             event: None,
             event_seq: 0,
+            hover_pending: None,
+            hover_seq: 0,
             latest_media: None,
             linger: None,
             linger_seq: 0,
@@ -602,10 +610,27 @@ impl Application for Ilha {
                 self.anim.step(now);
                 Task::none()
             }
-            Message::Hover(hovered) => {
-                self.hovered = hovered;
-                // Atualiza a barra já na abertura, sem esperar o próximo tick.
-                if hovered {
+            Message::Hover(true) => {
+                // Só abre se o cursor ficar um instante: passar pela ilha a
+                // caminho das abas do navegador não deve abri-la.
+                self.hover_seq += 1;
+                let seq = self.hover_seq;
+                self.hover_pending = Some(seq);
+                cosmic::task::future(async move {
+                    tokio::time::sleep(HOVER_DELAY).await;
+                    Message::HoverConfirmed(seq)
+                })
+            }
+            Message::Hover(false) => {
+                self.hover_pending = None;
+                self.hovered = false;
+                Task::none()
+            }
+            Message::HoverConfirmed(seq) => {
+                if self.hover_pending == Some(seq) {
+                    self.hover_pending = None;
+                    self.hovered = true;
+                    // Atualiza a barra já na abertura, sem esperar o próximo tick.
                     self.fetch_position()
                 } else {
                     Task::none()
