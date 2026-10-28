@@ -19,11 +19,12 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
-- [x] Consumo do Claude Code (hoje, 7 dias, sessão; ✳ quando trabalhando)
+- [x] Consumo do Claude Code em cards (hoje com % do cache, agora/sessão, gráfico de 7 dias; ✳ quando trabalhando)
 
 ## Próximas features
 
 ### Mídia
+- [ ] Player no estilo Vorssaint: capa grande com brilho da cor da capa, play grande em círculo branco, tempo restante, volume e saída de áudio
 - [ ] Capa via `http(s)://` (Spotify) — exige acesso à rede; decidir antes
 - [ ] Clicar/arrastar na barra de progresso para pular (`SetPosition`)
 - [ ] Escolher entre vários players
@@ -37,8 +38,7 @@
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada
 
 ### Claude Code
-- [ ] % do limite do plano / tempo até resetar (não está nos logs locais; investigar onde o Claude Code expõe)
-- [ ] Gráfico dos últimos 7 dias
+- [ ] % do limite do plano / tempo até resetar. Não está nos logs locais. O Vorssaint (GPL, macOS) obtém rodando o próprio `claude` no protocolo de controle estruturado (`get_usage`, o mesmo dado do `/usage`): o Claude Code consulta a conta com o login dele, sem o app tocar na credencial; janelas `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`. Ele também lê `~/.claude.json` → `cachedUsageUtilization` (aqui ausente). Exige rede (feita pelo Claude Code) e rodar `claude` periodicamente: decisão do usuário. Não copiar código (GPL).
 - [ ] Consumo por projeto
 
 ### Comportamento

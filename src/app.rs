@@ -36,6 +36,10 @@ use crate::volume::{self, Volume};
 /// superfície a cada quadro fazia o conteúdo tremer.
 const SURFACE_W: u32 = 480;
 const SURFACE_H: u32 = 324;
+/// Altura da linha de cards "Hoje" / "Agora" (iguais lado a lado).
+const TOP_CARDS_HEIGHT: f32 = 96.0;
+/// Altura máxima das barras do gráfico de tendência.
+const TREND_HEIGHT: f32 = 40.0;
 /// Laranja do Claude, para o indicador de atividade.
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Lado do círculo de cada dia no calendário.
@@ -94,7 +98,7 @@ impl Mode {
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (420.0, 176.0),
             Mode::Calendar => (420.0, 308.0),
-            Mode::Claude => (420.0, 216.0),
+            Mode::Claude => (420.0, 306.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -491,68 +495,128 @@ impl Ilha {
         };
         let today = self.now.date_naive();
         let day = stats.day(today);
-        let week = stats.last_days(today, 7);
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let orange = Color {
+            a: alpha,
+            ..CLAUDE_ORANGE
+        };
+        let caption = |t: String| text::caption(t).class(cosmic::theme::Text::Color(dim));
+        let card_title = |icon: Element<'static, Message>, title: &'static str| {
+            widget::row::with_children(vec![icon, text::heading(title).into()])
+                .spacing(6)
+                .align_y(Alignment::Center)
+        };
+        let claude_icon = || -> Element<'static, Message> {
+            text::heading("✳")
+                .class(cosmic::theme::Text::Color(orange))
+                .into()
+        };
 
-        let status: Element<'_, Message> = if stats.active {
-            text::caption("✳ trabalhando")
-                .class(cosmic::theme::Text::Color(Color {
-                    a: alpha,
-                    ..CLAUDE_ORANGE
-                }))
+        // Hoje: total grande, quanto veio do cache e a saída real.
+        let today_card = card(
+            vec![
+                card_title(claude_icon(), "Hoje").into(),
+                text::title3(fmt_tokens(day.total())).into(),
+                caption(format!(
+                    "{:.0}% do cache · saída {}",
+                    day.cache_share() * 100.0,
+                    fmt_tokens(day.output)
+                ))
+                .ellipsize(ONE_LINE)
+                .into(),
+            ],
+            alpha,
+        );
+
+        // Agora: status e a sessão mais recente.
+        let status = if stats.active {
+            text::body("✳ trabalhando")
+                .class(cosmic::theme::Text::Color(orange))
                 .into()
         } else {
-            text::caption("parado")
-                .class(cosmic::theme::Text::Color(dim))
-                .into()
+            let ago = stats
+                .last_activity
+                .map(|t| fmt_ago(self.now - t))
+                .unwrap_or_else(|| "sem atividade".to_owned());
+            text::body(format!("parado · {ago}")).into()
         };
-        let title = widget::row::with_children(vec![
-            text::heading("Claude Code").width(Length::Fill).into(),
-            status,
-        ])
-        .align_y(Alignment::Center);
-
-        let stat = |label: String, value: u64| -> Element<'static, Message> {
-            widget::row::with_children(vec![
-                text::body(label)
-                    .class(cosmic::theme::Text::Color(dim))
-                    .width(Length::Fill)
-                    .ellipsize(ONE_LINE)
+        let mut now_lines = vec![
+            card_title(
+                icon::from_name("utilities-terminal-symbolic")
+                    .size(14)
                     .into(),
-                text::heading(format!("{} tokens", fmt_tokens(value))).into(),
-            ])
-            .align_y(Alignment::Center)
-            .into()
-        };
-
-        let breakdown = text::caption(format!(
-            "entrada {} · saída {} · cache {} gravado, {} lido",
-            fmt_tokens(day.input),
-            fmt_tokens(day.output),
-            fmt_tokens(day.cache_write),
-            fmt_tokens(day.cache_read),
-        ))
-        .class(cosmic::theme::Text::Color(dim))
-        .ellipsize(ONE_LINE);
-
-        let mut rows = vec![
-            self.header(Page::Claude, alpha),
-            title.into(),
-            stat("Hoje".to_owned(), day.total()),
-            breakdown.into(),
-            stat("Últimos 7 dias".to_owned(), week.total()),
+                "Agora",
+            )
+            .into(),
+            status,
         ];
         if let Some(session) = &stats.session {
-            rows.push(stat(
-                format!("Sessão · {}", session.project),
-                session.usage.total(),
-            ));
+            now_lines.push(
+                caption(format!(
+                    "{} · {}",
+                    session.project,
+                    fmt_tokens(session.usage.total())
+                ))
+                .ellipsize(ONE_LINE)
+                .into(),
+            );
         }
+        let now_card = card(now_lines, alpha);
 
-        widget::column::with_children(rows)
-            .spacing(6)
-            .padding([14, 4])
-            .into()
+        // Tendência: barras dos últimos 7 dias, hoje em laranja.
+        let days: Vec<NaiveDate> = (0..7u64)
+            .rev()
+            .map(|back| today - chrono::Days::new(back))
+            .collect();
+        let max = days
+            .iter()
+            .map(|d| stats.day(*d).total())
+            .max()
+            .unwrap_or(0)
+            .max(1);
+        let bars = widget::row::with_children(
+            days.iter()
+                .map(|d| {
+                    let fraction = stats.day(*d).total() as f32 / max as f32;
+                    let color = if *d == today {
+                        orange
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.3 * alpha)
+                    };
+                    trend_bar(fraction, color, weekday_letter(*d), dim)
+                })
+                .collect::<Vec<Element<'_, Message>>>(),
+        );
+        let week = stats.last_days(today, 7);
+        let trend_card = card(
+            vec![
+                widget::row::with_children(vec![
+                    card_title(
+                        icon::from_name("view-list-symbolic").size(14).into(),
+                        "Últimos 7 dias",
+                    )
+                    .width(Length::Fill)
+                    .into(),
+                    caption(format!("{} tokens", fmt_tokens(week.total()))).into(),
+                ])
+                .align_y(Alignment::Center)
+                .into(),
+                bars.into(),
+            ],
+            alpha,
+        );
+
+        widget::column::with_children(vec![
+            self.header(Page::Claude, alpha),
+            widget::row::with_children(vec![today_card, now_card])
+                .spacing(8)
+                .height(Length::Fixed(TOP_CARDS_HEIGHT))
+                .into(),
+            trend_card,
+        ])
+        .spacing(8)
+        .padding([14, 4])
+        .into()
     }
 
     fn view_media(&self, alpha: f32) -> Element<'_, Message> {
@@ -916,6 +980,76 @@ fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<
         .width(Length::Fill)
         .align_x(Alignment::Center)
         .into()
+}
+
+/// Card cinza-escuro arredondado, como nos widgets do macOS/iOS.
+fn card(children: Vec<Element<'_, Message>>, alpha: f32) -> Element<'_, Message> {
+    container(widget::column::with_children(children).spacing(4))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(12)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into()),
+                border: Border {
+                    radius: 14.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Uma barra do gráfico de tendência, alinhada por baixo, com a letra do dia.
+fn trend_bar(
+    fraction: f32,
+    color: Color,
+    label: &'static str,
+    dim: Color,
+) -> Element<'static, Message> {
+    let height = (TREND_HEIGHT * fraction).max(3.0).round();
+    let bar = container(widget::Space::new())
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(height))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(color.into()),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }));
+    widget::column::with_children(vec![
+        container(bar)
+            .height(Length::Fixed(TREND_HEIGHT))
+            .align_y(Alignment::End)
+            .into(),
+        text::caption(label)
+            .class(cosmic::theme::Text::Color(dim))
+            .into(),
+    ])
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .spacing(2)
+    .into()
+}
+
+fn weekday_letter(day: NaiveDate) -> &'static str {
+    calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize]
+}
+
+/// "agora", "há 5 min", "há 2 h", "há 3 dias".
+fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
+    let minutes = elapsed.num_minutes().max(0);
+    match minutes {
+        0 => "agora".to_owned(),
+        1..60 => format!("há {minutes} min"),
+        60..1440 => format!("há {} h", minutes / 60),
+        _ => format!("há {} dias", minutes / 1440),
+    }
 }
 
 /// Barra fina branca com opacidade `alpha`.

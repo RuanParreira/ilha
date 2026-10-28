@@ -43,6 +43,14 @@ impl Usage {
         self.input + self.output + self.cache_write + self.cache_read
     }
 
+    /// Fração dos tokens que veio do cache (lido), 0–1.
+    pub fn cache_share(&self) -> f32 {
+        match self.total() {
+            0 => 0.0,
+            total => self.cache_read as f32 / total as f32,
+        }
+    }
+
     fn add(&mut self, other: &Usage) {
         self.input += other.input;
         self.output += other.output;
@@ -66,6 +74,8 @@ pub struct ClaudeStats {
     pub session: Option<Session>,
     /// Algum log foi escrito há pouco: o Claude está trabalhando.
     pub active: bool,
+    /// Quando algum log do Claude foi escrito por último.
+    pub last_activity: Option<DateTime<Local>>,
 }
 
 impl ClaudeStats {
@@ -197,6 +207,8 @@ struct Tracker {
     current: Option<PathBuf>,
     /// Última escrita vista ao vivo; a leitura inicial não conta.
     last_write: Option<Instant>,
+    /// Hora da última escrita (ao vivo ou, na partida, data do arquivo).
+    last_activity: Option<DateTime<Local>>,
 }
 
 impl Tracker {
@@ -229,6 +241,7 @@ impl Tracker {
         }
         // A leitura inicial não conta como atividade.
         tracker.last_write = None;
+        tracker.last_activity = newest.as_ref().map(|(t, _)| DateTime::<Local>::from(*t));
         tracker.current = newest.map(|(_, path)| path);
         tracker
     }
@@ -306,6 +319,7 @@ impl Tracker {
         }
         self.current = Some(path.to_owned());
         self.last_write = Some(Instant::now());
+        self.last_activity = Some(Local::now());
     }
 
     fn stats(&self) -> ClaudeStats {
@@ -335,6 +349,7 @@ impl Tracker {
             active: self
                 .last_write
                 .is_some_and(|at| at.elapsed() < ACTIVE_WINDOW),
+            last_activity: self.last_activity,
         }
     }
 }
