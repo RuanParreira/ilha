@@ -17,6 +17,8 @@
 - [x] Aviso de volume e de troca de saída de áudio
 - [x] Recolhe em tela cheia (avisos ainda aparecem por cima)
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
+- [x] Clicar na notificação abre o app (`desktop-entry`)
+- [x] Mini calendário na ilha expandida
 
 ## Próximas features
 
@@ -29,11 +31,9 @@
 ### Sistema
 - [ ] Brilho como aviso transitório
 - [ ] Decidir convivência com o OSD de volume do COSMIC (hoje os dois aparecem)
-- [ ] Clicar na notificação abre o app (só via `desktop-entry`; ações reais exigem ser o servidor)
 - [ ] Decidir convivência com os balões do `cosmic-notifications` (hoje os dois aparecem)
 - [ ] Microfone/câmera em uso (indicador de privacidade)
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada
-- [ ] Clique no relógio abre calendário (o painel perdeu o do applet de tempo)
 
 ### Comportamento
 - [ ] Suporte a múltiplos monitores (hoje `IcedOutput::Active`)
@@ -45,4 +45,4 @@
 ### Publicação (se um dia)
 - [ ] Escolher licença
 - [ ] Empacotamento (`.deb` / Flatpak) e `justfile` no padrão dos apps COSMIC
-- [ ] Testes para a lógica pura (`Spring`, `on_battery`, `date_pt_br`)
+- [ ] Mais testes para a lógica pura (`Spring`, `on_battery`, `date_pt_br`, `strip_markup`)

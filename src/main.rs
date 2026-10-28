@@ -1,6 +1,7 @@
 mod anim;
 mod app;
 mod battery;
+mod calendar;
 mod fullscreen;
 mod media;
 mod notifications;

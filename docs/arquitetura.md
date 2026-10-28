@@ -22,6 +22,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
 | `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? |
+| `src/calendar.rs` | Grade do mês (6 semanas, domingo primeiro) e nomes em pt-BR; tem testes |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
@@ -35,7 +36,8 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Compact` | padrão | 190×32 (altura do painel) |
 | `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
-| `Expanded` | cursor sobre a ilha | 420×176 |
+| `Expanded` | cursor sobre a ilha, com mídia, página player | 420×176 |
+| `Calendar` | cursor sobre a ilha sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
@@ -74,7 +76,7 @@ Duas molas (`Motion` em `anim.rs`):
 - **Progresso**: `mpris:length` vem no metadata; `Position` é consultada a cada 1 s apenas com a ilha expandida e mídia com duração.
 - **UPower**: `PropertiesChanged` no `DisplayDevice`, fallback 60 s. Se `IsPresent` for falso (desktop), a stream termina sem emitir nada.
 - **Volume**: processo filho `pactl subscribe` (reiniciado se morrer); em eventos `on sink #`/`on server`, debounce de 30 ms e leitura de `pactl get-default-sink` + `pactl list sinks` em texto com `LC_ALL=C.UTF-8` (o modo `-f json` do pactl falha com acentos). Primeiro valor é só o estado inicial; depois, mudança de sink = aviso de saída, mudança de % ou mute = aviso de volume. Sem bibliotecas nativas (evita `libpulse-dev`/`libpipewire-dev`) e sem depender de crates GPL do cosmic-settings.
-- **Notificações**: só observa; o servidor continua sendo o `cosmic-notifications` (a ilha não pode invocar ações nem fechar notificações). Ícone: `image-data` (reduzido a 96 px) > `image-path` > `app_icon` como caminho > `app_icon`/`desktop-entry` como nome de ícone. Decodificação em `spawn_blocking`. Respeita o "Não perturbe" do COSMIC lendo `~/.config/cosmic/com.system76.CosmicNotifications/v1/do_not_disturb`.
+- **Notificações**: só observa; o servidor continua sendo o `cosmic-notifications` (a ilha não pode invocar ações nem fechar notificações). Clique: dispensa e abre o app com `gtk-launch <desktop-entry>` (id validado: só `[A-Za-z0-9._-]`). Ícone: `image-data` (reduzido a 96 px) > `image-path` > `app_icon` como caminho > `app_icon`/`desktop-entry` como nome de ícone. Decodificação em `spawn_blocking`. Respeita o "Não perturbe" do COSMIC lendo `~/.config/cosmic/com.system76.CosmicNotifications/v1/do_not_disturb`.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
 

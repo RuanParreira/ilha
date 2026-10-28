@@ -29,6 +29,8 @@ pub struct Notification {
     pub summary: String,
     pub body: String,
     pub icon: Icon,
+    /// Id do `.desktop` do app (dica `desktop-entry`), para abrir ao clicar.
+    pub desktop_entry: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +109,7 @@ type NotifyArgs = (
 );
 
 fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notification {
+    let desktop_entry = hint_string(&hints, &["desktop-entry"]);
     let icon = hint_image(&hints, &["image-data", "image_data", "icon_data"])
         .or_else(|| {
             let path = hint_string(&hints, &["image-path", "image_path"])?;
@@ -116,8 +119,8 @@ fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notifica
         .unwrap_or_else(|| {
             if !app_icon.is_empty() && !app_icon.contains('/') {
                 Icon::Named(app_icon)
-            } else if let Some(entry) = hint_string(&hints, &["desktop-entry"]) {
-                Icon::Named(entry)
+            } else if let Some(entry) = &desktop_entry {
+                Icon::Named(entry.clone())
             } else {
                 Icon::None
             }
@@ -132,6 +135,7 @@ fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notifica
             .collect::<Vec<_>>()
             .join(" "),
         icon,
+        desktop_entry,
     }
 }
 

@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, Timelike};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
@@ -17,12 +17,13 @@ use cosmic::iced::widget::progress_bar::{self, ProgressBar};
 use cosmic::iced::widget::{Stack, canvas, image};
 use cosmic::iced::window::Id as SurfaceId;
 use cosmic::iced::{self, Alignment, Border, Color, Length, Rectangle, Subscription, event, mouse};
-use cosmic::widget::{self, button, container, icon, text};
+use cosmic::widget::{self, button, container, icon, mouse_area, text};
 use cosmic::{Application, Element};
 use futures::SinkExt;
 
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
+use crate::calendar;
 use crate::fullscreen;
 use crate::media::{self, Command, Media};
 use crate::notifications::{self, Notification};
@@ -33,7 +34,9 @@ use crate::volume::{self, Volume};
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
 /// superfície a cada quadro fazia o conteúdo tremer.
 const SURFACE_W: u32 = 480;
-const SURFACE_H: u32 = 200;
+const SURFACE_H: u32 = 324;
+/// Lado do círculo de cada dia no calendário.
+const DAY_CELL: f32 = 26.0;
 /// Lado da capa do álbum na ilha expandida.
 const ART_SIZE: f32 = 56.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
@@ -69,6 +72,8 @@ enum Mode {
     Media,
     Event,
     Expanded,
+    /// Mouse sobre a ilha sem mídia, ou na página do calendário.
+    Calendar,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -83,10 +88,17 @@ impl Mode {
             Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (420.0, 176.0),
+            Mode::Calendar => (420.0, 308.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Page {
+    Player,
+    Calendar,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +146,10 @@ struct Ilha {
     linger: Option<u64>,
     linger_seq: u64,
     hovered: bool,
+    /// Página da ilha expandida quando há mídia.
+    page: Page,
+    /// Mês exibido no calendário, relativo ao atual.
+    month_offset: i32,
     /// Fila de notificações; a da frente é a exibida.
     notifications: VecDeque<Notification>,
     /// Série do temporizador da notificação exibida.
@@ -162,6 +178,9 @@ pub enum Message {
     ArtLoaded(PathBuf, Option<image::Handle>),
     Position(Option<Duration>),
     BatteryChanged(Battery),
+    ShowPage(Page),
+    ShiftMonth(i32),
+    NotificationClicked,
     NotificationReceived(Notification),
     NotificationExpired(u64),
     Fullscreen(bool),
@@ -193,7 +212,11 @@ impl Ilha {
         } else if self.fullscreen {
             Mode::Hidden
         } else if self.hovered {
-            Mode::Expanded
+            if self.media.is_some() && self.page == Page::Player {
+                Mode::Expanded
+            } else {
+                Mode::Calendar
+            }
         } else {
             self.resting_mode()
         }
@@ -208,7 +231,7 @@ impl Ilha {
         // Abrir/fechar com o mouse responde com a mola rápida; trocas
         // sozinhas (mídia começou, aviso, tela cheia) com a suave.
         // Notificação "salta" como resposta a algo que chegou; mesma mola.
-        let snappy = |m: Mode| matches!(m, Mode::Expanded | Mode::Notification);
+        let snappy = |m: Mode| matches!(m, Mode::Expanded | Mode::Calendar | Mode::Notification);
         let motion = if snappy(mode) || snappy(self.shown) {
             Motion::SNAPPY
         } else {
@@ -340,6 +363,7 @@ impl Ilha {
     fn view_content(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
         match mode {
             Mode::Expanded => self.view_expanded(alpha),
+            Mode::Calendar => self.view_calendar(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
                 None => self.view_compact(),
@@ -379,7 +403,7 @@ impl Ilha {
             lines.push(text::caption(&n.body).ellipsize(ONE_LINE).into());
         }
 
-        widget::row::with_children(vec![
+        let row = widget::row::with_children(vec![
             container(icon)
                 .width(Length::Fixed(36.0))
                 .align_x(Alignment::Center)
@@ -390,8 +414,14 @@ impl Ilha {
                 .into(),
         ])
         .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
+        .align_y(Alignment::Center);
+
+        // Clicar abre o app (se a notificação disser qual) e dispensa.
+        // Aqui o `mouse_area` só trata clique; o hover vem da superfície.
+        mouse_area(row)
+            .on_press(Message::NotificationClicked)
+            .interaction(mouse::Interaction::Pointer)
+            .into()
     }
 
     /// Agenda o fim da notificação da frente da fila.
@@ -494,7 +524,8 @@ impl Ilha {
         }
     }
 
-    fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
+    /// Hora, data, bateria e um botão de página à direita.
+    fn header(&self, page_button: Option<Element<'static, Message>>) -> Element<'_, Message> {
         let mut header = widget::row::with_children(vec![
             text::title3(self.clock()).into(),
             text::caption(date_pt_br(&self.now))
@@ -513,15 +544,81 @@ impl Ilha {
             header = header.push(icon::from_name(icon_name).size(14));
             header = header.push(text::caption(format!("{}%", b.percent)));
         }
+        if let Some(button) = page_button {
+            header = header.push(button);
+        }
+        header.into()
+    }
+
+    fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
+        let today = self.now.date_naive();
+        let start = calendar::month_start(today, self.month_offset);
+
+        // Com mídia, um botão volta ao player.
+        let back = self.media.is_some().then(|| {
+            icon_button(
+                "audio-x-generic-symbolic",
+                Message::ShowPage(Page::Player),
+                alpha,
+            )
+        });
+
+        let title = format!(
+            "{} de {}",
+            calendar::MONTHS[start.month0() as usize],
+            start.year()
+        );
+        let nav = widget::row::with_children(vec![
+            text::heading(title).width(Length::Fill).into(),
+            icon_button("go-previous-symbolic", Message::ShiftMonth(-1), alpha),
+            icon_button("go-next-symbolic", Message::ShiftMonth(1), alpha),
+        ])
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.45 * alpha);
+        let weekdays = widget::row::with_children(
+            calendar::WEEKDAYS
+                .iter()
+                .map(|d| {
+                    container(text::caption(*d).class(cosmic::theme::Text::Color(dim)))
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .into()
+                })
+                .collect::<Vec<Element<'_, Message>>>(),
+        );
+
+        let mut rows = vec![self.header(back), nav.into(), weekdays.into()];
+        for week in calendar::grid(start) {
+            rows.push(
+                widget::row::with_children(
+                    week.iter()
+                        .map(|day| {
+                            day_cell(*day, day.month() == start.month(), *day == today, alpha)
+                        })
+                        .collect::<Vec<Element<'_, Message>>>(),
+                )
+                .into(),
+            );
+        }
+
+        widget::column::with_children(rows)
+            .spacing(4)
+            .padding([14, 4])
+            .into()
+    }
+
+    fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
+        let calendar_button = icon_button(
+            "x-office-calendar-symbolic",
+            Message::ShowPage(Page::Calendar),
+            alpha,
+        );
+        let header = self.header(Some(calendar_button));
 
         let Some(media) = &self.media else {
-            return widget::column::with_children(vec![
-                header.into(),
-                text::caption("Nada tocando").into(),
-            ])
-            .spacing(16)
-            .padding([14, 4])
-            .into();
+            return self.view_calendar(alpha);
         };
 
         let play_icon = if media.playing {
@@ -530,9 +627,17 @@ impl Ilha {
             "media-playback-start-symbolic"
         };
         let controls = widget::row::with_children(vec![
-            media_button("media-skip-backward-symbolic", Command::Previous, alpha),
-            media_button(play_icon, Command::PlayPause, alpha),
-            media_button("media-skip-forward-symbolic", Command::Next, alpha),
+            icon_button(
+                "media-skip-backward-symbolic",
+                Message::MediaCommand(Command::Previous),
+                alpha,
+            ),
+            icon_button(play_icon, Message::MediaCommand(Command::PlayPause), alpha),
+            icon_button(
+                "media-skip-forward-symbolic",
+                Message::MediaCommand(Command::Next),
+                alpha,
+            ),
         ])
         .spacing(4);
 
@@ -568,7 +673,7 @@ impl Ilha {
         .spacing(12)
         .align_y(Alignment::Center);
 
-        let mut column = widget::column::with_children(vec![header.into(), track.into()])
+        let mut column = widget::column::with_children(vec![header, track.into()])
             .spacing(12)
             .padding([14, 4]);
 
@@ -641,6 +746,49 @@ fn island_rect((w, h): (f32, f32)) -> Rectangle {
         width: w,
         height: h,
     }
+}
+
+/// Dia do calendário; hoje fica num círculo branco.
+fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<'static, Message> {
+    let fg = if today {
+        Color {
+            a: alpha,
+            ..Color::BLACK
+        }
+    } else if in_month {
+        Color {
+            a: alpha,
+            ..Color::WHITE
+        }
+    } else {
+        Color::from_rgba(1.0, 1.0, 1.0, 0.3 * alpha)
+    };
+    let number =
+        container(text::caption(day.day().to_string()).class(cosmic::theme::Text::Color(fg)))
+            .width(Length::Fixed(DAY_CELL))
+            .height(Length::Fixed(DAY_CELL))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    background: today.then(|| {
+                        Color {
+                            a: alpha,
+                            ..Color::WHITE
+                        }
+                        .into()
+                    }),
+                    border: Border {
+                        radius: (DAY_CELL / 2.0).into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }));
+    container(number)
+        .width(Length::Fill)
+        .align_x(Alignment::Center)
+        .into()
 }
 
 /// Barra fina branca com opacidade `alpha`.
@@ -724,19 +872,45 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
-fn media_button(icon_name: &'static str, cmd: Command, alpha: f32) -> Element<'static, Message> {
+fn icon_button(
+    icon_name: &'static str,
+    on_press: Message,
+    alpha: f32,
+) -> Element<'static, Message> {
     button::icon(icon::from_name(icon_name).size(20).symbolic(true))
-        .on_press(Message::MediaCommand(cmd))
+        .on_press(on_press)
         .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| media_button_style(alpha, false)),
-            disabled: Box::new(move |_| media_button_style(alpha, false)),
-            hovered: Box::new(move |_, _| media_button_style(alpha, true)),
-            pressed: Box::new(move |_, _| media_button_style(alpha, true)),
+            active: Box::new(move |_, _| icon_button_style(alpha, false)),
+            disabled: Box::new(move |_| icon_button_style(alpha, false)),
+            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
         })
         .into()
 }
 
-fn media_button_style(alpha: f32, highlighted: bool) -> button::Style {
+/// Abre o app de uma notificação pelo nome do `.desktop`. O nome vem de
+/// outro processo, então só aceita caracteres de id de app.
+fn launch_app(desktop_entry: &str) {
+    let valid = !desktop_entry.is_empty()
+        && !desktop_entry.starts_with('-')
+        && desktop_entry
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+    if !valid {
+        return;
+    }
+    let entry = desktop_entry
+        .strip_suffix(".desktop")
+        .unwrap_or(desktop_entry);
+    if let Err(err) = tokio::process::Command::new("gtk-launch")
+        .arg(entry)
+        .spawn()
+    {
+        tracing::warn!(?err, entry, "não consegui abrir o app da notificação");
+    }
+}
+
+fn icon_button_style(alpha: f32, highlighted: bool) -> button::Style {
     button::Style {
         icon_color: Some(Color {
             a: alpha,
@@ -797,6 +971,12 @@ impl Application for Ilha {
             event: None,
             event_seq: 0,
             hover_pending: None,
+            // Debug: `ILHA_DEBUG_EXPANDED=calendar` abre já no calendário.
+            page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
+                Ok("calendar") => Page::Calendar,
+                _ => Page::Player,
+            },
+            month_offset: 0,
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,
@@ -864,6 +1044,9 @@ impl Application for Ilha {
             Message::Hover(false) => {
                 self.hover_pending = None;
                 self.hovered = false;
+                // Na próxima abertura, volta ao player e ao mês atual.
+                self.page = Page::Player;
+                self.month_offset = 0;
                 Task::none()
             }
             Message::HoverConfirmed(seq) => {
@@ -908,6 +1091,25 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
+            Message::ShowPage(page) => {
+                self.page = page;
+                self.month_offset = 0;
+                Task::none()
+            }
+            Message::ShiftMonth(delta) => {
+                self.month_offset += delta;
+                Task::none()
+            }
+            Message::NotificationClicked => {
+                if let Some(entry) = self.notifications.pop_front().and_then(|n| n.desktop_entry) {
+                    launch_app(&entry);
+                }
+                if self.notifications.is_empty() {
+                    Task::none()
+                } else {
+                    self.arm_notification(NOTIFICATION_DURATION)
+                }
+            }
             Message::NotificationReceived(n) => {
                 self.notifications.push_back(n);
                 // Fila longa demais: descarta as mais antigas ainda não vistas.
