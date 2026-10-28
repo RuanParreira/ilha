@@ -237,7 +237,15 @@ impl Ilha {
         } else {
             Motion::SOFT
         };
-        self.leaving = Some(self.shown);
+        // Troca de página com a ilha aberta (player ↔ calendário): sem
+        // crossfade. O botão clicado fica sob o cursor, ainda "aceso", e
+        // aparecia sobreposto à página nova enquanto a antiga sumia.
+        let page_switch = |m: Mode| matches!(m, Mode::Expanded | Mode::Calendar);
+        self.leaving = if page_switch(mode) && page_switch(self.shown) {
+            None
+        } else {
+            Some(self.shown)
+        };
         self.shown = mode;
         self.anim.set_target(mode.size(), motion);
         self.anim.restart_fade();
