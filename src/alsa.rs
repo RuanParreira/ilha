@@ -15,21 +15,49 @@ pub struct Control {
 }
 
 impl Control {
+    /// Nome como no `alsamixer`: "PCM", "PCM 1"...
     pub fn label(&self) -> String {
         if self.index == 0 {
             self.name.clone()
         } else {
-            format!("{} {}", self.name, self.index + 1)
+            format!("{} {}", self.name, self.index)
         }
     }
 
     pub fn is_stereo(&self) -> bool {
         self.channels.len() == 2
     }
+}
 
-    pub fn balanced(&self) -> bool {
-        self.channels.windows(2).all(|w| w[0] == w[1])
+/// Valores que deixam tudo igual: para cada grupo de controles com o mesmo
+/// nome ("PCM" e "PCM 1"), todos os canais recebem o valor do primeiro canal
+/// do controle de índice 0. É o que o PipeWire mexe ao mudar o volume do
+/// sistema; os outros ficam para trás e o fone desbalanceia.
+pub fn equalized(controls: &[Control]) -> Vec<(usize, Vec<u8>)> {
+    let mut changes = Vec::new();
+    for (i, control) in controls.iter().enumerate() {
+        let Some(reference) = controls
+            .iter()
+            .find(|c| c.name == control.name && c.index == 0)
+            .and_then(|c| c.channels.first().copied())
+        else {
+            continue;
+        };
+        if control.channels.iter().any(|&v| v != reference) {
+            changes.push((i, vec![reference; control.channels.len()]));
+        }
     }
+    changes
+}
+
+/// Lê a placa e iguala o que estiver diferente. Devolve se mudou algo.
+pub async fn equalize(card: u32) -> bool {
+    let controls = read(card).await;
+    let changes = equalized(&controls);
+    for (i, channels) in &changes {
+        set(card, &controls[*i], channels);
+    }
+    !changes.is_empty()
 }
 
 /// Controles de reprodução da placa `card`.
@@ -137,9 +165,22 @@ Simple mixer control 'Mic',0
         assert_eq!(controls.len(), 2);
         assert_eq!(controls[0].label(), "PCM");
         assert_eq!(controls[0].channels, [52, 47]);
-        assert!(controls[0].is_stereo() && !controls[0].balanced());
-        assert_eq!(controls[1].label(), "PCM 2");
+        assert!(controls[0].is_stereo());
+        assert_eq!(controls[1].label(), "PCM 1");
         assert_eq!(controls[1].channels, [53]);
-        assert!(controls[1].balanced());
+        assert!(!controls[1].is_stereo());
+    }
+
+    #[test]
+    fn equalizes_against_the_first_channel_of_index_zero() {
+        let changes = equalized(&parse(FUXI));
+        // PCM (52, 47) → 52, 52; PCM 1 (53) → 52.
+        assert_eq!(changes, [(0, vec![52, 52]), (1, vec![52])]);
+        let fixed: Vec<Control> = parse(FUXI)
+            .into_iter()
+            .zip([vec![52, 52], vec![52]])
+            .map(|(c, channels)| Control { channels, ..c })
+            .collect();
+        assert!(equalized(&fixed).is_empty());
     }
 }

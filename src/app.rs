@@ -153,7 +153,7 @@ impl Mode {
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
             Mode::Mixer => (544.0, 326.0),
-            Mode::Hardware => (544.0, 266.0),
+            Mode::Hardware => (544.0, 292.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -237,6 +237,8 @@ struct Ilha {
     output_menu: bool,
     /// Controles de hardware da placa da saída atual (página Ajustes).
     alsa: Vec<alsa::Control>,
+    /// Igualar PCM e PCM 1 sozinho a cada mudança de volume (salvo em disco).
+    hw_sync: bool,
     /// Debug: abre o menu de saídas na primeira vez que o player/mixer aparecer.
     debug_menu: bool,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
@@ -298,8 +300,11 @@ pub enum Message {
     AlsaLoaded(Vec<alsa::Control>),
     /// Controle, canal (0 = E/mono, 1 = D) e valor.
     AlsaSet(usize, usize, u8),
-    /// Iguala esquerdo e direito de um controle.
-    AlsaBalance(usize),
+    /// Iguala todos os controles da placa (PCM, PCM 1, E e D).
+    AlsaEqualize,
+    /// Resultado de uma igualada automática (se mudou algo).
+    AlsaSynced(bool),
+    ToggleHwSync,
     AlsaTick,
     CloseOutputMenu,
     MixerVolume(MixerTarget, u8),
@@ -886,6 +891,23 @@ impl Ilha {
     }
 
     fn on_volume(&mut self, new: Volume) -> Task<Message> {
+        let event = self.volume_event(new);
+        Task::batch([event, self.sync_hardware()])
+    }
+
+    /// O PipeWire, ao mudar o volume do sistema, mexe só no "PCM" da placa;
+    /// o "PCM 1" fica para trás e o fone desbalanceia. Com a opção ligada,
+    /// iguala os dois a cada mudança.
+    fn sync_hardware(&self) -> Task<Message> {
+        match self.volume.as_ref().and_then(|v| v.alsa_card) {
+            Some(card) if self.hw_sync => {
+                cosmic::task::future(async move { Message::AlsaSynced(alsa::equalize(card).await) })
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn volume_event(&mut self, new: Volume) -> Task<Message> {
         let Some(old) = self.volume.replace(new.clone()) else {
             // Primeiro valor é só o estado inicial.
             return Task::none();
@@ -1267,6 +1289,21 @@ impl Ilha {
             .align_y(Alignment::Center)
             .into(),
         ];
+        // Sincronizar sozinho + igualar agora (só aparece se estiver diferente).
+        let mut sync_row = widget::row::with_children(vec![
+            check_button(
+                "Manter PCM e PCM 1 iguais",
+                self.hw_sync,
+                Message::ToggleHwSync,
+                alpha,
+            ),
+            widget::Space::new().width(Length::Fill).into(),
+        ])
+        .align_y(Alignment::Center);
+        if !alsa::equalized(&self.alsa).is_empty() {
+            sync_row = sync_row.push(chip_button("Igualar agora", Message::AlsaEqualize, alpha));
+        }
+        rows.push(sync_row.into());
         if volume.alsa_card.is_none() || self.alsa.is_empty() {
             rows.push(
                 text::caption("Esta saída não tem controles de hardware.")
@@ -1275,13 +1312,10 @@ impl Ilha {
             );
         }
         for (ci, control) in self.alsa.iter().enumerate().take(ALSA_MAX_CONTROLS) {
-            let mut title = widget::row::with_children(vec![
+            let title = widget::row::with_children(vec![
                 text::body(control.label()).width(Length::Fill).into(),
             ])
             .align_y(Alignment::Center);
-            if control.is_stereo() && !control.balanced() {
-                title = title.push(chip_button("Igualar E/D", Message::AlsaBalance(ci), alpha));
-            }
             let mut block = vec![title.into()];
             let names: &[&'static str] = if control.is_stereo() {
                 &["E", "D"]
@@ -2006,6 +2040,83 @@ fn small_icon_button(
         .into()
 }
 
+/// Caixinha de marcar com texto.
+fn check_button(
+    label: &'static str,
+    checked: bool,
+    on_press: Message,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let mark: Element<'static, Message> = if checked {
+        faded_icon("object-select-symbolic", 12, alpha).into()
+    } else {
+        widget::Space::new().width(Length::Fixed(12.0)).into()
+    };
+    let boxed = container(mark)
+        .width(Length::Fixed(18.0))
+        .height(Length::Fixed(18.0))
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: checked.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.18 * alpha).into()),
+                border: Border {
+                    radius: 5.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.4 * alpha),
+                },
+                ..Default::default()
+            }
+        }));
+    let style = move |_highlighted: bool| button::Style {
+        text_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        ..Default::default()
+    };
+    button::custom(
+        widget::row::with_children(vec![boxed.into(), text::caption(label).size(12).into()])
+            .spacing(8)
+            .align_y(Alignment::Center),
+    )
+    .padding([4, 0])
+    .on_press(on_press)
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| style(false)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |_, _| style(true)),
+        pressed: Box::new(move |_, _| style(true)),
+    })
+    .into()
+}
+
+/// Arquivo da preferência "manter PCM e PCM 1 iguais" (`1`/`0`).
+fn hw_sync_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::Path::new(&home).join(".config/ilha/sync-hardware"))
+}
+
+/// Ligado por padrão (é o problema que a opção resolve).
+fn load_hw_sync() -> bool {
+    hw_sync_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_none_or(|s| s.trim() != "0")
+}
+
+fn save_hw_sync(on: bool) {
+    let Some(path) = hw_sync_path() else {
+        return;
+    };
+    let result = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, if on { "1" } else { "0" }));
+    if let Err(err) = result {
+        tracing::warn!(?err, "não consegui salvar a preferência");
+    }
+}
+
 /// Botão-pílula com texto, como "Lyrics" no Vorssaint.
 fn chip_button(label: &'static str, on_press: Message, alpha: f32) -> Element<'static, Message> {
     let style = move |highlighted: bool| button::Style {
@@ -2258,6 +2369,7 @@ impl Application for Ilha {
             mixer_drag: None,
             output_menu: false,
             alsa: Vec::new(),
+            hw_sync: load_hw_sync(),
             // Debug: `ILHA_DEBUG_MENU=1` abre o menu de saídas (player ou mixer).
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
             position: None,
@@ -2497,15 +2609,27 @@ impl Application for Ilha {
                 }
                 Task::none()
             }
-            Message::AlsaBalance(control) => {
+            Message::AlsaEqualize => {
                 let card = self.volume.as_ref().and_then(|v| v.alsa_card);
-                if let (Some(card), Some(c)) = (card, self.alsa.get_mut(control)) {
-                    let sum: u32 = c.channels.iter().map(|&v| u32::from(v)).sum();
-                    let avg = (sum / c.channels.len().max(1) as u32) as u8;
-                    c.channels.iter_mut().for_each(|v| *v = avg);
-                    alsa::set(card, c, &c.channels);
+                if let Some(card) = card {
+                    for (i, channels) in alsa::equalized(&self.alsa) {
+                        alsa::set(card, &self.alsa[i], &channels);
+                        self.alsa[i].channels = channels;
+                    }
                 }
                 Task::none()
+            }
+            Message::AlsaSynced(changed) => {
+                if changed && self.shown == Mode::Hardware {
+                    self.fetch_alsa()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ToggleHwSync => {
+                self.hw_sync = !self.hw_sync;
+                save_hw_sync(self.hw_sync);
+                self.sync_hardware()
             }
             Message::ToggleOutputMenu => {
                 self.output_menu = !self.output_menu;
