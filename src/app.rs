@@ -2429,7 +2429,11 @@ impl Application for Ilha {
                 iced::Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
                 iced::Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
                 // Foco foi para outra janela (clique fora) ou Esc: fecha.
-                iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Close),
+                // (Superfícies layer-shell emitem o evento de layer, não o de
+                // janela.)
+                iced::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
+                    event::wayland::Event::Layer(event::wayland::LayerEvent::Unfocused, ..),
+                )) => Some(Message::Close),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(keyboard::key::Named::Escape),
                     ..
