@@ -1,0 +1,120 @@
+//! Volume da saída padrão via `pactl` (PipeWire-Pulse).
+//!
+//! Usa `pactl subscribe` para saber quando algo mudou e `pactl list sinks`
+//! para ler o estado. Sem bibliotecas nativas (nada para instalar com sudo) e
+//! sem polling. Saída em texto com `LC_ALL=C.UTF-8`: chaves em inglês e nomes
+//! com acento intactos (o modo JSON do pactl rejeita caracteres não-ASCII).
+
+use std::process::Stdio;
+use std::time::Duration;
+
+use futures::SinkExt;
+use futures::channel::mpsc::Sender;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+
+const DEBOUNCE: Duration = Duration::from_millis(30);
+const RESTART_DELAY: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Volume {
+    /// Nome interno da saída; muda quando a saída padrão muda.
+    pub sink: String,
+    pub description: String,
+    pub percent: u8,
+    pub muted: bool,
+}
+
+/// Stream que emite o volume da saída padrão sempre que ele muda.
+/// O primeiro valor é o estado inicial.
+pub fn watch() -> impl futures::Stream<Item = Volume> {
+    cosmic::iced::stream::channel(8, |mut tx: Sender<Volume>| async move {
+        let mut last = None;
+        loop {
+            if let Err(err) = follow(&mut tx, &mut last).await {
+                tracing::warn!(?err, "pactl subscribe terminou; reiniciando");
+            }
+            if tx.is_closed() {
+                return;
+            }
+            tokio::time::sleep(RESTART_DELAY).await;
+        }
+    })
+}
+
+async fn follow(tx: &mut Sender<Volume>, last: &mut Option<Volume>) -> std::io::Result<()> {
+    let mut child = pactl()
+        .arg("subscribe")
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().expect("stdout piped");
+    let mut lines = BufReader::new(stdout).lines();
+
+    // Estado inicial antes de esperar eventos.
+    emit_if_changed(tx, last).await;
+
+    while let Some(line) = lines.next_line().await? {
+        // Mudança de volume/mute vem como evento de sink; troca da saída
+        // padrão, como evento de server.
+        if !(line.contains("on sink #") || line.contains("on server")) {
+            continue;
+        }
+        tokio::time::sleep(DEBOUNCE).await;
+        emit_if_changed(tx, last).await;
+        if tx.is_closed() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn emit_if_changed(tx: &mut Sender<Volume>, last: &mut Option<Volume>) {
+    let current = read().await;
+    if current.is_some() && current != *last {
+        if let Some(v) = &current {
+            let _ = tx.send(v.clone()).await;
+        }
+        *last = current;
+    }
+}
+
+fn pactl() -> Command {
+    let mut cmd = Command::new("pactl");
+    cmd.env("LC_ALL", "C.UTF-8").stderr(Stdio::null());
+    cmd
+}
+
+async fn read() -> Option<Volume> {
+    let default = pactl().arg("get-default-sink").output().await.ok()?;
+    let default = String::from_utf8_lossy(&default.stdout).trim().to_owned();
+    let list = pactl().args(["list", "sinks"]).output().await.ok()?;
+    parse_sink(&String::from_utf8_lossy(&list.stdout), &default)
+}
+
+/// Extrai a saída `name` da listagem em texto de `pactl list sinks`.
+fn parse_sink(listing: &str, name: &str) -> Option<Volume> {
+    let block = listing
+        .split("\nSink #")
+        .find(|block| block.lines().any(|l| l.trim() == format!("Name: {name}")))?;
+
+    let field = |key: &str| {
+        block
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key).map(str::trim))
+    };
+
+    // "front-left: 65059 /  99% / -0.19 dB,   front-right: ..." → média dos canais.
+    let percents: Vec<u32> = field("Volume:")?
+        .split('/')
+        .filter_map(|part| part.trim().strip_suffix('%')?.parse().ok())
+        .collect();
+    let percent = percents.iter().sum::<u32>() / percents.len().max(1) as u32;
+
+    Some(Volume {
+        sink: name.to_owned(),
+        description: field("Description:").unwrap_or(name).to_owned(),
+        percent: percent.min(u32::from(u8::MAX)) as u8,
+        muted: field("Mute:") == Some("yes"),
+    })
+}

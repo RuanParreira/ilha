@@ -3,6 +3,7 @@ mod app;
 mod battery;
 mod media;
 mod shape;
+mod volume;
 
 use tracing_subscriber::EnvFilter;
 

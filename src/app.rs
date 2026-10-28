@@ -24,6 +24,7 @@ use crate::anim::{IslandAnim, smoothstep};
 use crate::battery::{self, Battery};
 use crate::media::{self, Command, Media};
 use crate::shape::IslandShape;
+use crate::volume::{self, Volume};
 
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
@@ -36,6 +37,7 @@ const ART_SIZE: f32 = 56.0;
 const ART_PIXELS: u32 = 112;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
+const VOLUME_EVENT_DURATION: Duration = Duration::from_millis(1500);
 /// Tempo com o cursor parado sobre a ilha antes de ela abrir.
 const HOVER_DELAY: Duration = Duration::from_millis(150);
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
@@ -80,6 +82,22 @@ enum Event {
     Unplugged(u8),
     Full,
     Low(u8),
+    Volume {
+        percent: u8,
+        muted: bool,
+    },
+    /// Saída de áudio padrão mudou (ex.: fone conectado).
+    Output(String),
+}
+
+impl Event {
+    fn duration(&self) -> Duration {
+        match self {
+            // Curto: some logo depois que a pessoa para de mexer no volume.
+            Event::Volume { .. } => VOLUME_EVENT_DURATION,
+            _ => EVENT_DURATION,
+        }
+    }
 }
 
 struct Ilha {
@@ -88,6 +106,7 @@ struct Ilha {
     now: DateTime<Local>,
     media: Option<Media>,
     battery: Option<Battery>,
+    volume: Option<Volume>,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
     position: Option<Duration>,
     /// Capa já recortada, e o arquivo de onde veio.
@@ -122,6 +141,7 @@ pub enum Message {
     ArtLoaded(PathBuf, Option<image::Handle>),
     Position(Option<Duration>),
     BatteryChanged(Battery),
+    VolumeChanged(Volume),
     EventExpired(u64),
     MediaLingerExpired(u64),
     Noop,
@@ -237,9 +257,10 @@ impl Ilha {
     fn show_event(&mut self, event: Event) -> Task<Message> {
         self.event_seq += 1;
         let seq = self.event_seq;
+        let duration = event.duration();
         self.event = Some((event, seq));
         cosmic::task::future(async move {
-            tokio::time::sleep(EVENT_DURATION).await;
+            tokio::time::sleep(duration).await;
             Message::EventExpired(seq)
         })
     }
@@ -306,6 +327,8 @@ impl Ilha {
 
     fn view_event(&self, event: &Event) -> Element<'_, Message> {
         let (icon_name, label) = match event {
+            Event::Volume { percent, muted } => return self.view_volume(*percent, *muted),
+            Event::Output(name) => ("audio-speakers-symbolic", name.clone()),
             Event::Charging(p) => (
                 "battery-good-charging-symbolic",
                 format!("Carregando · {p}%"),
@@ -316,11 +339,74 @@ impl Ilha {
         };
         widget::row::with_children(vec![
             icon::from_name(icon_name).size(16).into(),
-            text::body(label).into(),
+            text::body(label).ellipsize(ONE_LINE).into(),
         ])
         .spacing(10)
         .align_y(Alignment::Center)
         .into()
+    }
+
+    fn view_volume(&self, percent: u8, muted: bool) -> Element<'_, Message> {
+        let icon_name = match percent {
+            _ if muted => "audio-volume-muted-symbolic",
+            0 => "audio-volume-muted-symbolic",
+            1..=33 => "audio-volume-low-symbolic",
+            34..=66 => "audio-volume-medium-symbolic",
+            67..=100 => "audio-volume-high-symbolic",
+            _ => "audio-volume-overamplified-symbolic",
+        };
+        let frac = if muted {
+            0.0
+        } else {
+            f32::from(percent.min(100)) / 100.0
+        };
+        widget::row::with_children(vec![
+            icon::from_name(icon_name).size(16).into(),
+            self.thin_bar(frac),
+            text::caption(format!("{percent}%"))
+                .width(Length::Fixed(32.0))
+                .align_x(Alignment::End)
+                .into(),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// Barra fina branca, que acompanha o fade do conteúdo.
+    fn thin_bar(&self, frac: f32) -> Element<'static, Message> {
+        let alpha = self.content_alpha();
+        ProgressBar::new(0.0..=1.0, frac)
+            .length(Length::Fill)
+            .girth(4)
+            .class(cosmic::theme::ProgressBar::custom(move |_| {
+                progress_bar::Style {
+                    background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
+                    bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                }
+            }))
+            .into()
+    }
+
+    fn on_volume(&mut self, new: Volume) -> Task<Message> {
+        let Some(old) = self.volume.replace(new.clone()) else {
+            // Primeiro valor é só o estado inicial.
+            return Task::none();
+        };
+        if new.sink != old.sink {
+            self.show_event(Event::Output(new.description))
+        } else if new.percent != old.percent || new.muted != old.muted {
+            self.show_event(Event::Volume {
+                percent: new.percent,
+                muted: new.muted,
+            })
+        } else {
+            Task::none()
+        }
     }
 
     fn view_expanded(&self) -> Element<'_, Message> {
@@ -404,24 +490,11 @@ impl Ilha {
         if let Some(length) = media.length {
             let position = self.position.unwrap_or_default().min(length);
             let frac = position.as_secs_f32() / length.as_secs_f32();
-            let alpha = self.content_alpha();
-            let bar = ProgressBar::new(0.0..=1.0, frac)
-                .length(Length::Fill)
-                .girth(4)
-                .class(cosmic::theme::ProgressBar::custom(move |_| {
-                    progress_bar::Style {
-                        background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
-                        bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
-                        border: Border {
-                            radius: 2.0.into(),
-                            ..Default::default()
-                        },
-                    }
-                }));
+            let bar = self.thin_bar(frac);
             column = column.push(
                 widget::row::with_children(vec![
                     text::caption(fmt_duration(position)).into(),
-                    bar.into(),
+                    bar,
                     text::caption(fmt_duration(length)).into(),
                 ])
                 .spacing(10)
@@ -556,6 +629,7 @@ impl Application for Ilha {
             now: Local::now(),
             media: None,
             battery: None,
+            volume: None,
             position: None,
             art: None,
             event: None,
@@ -668,6 +742,7 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
+            Message::VolumeChanged(v) => self.on_volume(v),
             Message::EventExpired(seq) => {
                 if self.event.as_ref().is_some_and(|(_, s)| *s == seq) {
                     self.event = None;
@@ -739,6 +814,7 @@ impl Application for Ilha {
             Subscription::run(minute_ticks).map(|()| Message::MinuteTick),
             Subscription::run(media::watch).map(Message::MediaChanged),
             Subscription::run(battery::watch).map(Message::BatteryChanged),
+            Subscription::run(volume::watch).map(Message::VolumeChanged),
             // A região de input da superfície é exatamente a ilha, então
             // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
             // do iced não detecta a saída quando o cursor deixa a superfície.)

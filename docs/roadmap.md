@@ -12,6 +12,9 @@
 - [x] Início automático (serviço systemd de usuário)
 - [x] Capa do álbum (`file://`) no expandido e miniatura no modo mídia
 - [x] Barra de progresso com tempo atual / duração
+- [x] Tolerância de 4 s antes de sair do modo mídia (sem piscar em seek)
+- [x] Atraso de 150 ms no hover
+- [x] Aviso de volume e de troca de saída de áudio
 
 ## Próximas features
 
@@ -22,14 +25,14 @@
 - [ ] Visualizador/ondas simples enquanto toca
 
 ### Sistema
-- [ ] Volume e brilho como aviso transitório (substituir/combinar com o OSD do COSMIC)
+- [ ] Brilho como aviso transitório
+- [ ] Decidir convivência com o OSD de volume do COSMIC (hoje os dois aparecem)
 - [ ] Notificações na ilha (monitorar `org.freedesktop.Notifications` sem substituir o daemon do COSMIC)
 - [ ] Microfone/câmera em uso (indicador de privacidade)
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada
 - [ ] Clique no relógio abre calendário (o painel perdeu o do applet de tempo)
 
 ### Comportamento
-- [ ] Pequeno atraso antes de expandir no hover (evitar abrir sem querer ao ir para o topo da tela)
 - [ ] Esconder/encolher em tela cheia (hoje fica por cima por estar em `Overlay`)
 - [ ] Suporte a múltiplos monitores (hoje `IcedOutput::Active`)
 
