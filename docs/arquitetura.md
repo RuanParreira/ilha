@@ -37,14 +37,14 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Compact` | padrão | 190×32 (altura do painel) |
 | `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
-| `Expanded` | cursor sobre a ilha, com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
-| `Calendar` | cursor sobre a ilha sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
+| `Expanded` | ilha aberta (clique), com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
+| `Calendar` | ilha aberta sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
 | `Mixer` | volume geral + uma barra vertical por app tocando som (até 4), mudo, seletor de saída | 544×326 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
-Prioridade: evento > notificação > tela cheia (`Hidden`) > `hovered` > mídia tocando > compacto. Avisos e notificações aparecem também sobre tela cheia; hover sobre notificação não expande (`mode()` / `resting_mode()`).
+Prioridade: evento > notificação > tela cheia (`Hidden`) > aberta (`open`) > mídia tocando > compacto. Avisos e notificações aparecem também sobre tela cheia. Abre com clique; fecha ao perder o foco (clique em outra janela) ou Esc; mouse em cima de notificação a segura (`mode()` / `resting_mode()`).
 
 ## Fluxo de uma mudança
 

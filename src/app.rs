@@ -10,6 +10,7 @@ use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, get_layer_surface, set_input_zone,
+    set_keyboard_interactivity,
 };
 use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
@@ -18,7 +19,9 @@ use cosmic::iced::widget::progress_bar::{self, ProgressBar};
 use cosmic::iced::widget::slider;
 use cosmic::iced::widget::{Stack, canvas, image};
 use cosmic::iced::window::Id as SurfaceId;
-use cosmic::iced::{self, Alignment, Border, Color, Length, Rectangle, Subscription, event, mouse};
+use cosmic::iced::{
+    self, Alignment, Border, Color, Length, Rectangle, Subscription, event, keyboard, mouse,
+};
 use cosmic::widget::{self, button, container, icon, mouse_area, text};
 use cosmic::{Application, Apply, Element};
 use futures::SinkExt;
@@ -74,8 +77,6 @@ const NOTIFICATION_DURATION: Duration = Duration::from_secs(4);
 /// Com o mouse sobre a notificação, confere de novo depois deste tempo.
 const NOTIFICATION_HOVER_RECHECK: Duration = Duration::from_millis(1500);
 const MAX_QUEUED_NOTIFICATIONS: usize = 5;
-/// Tempo com o cursor parado sobre a ilha antes de ela abrir.
-const HOVER_DELAY: Duration = Duration::from_millis(150);
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const LOW_BATTERY: u8 = 15;
@@ -247,9 +248,8 @@ struct Ilha {
     notification_seq: u64,
     /// Há janela em tela cheia na área de trabalho ativa.
     fullscreen: bool,
-    /// Cursor entrou e espera `HOVER_DELAY` para abrir (número de série).
-    hover_pending: Option<u64>,
-    hover_seq: u64,
+    /// Aberta por um clique; fecha ao perder o foco (clique fora) ou com Esc.
+    open: bool,
     /// Modo cujo conteúdo está sendo mostrado.
     shown: Mode,
     /// Modo anterior, cujo conteúdo ainda some em crossfade.
@@ -262,7 +262,8 @@ pub enum Message {
     MinuteTick,
     Frame(Instant),
     Hover(bool),
-    HoverConfirmed(u64),
+    Open,
+    Close,
     MediaChanged(Option<Media>),
     MediaCommand(Command),
     PositionTick,
@@ -318,7 +319,7 @@ impl Ilha {
             Mode::Notification
         } else if self.fullscreen {
             Mode::Hidden
-        } else if self.hovered {
+        } else if self.open {
             match self.page {
                 Page::Player if self.media.is_some() => Mode::Expanded,
                 Page::Claude if self.claude.is_some() => Mode::Claude,
@@ -432,7 +433,7 @@ impl Ilha {
                 Task::none()
             }
         };
-        let position = if self.hovered {
+        let position = if self.open {
             self.refresh_player()
         } else {
             Task::none()
@@ -480,6 +481,24 @@ impl Ilha {
             }
             None => volume::set(percent),
         }
+    }
+
+    /// Fecha a ilha aberta e devolve o foco do teclado (desligar e religar a
+    /// interatividade faz o compositor tirar o foco dela; sem isso, depois
+    /// de um Esc a pessoa ficaria digitando "no vazio").
+    fn close(&mut self) -> Task<Message> {
+        if !self.open {
+            return Task::none();
+        }
+        self.open = false;
+        self.output_menu = false;
+        // Na próxima abertura, volta ao player e ao mês atual.
+        self.page = Page::Player;
+        self.month_offset = 0;
+        Task::batch([
+            set_keyboard_interactivity(self.surface, KeyboardInteractivity::None),
+            set_keyboard_interactivity(self.surface, KeyboardInteractivity::OnDemand),
+        ])
     }
 
     fn fetch_position(&self) -> Task<Message> {
@@ -828,8 +847,8 @@ impl Ilha {
         };
         if new.sink != old.sink {
             self.show_event(Event::Output(new.description))
-        } else if self.hovered {
-            // Mexendo no slider do player: ele já mostra o volume.
+        } else if self.open {
+            // Ilha aberta (slider do player/mixer): ela já mostra o volume.
             Task::none()
         } else if new.percent != old.percent || new.muted != old.muted {
             self.show_event(Event::Volume {
@@ -2022,7 +2041,6 @@ impl Application for Ilha {
             art: None,
             event: None,
             event_seq: 0,
-            hover_pending: None,
             // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|mixer` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
                 Ok("calendar") => Page::Calendar,
@@ -2035,12 +2053,12 @@ impl Application for Ilha {
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,
-            hover_seq: 0,
             latest_media: None,
             linger: None,
             linger_seq: 0,
+            hovered: false,
             // Debug: abre já expandida, para validar o layout por screenshot.
-            hovered: std::env::var_os("ILHA_DEBUG_EXPANDED").is_some(),
+            open: std::env::var_os("ILHA_DEBUG_EXPANDED").is_some(),
             shown: Mode::Compact,
             leaving: None,
             anim: IslandAnim::new(Mode::Compact.size()),
@@ -2050,7 +2068,10 @@ impl Application for Ilha {
             id: surface,
             // Acima do painel, que também usa a camada Top.
             layer: Layer::Overlay,
-            keyboard_interactivity: KeyboardInteractivity::None,
+            // Clicar na ilha dá o foco a ela; clicar em outra janela tira, e
+            // é assim que ela sabe que deve fechar (cliques fora da superfície
+            // não chegam até ela).
+            keyboard_interactivity: KeyboardInteractivity::OnDemand,
             anchor: Anchor::TOP,
             namespace: "ilha".into(),
             // Encostada na borda de cima, sobre o painel do COSMIC.
@@ -2085,36 +2106,20 @@ impl Application for Ilha {
                 self.anim.step(now);
                 Task::none()
             }
-            Message::Hover(true) => {
-                // Só abre se o cursor ficar um instante: passar pela ilha a
-                // caminho das abas do navegador não deve abri-la.
-                self.hover_seq += 1;
-                let seq = self.hover_seq;
-                self.hover_pending = Some(seq);
-                cosmic::task::future(async move {
-                    tokio::time::sleep(HOVER_DELAY).await;
-                    Message::HoverConfirmed(seq)
-                })
-            }
-            Message::Hover(false) => {
-                self.hover_pending = None;
-                self.hovered = false;
-                self.output_menu = false;
-                // Na próxima abertura, volta ao player e ao mês atual.
-                self.page = Page::Player;
-                self.month_offset = 0;
+            // O cursor sobre a ilha só segura notificações; abrir é no clique.
+            Message::Hover(hovered) => {
+                self.hovered = hovered;
                 Task::none()
             }
-            Message::HoverConfirmed(seq) => {
-                if self.hover_pending == Some(seq) {
-                    self.hover_pending = None;
-                    self.hovered = true;
-                    // Atualiza a barra já na abertura, sem esperar o próximo tick.
-                    self.refresh_player()
-                } else {
-                    Task::none()
+            Message::Open => {
+                if self.open || self.fullscreen {
+                    return Task::none();
                 }
+                self.open = true;
+                // Atualiza barra e volume já na abertura.
+                self.refresh_player()
             }
+            Message::Close => self.close(),
             Message::MediaChanged(media) => self.on_media(media),
             Message::MediaLingerExpired(seq) => {
                 if self.linger == Some(seq) {
@@ -2342,11 +2347,12 @@ impl Application for Ilha {
             Message::NotificationExpired(_) => Task::none(),
             Message::Fullscreen(fullscreen) => {
                 self.fullscreen = fullscreen;
+                self.hovered &= !fullscreen;
                 if fullscreen {
-                    self.hover_pending = None;
-                    self.hovered = false;
+                    self.close()
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::VolumeChanged(v) => self.on_volume(v),
             Message::EventExpired(seq) => {
@@ -2392,10 +2398,19 @@ impl Application for Ilha {
             layers.push(self.nav_layer(alpha));
         }
 
-        Stack::with_children(layers)
+        let layers = Stack::with_children(layers)
             .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            .height(Length::Fill);
+        // Fechada: um clique em qualquer parte abre. (Notificações têm o
+        // próprio clique, que abre o app.)
+        if self.open || self.shown == Mode::Notification {
+            layers.into()
+        } else {
+            mouse_area(layers)
+                .on_press(Message::Open)
+                .interaction(mouse::Interaction::Pointer)
+                .into()
+        }
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -2413,11 +2428,17 @@ impl Application for Ilha {
             event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
                 iced::Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
+                // Foco foi para outra janela (clique fora) ou Esc: fecha.
+                iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::Close),
+                iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::Close),
                 _ => None,
             }),
         ];
         // `Position` não emite sinal: consulta só enquanto a barra está visível.
-        if self.hovered && self.media.as_ref().is_some_and(|m| m.length.is_some()) {
+        if self.open && self.media.as_ref().is_some_and(|m| m.length.is_some()) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PositionTick));
         }
         if self.anim.running() {

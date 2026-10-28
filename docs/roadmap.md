@@ -13,7 +13,7 @@
 - [x] Capa do álbum (`file://`) no expandido e miniatura no modo mídia
 - [x] Barra de progresso com tempo atual / duração
 - [x] Tolerância de 4 s antes de sair do modo mídia (sem piscar em seek)
-- [x] Atraso de 150 ms no hover
+- [x] Abre com clique, fecha com clique fora (perda de foco) ou Esc
 - [x] Aviso de volume e de troca de saída de áudio
 - [x] Recolhe em tela cheia (avisos ainda aparecem por cima)
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
