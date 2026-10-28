@@ -48,6 +48,20 @@
 ### Claude Code
 - [x] % do limite do plano / tempo até resetar (via `claude -p /usage`; o mascote dorme quando acaba). Não está nos logs locais. O Vorssaint (GPL, macOS) obtém rodando o próprio `claude` no protocolo de controle estruturado (`get_usage`, o mesmo dado do `/usage`): o Claude Code consulta a conta com o login dele, sem o app tocar na credencial; janelas `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`. Ele também lê `~/.claude.json` → `cachedUsageUtilization` (aqui ausente). Exige rede (feita pelo Claude Code) e rodar `claude` periodicamente: decisão do usuário. Não copiar código (GPL).
 - [ ] Consumo por projeto
+- [ ] Se o parser de texto do `/usage` quebrar numa atualização do Claude Code: migrar para o `get_usage` do protocolo de controle (JSON estruturado).
+
+### Mascote do Claude
+Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando aprovação (hooks), comemorando, parado, dormindo (limite). Ideias, em ordem de prioridade:
+- [ ] **Aviso de "pronto!"**: fim do turno com você em outra janela → notificação na ilha ("Claude terminou · <projeto>") com o mascote comemorando, pelo sistema de notificações que já existe. Saber se o terminal está focado: `zcosmic_toplevel_info` (já usado em `fullscreen.rs`).
+- [ ] **Erro de ferramenta**: `"is_error":true` no `tool_result` → gota de suor, olhos arregalados.
+- [ ] **Limite quase no fim** (≥90% na sessão ou semana, via `/usage`) → cansado: olheira, suando, pula mais devagar.
+- [ ] **Você interrompeu**: `"text":"[Request interrupted by user` → susto com "!" e cai sentado.
+- [ ] **Várias sessões**: mais de um turno aberto ao mesmo tempo → um slime por sessão, lado a lado.
+- [ ] **Clique no mascote**: pulinho ou coraçãozinho.
+- [ ] **Compactando o contexto** (`/compact`): linha `compact_boundary` no log (conferir o formato) → varre com uma vassourinha.
+- [ ] **Parado há muito tempo**: senta, boceja; depois de horas cochila (sem o "z", que é do limite).
+- [ ] **De noite** (depois das 22h): touquinha de dormir.
+- [ ] Limitação conhecida: não há hook de "aprovado"; aprovado um comando longo, ele segue acenando até o comando terminar.
 
 ### Comportamento
 - [ ] Suporte a múltiplos monitores (hoje `IcedOutput::Active`)
