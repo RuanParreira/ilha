@@ -22,6 +22,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
 | `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? |
+| `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
 
@@ -35,9 +36,10 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
 | `Expanded` | cursor sobre a ilha | 420×176 |
+| `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
-Prioridade: tela cheia (só evento ou `Hidden`) > `hovered` > evento > mídia tocando > compacto (`mode()` / `resting_mode()`).
+Prioridade: evento > notificação > tela cheia (`Hidden`) > `hovered` > mídia tocando > compacto. Avisos e notificações aparecem também sobre tela cheia; hover sobre notificação não expande (`mode()` / `resting_mode()`).
 
 ## Fluxo de uma mudança
 
@@ -60,7 +62,7 @@ Cada conteúdo é montado no tamanho **final** do seu modo (`content_layer`), ce
 
 Duas molas (`Motion` em `anim.rs`):
 
-- `SNAPPY` (rigidez 320, amortecimento 28, razão ≈ 0,78, leve overshoot): abrir/fechar com o mouse (`Expanded`).
+- `SNAPPY` (rigidez 320, amortecimento 28, razão ≈ 0,78, leve overshoot): abrir/fechar com o mouse (`Expanded`) e notificações.
 - `SOFT` (110 / 21, criticamente amortecida, sem overshoot): trocas sozinhas (relógio ↔ mídia ↔ aviso ↔ escondida).
 
 `SURFACE_W/H` têm folga para o overshoot e para as orelhas (`EAR` = 10 px de cada lado). Ajustes finos: `Motion::*`, `FADE_IN_SECS`, `FADE_OUT_SECS` em `anim.rs`; `EAR`, `CORNER` em `shape.rs`.
@@ -72,9 +74,10 @@ Duas molas (`Motion` em `anim.rs`):
 - **Progresso**: `mpris:length` vem no metadata; `Position` é consultada a cada 1 s apenas com a ilha expandida e mídia com duração.
 - **UPower**: `PropertiesChanged` no `DisplayDevice`, fallback 60 s. Se `IsPresent` for falso (desktop), a stream termina sem emitir nada.
 - **Volume**: processo filho `pactl subscribe` (reiniciado se morrer); em eventos `on sink #`/`on server`, debounce de 30 ms e leitura de `pactl get-default-sink` + `pactl list sinks` em texto com `LC_ALL=C.UTF-8` (o modo `-f json` do pactl falha com acentos). Primeiro valor é só o estado inicial; depois, mudança de sink = aviso de saída, mudança de % ou mute = aviso de volume. Sem bibliotecas nativas (evita `libpulse-dev`/`libpipewire-dev`) e sem depender de crates GPL do cosmic-settings.
+- **Notificações**: só observa; o servidor continua sendo o `cosmic-notifications` (a ilha não pode invocar ações nem fechar notificações). Ícone: `image-data` (reduzido a 96 px) > `image-path` > `app_icon` como caminho > `app_icon`/`desktop-entry` como nome de ícone. Decodificação em `spawn_blocking`. Respeita o "Não perturbe" do COSMIC lendo `~/.config/cosmic/com.system76.CosmicNotifications/v1/do_not_disturb`.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
 
 ## Segurança / privacidade
 
-Sem rede, sem escrita em disco, sem root. Executa só `pactl` (leitura). Lê só metadados de mídia e bateria. Único comando enviado: play/pause/próxima/anterior ao clicar.
+Sem rede, sem escrita em disco, sem root. Executa só `pactl` (leitura). Lê metadados de mídia e bateria e **o conteúdo das notificações** (só para exibir; nada é guardado além da fila em memória). Único comando enviado: play/pause/próxima/anterior ao clicar.

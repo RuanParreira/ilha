@@ -1,5 +1,6 @@
 //! A ilha: superfície layer-shell no topo da tela que muda de forma.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::fullscreen;
 use crate::media::{self, Command, Media};
+use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
 use crate::volume::{self, Volume};
 
@@ -39,6 +41,10 @@ const ART_PIXELS: u32 = 112;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
 const VOLUME_EVENT_DURATION: Duration = Duration::from_millis(1500);
+const NOTIFICATION_DURATION: Duration = Duration::from_secs(4);
+/// Com o mouse sobre a notificação, confere de novo depois deste tempo.
+const NOTIFICATION_HOVER_RECHECK: Duration = Duration::from_millis(1500);
+const MAX_QUEUED_NOTIFICATIONS: usize = 5;
 /// Tempo com o cursor parado sobre a ilha antes de ela abrir.
 const HOVER_DELAY: Duration = Duration::from_millis(150);
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
@@ -63,6 +69,8 @@ enum Mode {
     Media,
     Event,
     Expanded,
+    /// Notificação do sistema (a primeira da fila).
+    Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
     Hidden,
 }
@@ -75,6 +83,7 @@ impl Mode {
             Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (420.0, 176.0),
+            Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
     }
@@ -125,6 +134,10 @@ struct Ilha {
     linger: Option<u64>,
     linger_seq: u64,
     hovered: bool,
+    /// Fila de notificações; a da frente é a exibida.
+    notifications: VecDeque<Notification>,
+    /// Série do temporizador da notificação exibida.
+    notification_seq: u64,
     /// Há janela em tela cheia na área de trabalho ativa.
     fullscreen: bool,
     /// Cursor entrou e espera `HOVER_DELAY` para abrir (número de série).
@@ -149,6 +162,8 @@ pub enum Message {
     ArtLoaded(PathBuf, Option<image::Handle>),
     Position(Option<Duration>),
     BatteryChanged(Battery),
+    NotificationReceived(Notification),
+    NotificationExpired(u64),
     Fullscreen(bool),
     VolumeChanged(Volume),
     EventExpired(u64),
@@ -169,13 +184,14 @@ impl Ilha {
     }
 
     fn mode(&self) -> Mode {
-        if self.fullscreen {
-            // Em tela cheia só avisos (volume, saída de áudio...) aparecem.
-            if self.event.is_some() {
-                Mode::Event
-            } else {
-                Mode::Hidden
-            }
+        // Avisos (volume...) passam na frente; notificações vêm em seguida e
+        // ficam paradas enquanto o mouse está sobre elas, sem expandir.
+        if self.event.is_some() {
+            Mode::Event
+        } else if !self.notifications.is_empty() {
+            Mode::Notification
+        } else if self.fullscreen {
+            Mode::Hidden
         } else if self.hovered {
             Mode::Expanded
         } else {
@@ -191,7 +207,9 @@ impl Ilha {
         }
         // Abrir/fechar com o mouse responde com a mola rápida; trocas
         // sozinhas (mídia começou, aviso, tela cheia) com a suave.
-        let motion = if mode == Mode::Expanded || self.shown == Mode::Expanded {
+        // Notificação "salta" como resposta a algo que chegou; mesma mola.
+        let snappy = |m: Mode| matches!(m, Mode::Expanded | Mode::Notification);
+        let motion = if snappy(mode) || snappy(self.shown) {
             Motion::SNAPPY
         } else {
             Motion::SOFT
@@ -328,8 +346,62 @@ impl Ilha {
             },
             Mode::Media => self.view_media(alpha),
             Mode::Compact => self.view_compact(),
+            Mode::Notification => match self.notifications.front() {
+                Some(n) => self.view_notification(n, alpha),
+                None => self.view_compact(),
+            },
             Mode::Hidden => widget::Space::new().into(),
         }
+    }
+
+    fn view_notification<'a>(&self, n: &'a Notification, alpha: f32) -> Element<'a, Message> {
+        let icon: Element<'_, Message> = match &n.icon {
+            notifications::Icon::Image(handle) => album_art(handle, 36.0, 8.0, alpha),
+            notifications::Icon::Named(name) => icon::from_name(name.as_str()).size(32).into(),
+            notifications::Icon::None => {
+                icon::from_name("preferences-system-notifications-symbolic")
+                    .size(24)
+                    .into()
+            }
+        };
+        let title = widget::row::with_children(vec![
+            text::heading(&n.summary)
+                .width(Length::Fill)
+                .ellipsize(ONE_LINE)
+                .into(),
+            text::caption(&n.app).ellipsize(ONE_LINE).into(),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut lines = vec![title.into()];
+        if !n.body.is_empty() {
+            lines.push(text::caption(&n.body).ellipsize(ONE_LINE).into());
+        }
+
+        widget::row::with_children(vec![
+            container(icon)
+                .width(Length::Fixed(36.0))
+                .align_x(Alignment::Center)
+                .into(),
+            widget::column::with_children(lines)
+                .width(Length::Fill)
+                .spacing(2)
+                .into(),
+        ])
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// Agenda o fim da notificação da frente da fila.
+    fn arm_notification(&mut self, duration: Duration) -> Task<Message> {
+        self.notification_seq += 1;
+        let seq = self.notification_seq;
+        cosmic::task::future(async move {
+            tokio::time::sleep(duration).await;
+            Message::NotificationExpired(seq)
+        })
     }
 
     fn view_compact(&self) -> Element<'_, Message> {
@@ -725,6 +797,8 @@ impl Application for Ilha {
             event: None,
             event_seq: 0,
             hover_pending: None,
+            notifications: VecDeque::new(),
+            notification_seq: 0,
             fullscreen: false,
             hover_seq: 0,
             latest_media: None,
@@ -834,6 +908,32 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
+            Message::NotificationReceived(n) => {
+                self.notifications.push_back(n);
+                // Fila longa demais: descarta as mais antigas ainda não vistas.
+                while self.notifications.len() > MAX_QUEUED_NOTIFICATIONS {
+                    self.notifications.remove(1);
+                }
+                if self.notifications.len() == 1 {
+                    self.arm_notification(NOTIFICATION_DURATION)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::NotificationExpired(seq) if seq == self.notification_seq => {
+                if self.hovered {
+                    // Mouse em cima: a pessoa está lendo.
+                    self.arm_notification(NOTIFICATION_HOVER_RECHECK)
+                } else {
+                    self.notifications.pop_front();
+                    if self.notifications.is_empty() {
+                        Task::none()
+                    } else {
+                        self.arm_notification(NOTIFICATION_DURATION)
+                    }
+                }
+            }
+            Message::NotificationExpired(_) => Task::none(),
             Message::Fullscreen(fullscreen) => {
                 self.fullscreen = fullscreen;
                 if fullscreen {
@@ -896,6 +996,7 @@ impl Application for Ilha {
             Subscription::run(battery::watch).map(Message::BatteryChanged),
             Subscription::run(volume::watch).map(Message::VolumeChanged),
             Subscription::run(fullscreen::watch).map(Message::Fullscreen),
+            Subscription::run(notifications::watch).map(Message::NotificationReceived),
             // A região de input da superfície é exatamente a ilha, então
             // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
             // do iced não detecta a saída quando o cursor deixa a superfície.)
