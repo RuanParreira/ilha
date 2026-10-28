@@ -77,6 +77,7 @@ const PLAYER_MENU_LIFT: f32 = 6.0;
 /// Configurações: altura de cada linha e topo dos menus da linha "Saída" e
 /// "Microfone" (logo abaixo do seletor).
 const SETTINGS_ROW: f32 = 32.0;
+const SETTINGS_ICON_SLOT: f32 = 18.0;
 /// Máximo de caracteres no seletor antes de cortar com "…".
 const SELECT_CHIP_CHARS: usize = 38;
 const SETTINGS_OUTPUT_MENU_TOP: f32 = 118.0;
@@ -1444,7 +1445,19 @@ impl Ilha {
             };
             rows.push(
                 widget::row::with_children(vec![
-                    small_icon_button(mic_icon, Message::ToggleMicMute, alpha),
+                    // Mesma coluna de ícone das linhas acima: o slider começa
+                    // alinhado com "Saída" e "Microfone".
+                    icon_slot(
+                        button::custom(faded_icon(mic_icon, 14, alpha))
+                            .padding(0)
+                            .on_press(Message::ToggleMicMute)
+                            .class(cosmic::theme::Button::Custom {
+                                active: Box::new(move |_, _| icon_button_style(alpha, false)),
+                                disabled: Box::new(move |_| icon_button_style(alpha, false)),
+                                hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+                                pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+                            }),
+                    ),
                     white_slider(
                         0..=100u8,
                         percent.min(100),
@@ -1987,6 +2000,14 @@ fn select_chip(label: &str, on_press: Message, alpha: f32) -> Element<'static, M
         .into()
 }
 
+/// Coluna de largura fixa para o ícone de cada linha (alinha as linhas).
+fn icon_slot<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fixed(SETTINGS_ICON_SLOT))
+        .align_x(Alignment::Center)
+        .into()
+}
+
 /// Linha de configuração: ícone, nome e o controle à direita.
 fn setting_row<'a>(
     icon_name: &'static str,
@@ -1995,7 +2016,7 @@ fn setting_row<'a>(
     alpha: f32,
 ) -> Element<'a, Message> {
     widget::row::with_children(vec![
-        faded_icon(icon_name, 14, alpha).into(),
+        icon_slot(faded_icon(icon_name, 14, alpha)),
         text::body(label).width(Length::Fill).into(),
         control,
     ])
