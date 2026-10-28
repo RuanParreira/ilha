@@ -79,6 +79,16 @@ async fn emit_if_changed(tx: &mut Sender<Volume>, last: &mut Option<Volume>) {
     }
 }
 
+/// Muda o volume da saída padrão. Não espera o `pactl`; o novo valor volta
+/// pelo `watch` como qualquer outra mudança.
+pub fn set(percent: u8) {
+    let mut cmd = std::process::Command::new("pactl");
+    cmd.args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{percent}%")]);
+    if let Err(err) = crate::spawn_detached(&mut cmd) {
+        tracing::warn!(?err, "não consegui mudar o volume");
+    }
+}
+
 fn pactl() -> Command {
     let mut cmd = Command::new("pactl");
     cmd.env("LC_ALL", "C.UTF-8").stderr(Stdio::null());

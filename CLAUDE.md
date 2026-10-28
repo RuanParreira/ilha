@@ -30,6 +30,8 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
 - **Largura animada arredondada para par** (`IslandAnim::size`), para o centro não cair em meio pixel.
 - **Hover vem de `CursorEntered`/`CursorLeft` da superfície**, não de `mouse_area`: o `mouse_area` do iced ignora a saída do cursor da superfície e a ilha ficava aberta. Funciona porque a região de input (`set_input_zone`) é exatamente o retângulo da ilha; ao mudar `Mode::size`, a zona de input acompanha em `retarget()`.
 - **Fade do conteúdo vem da cor do container** (`text_color`/`icon_color` com alpha de `content_alpha()`). Imagens e botões do cosmic **não herdam** essa cor: passe o alpha explicitamente (`Image::opacity`, `button::Style.icon_color`), senão surgem antes do fundo.
+- **Renderer é o tiny-skia (CPU), de propósito**: o feature `wgpu` do libcosmic sobe a RAM de ~29 MB para ~105 MB. No tiny-skia, sombras com desfoque estão desligadas no iced; o brilho da capa é imitado com camadas (`glowing_art`).
+- **Processos disparados do `update`** (pactl, gtk-launch) usam `crate::spawn_detached` (std + thread que faz `wait`), não `tokio::process`.
 - D-Bus é orientado a sinais (PropertiesChanged/NameOwnerChanged) com poll lento de fallback. Não voltar a polling rápido; em repouso o processo deve ficar em ~0% CPU.
 - **Capa do álbum é recortada em quadrado no código** (`load_art`, `spawn_blocking`): o widget de imagem não recorta com `ContentFit::Cover` e miniaturas 16:9 vazavam da ilha. Só `file://`; URLs `http(s)` são ignoradas de propósito (a ilha não acessa a rede).
 - `Position` do MPRIS não emite sinal: é consultada a cada 1 s **só enquanto expandida** com mídia.

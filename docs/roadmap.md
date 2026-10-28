@@ -19,12 +19,12 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
+- [x] Player redesenhado: capa grande com brilho, play em círculo branco, tempo restante, slider de volume e saída de áudio
 - [x] Consumo do Claude Code em cards (hoje com % do cache, agora/sessão, gráfico de 7 dias; ✳ quando trabalhando)
 
 ## Próximas features
 
 ### Mídia
-- [ ] Player no estilo Vorssaint: capa grande com brilho da cor da capa, play grande em círculo branco, tempo restante, volume e saída de áudio
 - [ ] Capa via `http(s)://` (Spotify) — exige acesso à rede; decidir antes
 - [ ] Clicar/arrastar na barra de progresso para pular (`SetPosition`)
 - [ ] Escolher entre vários players

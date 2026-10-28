@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
@@ -14,11 +15,12 @@ use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
     IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
 };
 use cosmic::iced::widget::progress_bar::{self, ProgressBar};
+use cosmic::iced::widget::slider;
 use cosmic::iced::widget::{Stack, canvas, image};
 use cosmic::iced::window::Id as SurfaceId;
 use cosmic::iced::{self, Alignment, Border, Color, Length, Rectangle, Subscription, event, mouse};
 use cosmic::widget::{self, button, container, icon, mouse_area, text};
-use cosmic::{Application, Element};
+use cosmic::{Application, Apply, Element};
 use futures::SinkExt;
 
 use crate::anim::{IslandAnim, Motion, smoothstep};
@@ -34,7 +36,7 @@ use crate::volume::{self, Volume};
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
 /// superfície a cada quadro fazia o conteúdo tremer.
-const SURFACE_W: u32 = 480;
+const SURFACE_W: u32 = 500;
 const SURFACE_H: u32 = 324;
 /// Altura da linha de cards "Hoje" / "Agora" (iguais lado a lado).
 const TOP_CARDS_HEIGHT: f32 = 96.0;
@@ -44,10 +46,11 @@ const TREND_HEIGHT: f32 = 40.0;
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Lado do círculo de cada dia no calendário.
 const DAY_CELL: f32 = 26.0;
-/// Lado da capa do álbum na ilha expandida.
-const ART_SIZE: f32 = 56.0;
+/// Capa no player expandido e quanto o brilho dela se espalha em volta.
+const PLAYER_ART: f32 = 112.0;
+const GLOW_SPREAD: f32 = 14.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
-const ART_PIXELS: u32 = 112;
+const ART_PIXELS: u32 = 224;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
 const VOLUME_EVENT_DURATION: Duration = Duration::from_millis(1500);
@@ -96,7 +99,7 @@ impl Mode {
             Mode::Compact => (190.0, 32.0),
             Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
-            Mode::Expanded => (420.0, 176.0),
+            Mode::Expanded => (440.0, 236.0),
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
             Mode::Notification => (380.0, 64.0),
@@ -143,10 +146,12 @@ struct Ilha {
     media: Option<Media>,
     battery: Option<Battery>,
     volume: Option<Volume>,
+    /// Valor do slider enquanto é arrastado (o `pactl` responde depois).
+    volume_drag: Option<u8>,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
     position: Option<Duration>,
     /// Capa já recortada, e o arquivo de onde veio.
-    art: Option<(PathBuf, image::Handle)>,
+    art: Option<(PathBuf, Art)>,
     /// Aviso atual e seu número de série (para ignorar expirações antigas).
     event: Option<(Event, u64)>,
     event_seq: u64,
@@ -188,7 +193,9 @@ pub enum Message {
     MediaChanged(Option<Media>),
     MediaCommand(Command),
     PositionTick,
-    ArtLoaded(PathBuf, Option<image::Handle>),
+    ArtLoaded(PathBuf, Option<Art>),
+    SetVolume(u8),
+    VolumeReleased,
     Position(Option<Duration>),
     BatteryChanged(Battery),
     ClaudeChanged(ClaudeStats),
@@ -624,7 +631,7 @@ impl Ilha {
             return self.view_compact(alpha);
         };
         let art: Element<'_, Message> = match &self.art {
-            Some((_, handle)) => album_art(handle, 20.0, 5.0, alpha),
+            Some((_, art)) => album_art(&art.handle, 20.0, 5.0, alpha),
             None => icon::from_name("audio-x-generic-symbolic").size(14).into(),
         };
         widget::row::with_children(vec![
@@ -662,14 +669,7 @@ impl Ilha {
     }
 
     fn view_volume(&self, percent: u8, muted: bool, alpha: f32) -> Element<'_, Message> {
-        let icon_name = match percent {
-            _ if muted => "audio-volume-muted-symbolic",
-            0 => "audio-volume-muted-symbolic",
-            1..=33 => "audio-volume-low-symbolic",
-            34..=66 => "audio-volume-medium-symbolic",
-            67..=100 => "audio-volume-high-symbolic",
-            _ => "audio-volume-overamplified-symbolic",
-        };
+        let icon_name = volume_icon(percent, muted);
         let frac = if muted {
             0.0
         } else {
@@ -695,6 +695,9 @@ impl Ilha {
         };
         if new.sink != old.sink {
             self.show_event(Event::Output(new.description))
+        } else if self.hovered {
+            // Mexendo no slider do player: ele já mostra o volume.
+            Task::none()
         } else if new.percent != old.percent || new.muted != old.muted {
             self.show_event(Event::Volume {
                 percent: new.percent,
@@ -806,77 +809,123 @@ impl Ilha {
     }
 
     fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
-        let header = self.header(Page::Player, alpha);
-
         let Some(media) = &self.media else {
             return self.view_calendar(alpha);
         };
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+
+        // Capa grande com brilho na cor dela.
+        let art: Element<'_, Message> = match &self.art {
+            Some((_, art)) => glowing_art(art, alpha),
+            None => container(
+                container(icon::from_name("audio-x-generic-symbolic").size(40))
+                    .width(Length::Fixed(PLAYER_ART))
+                    .height(Length::Fixed(PLAYER_ART))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::Center)
+                    .class(cosmic::theme::Container::custom(move |_| {
+                        container::Style {
+                            background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
+                            border: Border {
+                                radius: 14.0.into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    })),
+            )
+            .width(Length::Fixed(PLAYER_ART + 2.0 * GLOW_SPREAD))
+            .height(Length::Fixed(PLAYER_ART + 2.0 * GLOW_SPREAD))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into(),
+        };
+
+        let mut info = vec![
+            text::title4(&media.title).ellipsize(ONE_LINE).into(),
+            text::body(&media.artist)
+                .class(cosmic::theme::Text::Color(dim))
+                .ellipsize(ONE_LINE)
+                .into(),
+            widget::Space::new().height(Length::Fixed(6.0)).into(),
+        ];
+
+        // Barra com decorrido à esquerda e restante à direita.
+        if let Some(length) = media.length {
+            let position = self.position.unwrap_or_default().min(length);
+            let frac = position.as_secs_f32() / length.as_secs_f32();
+            info.push(thin_bar(frac, alpha));
+            info.push(
+                widget::row::with_children(vec![
+                    text::caption(fmt_duration(position))
+                        .class(cosmic::theme::Text::Color(dim))
+                        .width(Length::Fill)
+                        .into(),
+                    text::caption(format!("-{}", fmt_duration(length - position)))
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
+                ])
+                .into(),
+            );
+        }
 
         let play_icon = if media.playing {
             "media-playback-pause-symbolic"
         } else {
             "media-playback-start-symbolic"
         };
-        let controls = widget::row::with_children(vec![
-            icon_button(
-                "media-skip-backward-symbolic",
-                Message::MediaCommand(Command::Previous),
-                alpha,
-            ),
-            icon_button(play_icon, Message::MediaCommand(Command::PlayPause), alpha),
-            icon_button(
-                "media-skip-forward-symbolic",
-                Message::MediaCommand(Command::Next),
-                alpha,
-            ),
-        ])
-        .spacing(4);
-
-        let art: Element<'_, Message> = match &self.art {
-            Some((_, handle)) => album_art(handle, ART_SIZE, 10.0, alpha),
-            None => container(icon::from_name("audio-x-generic-symbolic").size(28))
-                .width(Length::Fixed(ART_SIZE))
-                .height(Length::Fixed(ART_SIZE))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::theme::Container::custom(|_| container::Style {
-                    background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1).into()),
-                    border: Border {
-                        radius: 10.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }))
-                .into(),
-        };
+        info.push(
+            widget::row::with_children(vec![
+                icon_button(
+                    "media-skip-backward-symbolic",
+                    Message::MediaCommand(Command::Previous),
+                    alpha,
+                ),
+                play_button(play_icon, alpha),
+                icon_button(
+                    "media-skip-forward-symbolic",
+                    Message::MediaCommand(Command::Next),
+                    alpha,
+                ),
+            ])
+            .spacing(20)
+            .align_y(Alignment::Center)
+            .apply(container)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into(),
+        );
 
         let track = widget::row::with_children(vec![
             art,
-            widget::column::with_children(vec![
-                text::heading(&media.title).ellipsize(ONE_LINE).into(),
-                text::caption(&media.artist).ellipsize(ONE_LINE).into(),
-            ])
-            .width(Length::Fill)
-            .spacing(2)
-            .into(),
-            controls.into(),
+            widget::column::with_children(info)
+                .width(Length::Fill)
+                .spacing(2)
+                .into(),
         ])
-        .spacing(12)
+        .spacing(10)
         .align_y(Alignment::Center);
 
-        let mut column = widget::column::with_children(vec![header, track.into()])
-            .spacing(12)
-            .padding([14, 4]);
+        let mut column =
+            widget::column::with_children(vec![self.header(Page::Player, alpha), track.into()])
+                .spacing(4)
+                .padding([14, 4]);
 
-        if let Some(length) = media.length {
-            let position = self.position.unwrap_or_default().min(length);
-            let frac = position.as_secs_f32() / length.as_secs_f32();
-            let bar = thin_bar(frac, alpha);
+        // Volume da saída padrão e o nome dela.
+        if let Some(volume) = &self.volume {
+            let percent = self.volume_drag.unwrap_or(volume.percent);
             column = column.push(
                 widget::row::with_children(vec![
-                    text::caption(fmt_duration(position)).into(),
-                    bar,
-                    text::caption(fmt_duration(length)).into(),
+                    icon::from_name(volume_icon(percent, volume.muted))
+                        .size(16)
+                        .into(),
+                    volume_slider(percent, alpha),
+                    icon::from_name("audio-speakers-symbolic").size(14).into(),
+                    text::caption(&volume.description)
+                        .class(cosmic::theme::Text::Color(dim))
+                        .width(Length::Fixed(140.0))
+                        .ellipsize(ONE_LINE)
+                        .into(),
                 ])
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -1112,16 +1161,177 @@ async fn load_art(path: PathBuf) -> Message {
                 ::image::imageops::FilterType::Triangle,
             )
             .into_rgba8();
-        Some(image::Handle::from_rgba(
-            ART_PIXELS,
-            ART_PIXELS,
-            square.into_raw(),
-        ))
+        let glow = glow_color(&square);
+        Some(Art {
+            handle: image::Handle::from_rgba(ART_PIXELS, ART_PIXELS, square.into_raw()),
+            glow,
+        })
     })
     .await
     .ok()
     .flatten();
     Message::ArtLoaded(path, handle)
+}
+
+/// Capa já recortada e a cor do brilho em volta dela.
+#[derive(Debug, Clone)]
+pub struct Art {
+    handle: image::Handle,
+    glow: Color,
+}
+
+/// Cor média da capa, puxando para as partes mais saturadas e clareada:
+/// é a cor que "vaza" em volta dela no player.
+fn glow_color(img: &::image::RgbaImage) -> Color {
+    let (mut r, mut g, mut b, mut weight) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for px in img.pixels().step_by(7) {
+        let [pr, pg, pb, _] = px.0.map(|c| f32::from(c) / 255.0);
+        let chroma = pr.max(pg).max(pb) - pr.min(pg).min(pb);
+        let w = chroma + 0.05;
+        r += pr * w;
+        g += pg * w;
+        b += pb * w;
+        weight += w;
+    }
+    if weight == 0.0 {
+        return Color::WHITE;
+    }
+    let (r, g, b) = (r / weight, g / weight, b / weight);
+    let max = r.max(g).max(b).max(0.01);
+    let scale = 0.95 / max;
+    Color::from_rgb(r * scale, g * scale, b * scale)
+}
+
+/// Capa com um brilho imitado por camadas: retângulos arredondados cada vez
+/// maiores e mais transparentes na cor da capa. (O renderer por software do
+/// iced desliga sombras com desfoque, e o de GPU custaria ~75 MB de RAM.)
+fn glowing_art(art: &Art, alpha: f32) -> Element<'static, Message> {
+    const LAYERS: u16 = 7;
+    let side = PLAYER_ART + 2.0 * GLOW_SPREAD;
+    let mut layers: Vec<Element<'static, Message>> = (1..=LAYERS)
+        .rev()
+        .map(|i| {
+            let grow = GLOW_SPREAD * f32::from(i) / f32::from(LAYERS);
+            let glow = Color {
+                a: 0.09 * alpha,
+                ..art.glow
+            };
+            container(
+                container(widget::Space::new())
+                    .width(Length::Fixed(PLAYER_ART + 2.0 * grow))
+                    .height(Length::Fixed(PLAYER_ART + 2.0 * grow))
+                    .class(cosmic::theme::Container::custom(move |_| {
+                        container::Style {
+                            background: Some(glow.into()),
+                            border: Border {
+                                radius: (14.0 + grow).into(),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }
+                    })),
+            )
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into()
+        })
+        .collect();
+    layers.push(
+        container(album_art(&art.handle, PLAYER_ART, 14.0, alpha))
+            .width(Length::Fixed(side))
+            .height(Length::Fixed(side))
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .into(),
+    );
+    Stack::with_children(layers)
+        .width(Length::Fixed(side))
+        .height(Length::Fixed(side))
+        .into()
+}
+
+/// Play/pause grande: círculo branco com ícone preto.
+fn play_button(icon_name: &'static str, alpha: f32) -> Element<'static, Message> {
+    let style = move |pressed: bool| button::Style {
+        icon_color: Some(Color {
+            a: alpha,
+            ..Color::BLACK
+        }),
+        background: Some(
+            Color {
+                a: if pressed { 0.8 * alpha } else { alpha },
+                ..Color::WHITE
+            }
+            .into(),
+        ),
+        border_radius: 22.0.into(),
+        ..Default::default()
+    };
+    button::icon(icon::from_name(icon_name).size(20).symbolic(true))
+        .padding(12)
+        .on_press(Message::MediaCommand(Command::PlayPause))
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .into()
+}
+
+fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
+    let style = move |_: &cosmic::Theme| slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Color {
+                    a: alpha,
+                    ..Color::WHITE
+                }
+                .into(),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
+            ),
+            width: 4.0,
+            border: Border {
+                radius: 2.0.into(),
+                ..Default::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 6.0 },
+            background: Color {
+                a: alpha,
+                ..Color::WHITE
+            }
+            .into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+        breakpoint: slider::Breakpoint {
+            color: Color::TRANSPARENT,
+        },
+    };
+    widget::slider(0..=100u8, percent.min(100), Message::SetVolume)
+        .on_release(Message::VolumeReleased)
+        .width(Length::Fill)
+        .class(cosmic::theme::iced::Slider::Custom {
+            active: Rc::new(style),
+            hovered: Rc::new(style),
+            dragging: Rc::new(style),
+        })
+        .into()
+}
+
+fn volume_icon(percent: u8, muted: bool) -> &'static str {
+    match percent {
+        _ if muted => "audio-volume-muted-symbolic",
+        0 => "audio-volume-muted-symbolic",
+        1..=33 => "audio-volume-low-symbolic",
+        34..=66 => "audio-volume-medium-symbolic",
+        67..=100 => "audio-volume-high-symbolic",
+        _ => "audio-volume-overamplified-symbolic",
+    }
 }
 
 fn fmt_duration(d: Duration) -> String {
@@ -1163,10 +1373,7 @@ fn launch_app(desktop_entry: &str) {
     let entry = desktop_entry
         .strip_suffix(".desktop")
         .unwrap_or(desktop_entry);
-    if let Err(err) = tokio::process::Command::new("gtk-launch")
-        .arg(entry)
-        .spawn()
-    {
+    if let Err(err) = crate::spawn_detached(std::process::Command::new("gtk-launch").arg(entry)) {
         tracing::warn!(?err, entry, "não consegui abrir o app da notificação");
     }
 }
@@ -1227,6 +1434,7 @@ impl Application for Ilha {
             media: None,
             battery: None,
             volume: None,
+            volume_drag: None,
             position: None,
             art: None,
             event: None,
@@ -1334,7 +1542,7 @@ impl Application for Ilha {
             Message::ArtLoaded(path, handle) => {
                 // Ignora resultado atrasado de uma faixa que já mudou.
                 if self.media.as_ref().and_then(|m| m.art.as_ref()) == Some(&path) {
-                    self.art = handle.map(|h| (path, h));
+                    self.art = handle.map(|art| (path, art));
                 }
                 Task::none()
             }
@@ -1354,6 +1562,17 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
+            Message::SetVolume(percent) => {
+                if self.volume_drag != Some(percent) {
+                    self.volume_drag = Some(percent);
+                    volume::set(percent);
+                }
+                Task::none()
+            }
+            Message::VolumeReleased => {
+                self.volume_drag = None;
+                Task::none()
+            }
             Message::ClaudeChanged(stats) => {
                 self.claude = Some(stats);
                 Task::none()

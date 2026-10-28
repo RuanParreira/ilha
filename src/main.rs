@@ -9,6 +9,8 @@ mod notifications;
 mod shape;
 mod volume;
 
+use std::process::{Command, Stdio};
+
 use tracing_subscriber::EnvFilter;
 
 fn main() -> anyhow::Result<()> {
@@ -19,5 +21,18 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     app::run()?;
+    Ok(())
+}
+
+/// Roda um comando sem esperar por ele. Não depende de estar dentro do
+/// runtime do tokio (pode ser chamado do `update`) e espera o filho numa
+/// thread para não deixar processo zumbi.
+pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
