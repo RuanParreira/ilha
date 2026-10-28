@@ -536,11 +536,9 @@ impl Ilha {
     fn view_notification<'a>(&self, n: &'a Notification, alpha: f32) -> Element<'a, Message> {
         let icon: Element<'_, Message> = match &n.icon {
             notifications::Icon::Image(handle) => album_art(handle, 36.0, 8.0, alpha),
-            notifications::Icon::Named(name) => icon::from_name(name.as_str()).size(32).into(),
+            notifications::Icon::Named(name) => faded_icon(name.as_str(), 32, alpha).into(),
             notifications::Icon::None => {
-                icon::from_name("preferences-system-notifications-symbolic")
-                    .size(24)
-                    .into()
+                faded_icon("preferences-system-notifications-symbolic", 24, alpha).into()
             }
         };
         let title = widget::row::with_children(vec![
@@ -669,9 +667,7 @@ impl Ilha {
         };
         let mut now_lines = vec![
             card_title(
-                icon::from_name("utilities-terminal-symbolic")
-                    .size(14)
-                    .into(),
+                faded_icon("utilities-terminal-symbolic", 14, alpha).into(),
                 "Agora",
             )
             .into(),
@@ -719,7 +715,7 @@ impl Ilha {
             vec![
                 widget::row::with_children(vec![
                     card_title(
-                        icon::from_name("view-list-symbolic").size(14).into(),
+                        faded_icon("view-list-symbolic", 14, alpha).into(),
                         "Últimos 7 dias",
                     )
                     .width(Length::Fill)
@@ -734,7 +730,7 @@ impl Ilha {
         );
 
         widget::column::with_children(vec![
-            self.header(),
+            self.header(alpha),
             widget::row::with_children(vec![today_card, now_card])
                 .spacing(8)
                 .height(Length::Fixed(TOP_CARDS_HEIGHT))
@@ -752,7 +748,7 @@ impl Ilha {
         };
         let art: Element<'_, Message> = match &self.art {
             Some((_, art)) => album_art(&art.handle, 20.0, 5.0, alpha),
-            None => icon::from_name("audio-x-generic-symbolic").size(14).into(),
+            None => faded_icon("audio-x-generic-symbolic", 14, alpha).into(),
         };
         widget::row::with_children(vec![
             art,
@@ -780,7 +776,7 @@ impl Ilha {
             Event::Low(p) => ("battery-caution-symbolic", format!("Bateria fraca · {p}%")),
         };
         widget::row::with_children(vec![
-            icon::from_name(icon_name).size(16).into(),
+            faded_icon(icon_name, 16, alpha).into(),
             text::body(label).ellipsize(ONE_LINE).into(),
         ])
         .spacing(10)
@@ -796,7 +792,7 @@ impl Ilha {
             f32::from(percent.min(100)) / 100.0
         };
         widget::row::with_children(vec![
-            icon::from_name(icon_name).size(16).into(),
+            faded_icon(icon_name, 16, alpha).into(),
             bar(frac, alpha, 4),
             text::caption(format!("{percent}%"))
                 .width(Length::Fixed(32.0))
@@ -830,7 +826,7 @@ impl Ilha {
 
     /// Hora, data, bateria e botões para as outras páginas.
     /// Hora, data e bateria. A navegação fica nos botões laterais.
-    fn header(&self) -> Element<'_, Message> {
+    fn header(&self, alpha: f32) -> Element<'_, Message> {
         let mut header = widget::row::with_children(vec![
             text::title3(self.clock()).into(),
             text::caption(date_pt_br(&self.now))
@@ -846,7 +842,7 @@ impl Ilha {
             } else {
                 "battery-good-symbolic"
             };
-            header = header.push(icon::from_name(icon_name).size(14));
+            header = header.push(faded_icon(icon_name, 14, alpha));
             header = header.push(text::caption(format!("{}%", b.percent)));
         }
         header.into()
@@ -882,7 +878,7 @@ impl Ilha {
                 .collect::<Vec<Element<'_, Message>>>(),
         );
 
-        let mut rows = vec![self.header(), nav.into(), weekdays.into()];
+        let mut rows = vec![self.header(alpha), nav.into(), weekdays.into()];
         for week in calendar::grid(start) {
             rows.push(
                 widget::row::with_children(
@@ -914,7 +910,7 @@ impl Ilha {
 
         let art: Element<'_, Message> = match &self.art {
             Some((_, art)) => framed_art(art, alpha),
-            None => container(icon::from_name("audio-x-generic-symbolic").size(48))
+            None => container(faded_icon("audio-x-generic-symbolic", 48, alpha))
                 .width(Length::Fixed(PLAYER_ART))
                 .height(Length::Fixed(PLAYER_ART))
                 .align_x(Alignment::Center)
@@ -1018,7 +1014,7 @@ impl Ilha {
         .spacing(20)
         .align_y(Alignment::Start);
 
-        let mut rows = vec![self.header(), track.into()];
+        let mut rows = vec![self.header(alpha), track.into()];
 
         // Linha de baixo: volume (largura da capa) e, no canto direito, a
         // saída de áudio com o nome, que abre a lista para trocar.
@@ -1035,7 +1031,7 @@ impl Ilha {
             };
             let percent = self.volume_drag.unwrap_or(percent);
             let inline_volume = widget::row::with_children(vec![
-                icon::from_name(volume_icon(percent, muted)).size(14).into(),
+                faded_icon(volume_icon(percent, muted), 14, alpha).into(),
                 volume_slider(percent, alpha),
             ])
             .width(Length::Fixed(PLAYER_ART))
@@ -1062,7 +1058,7 @@ impl Ilha {
         let Some(volume) = &self.volume else {
             return self.view_calendar(alpha);
         };
-        let mut rows = vec![self.header(), text::heading("Saída de áudio").into()];
+        let mut rows = vec![self.header(alpha), text::heading("Saída de áudio").into()];
         for output in &volume.outputs {
             rows.push(output_button(
                 &output.description,
@@ -1145,9 +1141,7 @@ impl Ilha {
         };
 
         let mut columns = vec![mixer_column(
-            icon::from_name(volume_icon(volume.percent, volume.muted))
-                .size(18)
-                .into(),
+            faded_icon(volume_icon(volume.percent, volume.muted), 18, alpha).into(),
             MixerTarget::System,
             dragged(&MixerTarget::System, volume.percent),
             volume.muted,
@@ -1168,10 +1162,8 @@ impl Ilha {
         for app in volume.apps.iter().take(MIXER_MAX_APPS) {
             let target = MixerTarget::App(app.name.clone());
             let icon: Element<'_, Message> = match &app.icon {
-                Some(name) => icon::from_name(name.as_str()).size(28).into(),
-                None => icon::from_name("application-x-executable-symbolic")
-                    .size(24)
-                    .into(),
+                Some(name) => faded_icon(name.as_str(), 28, alpha).into(),
+                None => faded_icon("application-x-executable-symbolic", 24, alpha).into(),
             };
             columns.push(mixer_column(
                 icon,
@@ -1194,7 +1186,7 @@ impl Ilha {
         }
 
         widget::column::with_children(vec![
-            self.header(),
+            self.header(alpha),
             widget::row::with_children(vec![output_chip(&volume.description, alpha)]).into(),
             widget::row::with_children(columns)
                 .spacing(12)
@@ -1409,6 +1401,23 @@ fn bar(frac: f32, alpha: f32, girth: u16) -> Element<'static, Message> {
         .into()
 }
 
+/// Ícone com opacidade `alpha`. O renderer pinta SVGs com a cor do tema mas
+/// descarta a transparência dela; só o `opacity` do ícone funciona. Sem isso
+/// os ícones aparecem antes da ilha abrir (e ficam depois de ela fechar).
+fn faded_icon(name: &str, size: u16, alpha: f32) -> icon::Icon {
+    icon::from_name(name).size(size).icon().opacity(alpha)
+}
+
+/// Centraliza o conteúdo de um botão de tamanho fixo.
+fn centered<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(content)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Center)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 /// Imagens e botões não herdam a cor do container, então recebem a opacidade
 /// do conteúdo explicitamente (senão surgem antes do fundo chegar).
 fn album_art(
@@ -1494,13 +1503,13 @@ fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
 /// Botão do canto: alto-falante, nome da saída e ▾; abre a lista de saídas.
 fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
     let content = widget::row::with_children(vec![
-        icon::from_name("audio-speakers-symbolic").size(12).into(),
+        faded_icon("audio-speakers-symbolic", 12, alpha).into(),
         text::caption(name.to_owned())
             .size(11)
             .width(Length::Shrink)
             .ellipsize(ONE_LINE)
             .into(),
-        icon::from_name("pan-down-symbolic").size(10).into(),
+        faded_icon("pan-down-symbolic", 10, alpha).into(),
     ])
     .spacing(6)
     .align_y(Alignment::Center);
@@ -1550,7 +1559,7 @@ fn output_button(
         )
         .align_y(Alignment::Center);
     if current {
-        row = row.push(icon::from_name("object-select-symbolic").size(16));
+        row = row.push(faded_icon("object-select-symbolic", 16, alpha));
     }
     let style = move |highlighted: bool| button::Style {
         text_color: Some(Color {
@@ -1616,7 +1625,7 @@ fn nav_button(
         ),
         ..Default::default()
     };
-    button::icon(icon::from_name(icon_name).size(18).symbolic(true))
+    button::custom(centered(faded_icon(icon_name, 18, alpha)))
         .width(Length::Fixed(NAV_BUTTON))
         .height(Length::Fixed(NAV_BUTTON))
         .on_press(Message::ShowPage(page))
@@ -1694,7 +1703,7 @@ fn mixer_column(
         slider.into(),
         widget::row::with_children(vec![
             text::caption(format!("{percent}%")).size(11).into(),
-            button::custom(icon::from_name(mute_icon).size(14).symbolic(true))
+            button::custom(faded_icon(mute_icon, 14, alpha))
                 .padding(4)
                 .on_press(Message::ToggleMute(target))
                 .class(cosmic::theme::Button::Custom {
@@ -1732,7 +1741,7 @@ fn play_button(icon_name: &'static str, alpha: f32) -> Element<'static, Message>
         border_radius: 22.0.into(),
         ..Default::default()
     };
-    button::icon(icon::from_name(icon_name).size(20).symbolic(true))
+    button::custom(faded_icon(icon_name, 20, alpha))
         .padding(12)
         .on_press(Message::MediaCommand(Command::PlayPause))
         .class(cosmic::theme::Button::Custom {
@@ -1847,7 +1856,8 @@ fn icon_button_sized(
     alpha: f32,
     size: u16,
 ) -> Element<'static, Message> {
-    button::icon(icon::from_name(icon_name).size(size).symbolic(true))
+    button::custom(faded_icon(icon_name, size, alpha))
+        .padding(8)
         .on_press(on_press)
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| icon_button_style(alpha, false)),
