@@ -31,15 +31,27 @@ use crate::fullscreen;
 use crate::media::{self, Command, Media};
 use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
-use crate::volume::{self, AppVolume, Volume};
+use crate::volume::{self, AppStream, AppVolume, Volume};
 
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
 /// superfície a cada quadro fazia o conteúdo tremer.
-const SURFACE_W: u32 = 600;
-const SURFACE_H: u32 = 324;
+const SURFACE_W: u32 = 700;
+const SURFACE_H: u32 = 390;
 /// Altura da linha de cards "Hoje" / "Agora" (iguais lado a lado).
 const TOP_CARDS_HEIGHT: f32 = 96.0;
+/// Botões redondos de navegação fora da ilha: lado, vão até a ilha e a
+/// distância do topo.
+const NAV_BUTTON: f32 = 44.0;
+const NAV_GAP: f32 = 18.0;
+const NAV_TOP: u16 = 28;
+/// Mixer: largura e altura das barras verticais, largura de cada coluna,
+/// quantos apps cabem e o máximo (o pactl permite passar de 100%).
+const MIXER_RAIL: f32 = 28.0;
+const MIXER_SLIDER: f32 = 150.0;
+const MIXER_COLUMN: f32 = 84.0;
+const MIXER_MAX_APPS: usize = 4;
+const MIXER_MAX_PERCENT: u8 = 100;
 /// Altura máxima das barras do gráfico de tendência.
 const TREND_HEIGHT: f32 = 40.0;
 /// Laranja do Claude, para o indicador de atividade.
@@ -90,6 +102,8 @@ enum Mode {
     Claude,
     /// Escolha da saída de áudio.
     Output,
+    /// Mixer de volume.
+    Mixer,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -97,6 +111,25 @@ enum Mode {
 }
 
 impl Mode {
+    /// Ilha aberta com o mouse (uma das páginas), com os botões laterais.
+    fn is_panel(self) -> bool {
+        matches!(
+            self,
+            Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Output | Mode::Mixer
+        )
+    }
+
+    /// Página correspondente, para destacar o botão lateral dela.
+    fn page(self) -> Option<Page> {
+        match self {
+            Mode::Expanded | Mode::Output => Some(Page::Player),
+            Mode::Calendar => Some(Page::Calendar),
+            Mode::Claude => Some(Page::Claude),
+            Mode::Mixer => Some(Page::Mixer),
+            _ => None,
+        }
+    }
+
     fn size(self) -> (f32, f32) {
         match self {
             // Fechada, tem a altura do painel (32px) e cobre o relógio dele.
@@ -107,6 +140,7 @@ impl Mode {
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
             Mode::Output => (440.0, 236.0),
+            Mode::Mixer => (544.0, 326.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -131,6 +165,16 @@ pub enum Page {
     Claude,
     /// Lista de saídas de áudio (aberta pelo botão do player).
     Output,
+    /// Mixer: volume geral e por app.
+    Mixer,
+}
+
+/// O que um slider/botão do mixer controla.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixerTarget {
+    System,
+    /// App pelo nome (`application.name`).
+    App(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -174,6 +218,8 @@ struct Ilha {
     volume_control: Option<(String, VolumeControl)>,
     /// Posição (fração) enquanto a linha do tempo é arrastada.
     seek_drag: Option<f32>,
+    /// Slider do mixer sendo arrastado e seu valor.
+    mixer_drag: Option<(MixerTarget, u8)>,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
     position: Option<Duration>,
     /// Capa já recortada, e o arquivo de onde veio.
@@ -229,6 +275,9 @@ pub enum Message {
     Seek(f32),
     SeekReleased,
     SelectOutput(String),
+    MixerVolume(MixerTarget, u8),
+    MixerReleased,
+    ToggleMute(MixerTarget),
     VolumeReleased,
     Position(Option<Duration>),
     BatteryChanged(Battery),
@@ -271,6 +320,7 @@ impl Ilha {
                 Page::Player if self.media.is_some() => Mode::Expanded,
                 Page::Claude if self.claude.is_some() => Mode::Claude,
                 Page::Output if self.volume.is_some() => Mode::Output,
+                Page::Mixer if self.volume.is_some() => Mode::Mixer,
                 _ => Mode::Calendar,
             }
         } else {
@@ -287,12 +337,7 @@ impl Ilha {
         // Abrir/fechar com o mouse responde com a mola rápida; trocas
         // sozinhas (mídia começou, aviso, tela cheia) com a suave.
         // Notificação "salta" como resposta a algo que chegou; mesma mola.
-        let snappy = |m: Mode| {
-            matches!(
-                m,
-                Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Output | Mode::Notification
-            )
-        };
+        let snappy = |m: Mode| m.is_panel() || m == Mode::Notification;
         let motion = if snappy(mode) || snappy(self.shown) {
             Motion::SNAPPY
         } else {
@@ -301,12 +346,7 @@ impl Ilha {
         // Troca de página com a ilha aberta (player ↔ calendário): sem
         // crossfade. O botão clicado fica sob o cursor, ainda "aceso", e
         // aparecia sobreposto à página nova enquanto a antiga sumia.
-        let page_switch = |m: Mode| {
-            matches!(
-                m,
-                Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Output
-            )
-        };
+        let page_switch = |m: Mode| m.is_panel();
         self.leaving = if page_switch(mode) && page_switch(self.shown) {
             None
         } else {
@@ -316,11 +356,7 @@ impl Ilha {
         self.anim.set_target(mode.size(), motion);
         self.anim.restart_fade();
         // Escondida, não recebe mouse nenhum (lista vazia = sem região de input).
-        let zone = match mode {
-            Mode::Hidden => vec![],
-            _ => vec![island_rect(mode.size())],
-        };
-        set_input_zone(self.surface, Some(zone))
+        set_input_zone(self.surface, Some(input_zone(mode)))
     }
 
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
@@ -482,6 +518,7 @@ impl Ilha {
             Mode::Calendar => self.view_calendar(alpha),
             Mode::Claude => self.view_claude(alpha),
             Mode::Output => self.view_outputs(alpha),
+            Mode::Mixer => self.view_mixer(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
                 None => self.view_compact(alpha),
@@ -697,7 +734,7 @@ impl Ilha {
         );
 
         widget::column::with_children(vec![
-            self.header(Page::Claude, alpha),
+            self.header(),
             widget::row::with_children(vec![today_card, now_card])
                 .spacing(8)
                 .height(Length::Fixed(TOP_CARDS_HEIGHT))
@@ -792,25 +829,8 @@ impl Ilha {
     }
 
     /// Hora, data, bateria e botões para as outras páginas.
-    fn header(&self, current: Page, alpha: f32) -> Element<'_, Message> {
-        let pages = [
-            (
-                Page::Player,
-                "audio-x-generic-symbolic",
-                self.media.is_some(),
-            ),
-            (Page::Calendar, "x-office-calendar-symbolic", true),
-            (
-                Page::Claude,
-                "utilities-terminal-symbolic",
-                self.claude.is_some(),
-            ),
-        ];
-        // Sem mídia, a página "player" mostra o calendário.
-        let shown = match current {
-            Page::Player if self.media.is_none() => Page::Calendar,
-            page => page,
-        };
+    /// Hora, data e bateria. A navegação fica nos botões laterais.
+    fn header(&self) -> Element<'_, Message> {
         let mut header = widget::row::with_children(vec![
             text::title3(self.clock()).into(),
             text::caption(date_pt_br(&self.now))
@@ -828,11 +848,6 @@ impl Ilha {
             };
             header = header.push(icon::from_name(icon_name).size(14));
             header = header.push(text::caption(format!("{}%", b.percent)));
-        }
-        for (page, icon_name, available) in pages {
-            if available && page != shown {
-                header = header.push(icon_button(icon_name, Message::ShowPage(page), alpha));
-            }
         }
         header.into()
     }
@@ -867,11 +882,7 @@ impl Ilha {
                 .collect::<Vec<Element<'_, Message>>>(),
         );
 
-        let mut rows = vec![
-            self.header(Page::Calendar, alpha),
-            nav.into(),
-            weekdays.into(),
-        ];
+        let mut rows = vec![self.header(), nav.into(), weekdays.into()];
         for week in calendar::grid(start) {
             rows.push(
                 widget::row::with_children(
@@ -1007,7 +1018,7 @@ impl Ilha {
         .spacing(20)
         .align_y(Alignment::Start);
 
-        let mut rows = vec![self.header(Page::Player, alpha), track.into()];
+        let mut rows = vec![self.header(), track.into()];
 
         // Linha de baixo: volume (largura da capa) e, no canto direito, a
         // saída de áudio com o nome, que abre a lista para trocar.
@@ -1051,10 +1062,7 @@ impl Ilha {
         let Some(volume) = &self.volume else {
             return self.view_calendar(alpha);
         };
-        let mut rows = vec![
-            self.header(Page::Output, alpha),
-            text::heading("Saída de áudio").into(),
-        ];
+        let mut rows = vec![self.header(), text::heading("Saída de áudio").into()];
         for output in &volume.outputs {
             rows.push(output_button(
                 &output.description,
@@ -1067,6 +1075,135 @@ impl Ilha {
             .spacing(6)
             .padding([14, 4])
             .into()
+    }
+
+    /// Botões redondos fora da ilha (como no Vorssaint): calendário e Claude
+    /// à esquerda, mixer à direita, player embaixo.
+    fn nav_layer(&self, alpha: f32) -> Element<'_, Message> {
+        let (w, h) = self.shown.size();
+        let current = self.shown.page();
+        let nav = |icon_name, page, available: bool| -> Option<Element<'static, Message>> {
+            available.then(|| nav_button(icon_name, page, current == Some(page), alpha))
+        };
+        let side = |buttons: Vec<Option<Element<'static, Message>>>| {
+            widget::column::with_children(buttons.into_iter().flatten().collect::<Vec<_>>())
+                .width(Length::Fixed(NAV_BUTTON))
+                .spacing(NAV_GAP)
+        };
+        let left = side(vec![
+            nav("x-office-calendar-symbolic", Page::Calendar, true),
+            nav(
+                "utilities-terminal-symbolic",
+                Page::Claude,
+                self.claude.is_some(),
+            ),
+        ]);
+        let right = side(vec![nav(
+            "audio-volume-high-symbolic",
+            Page::Mixer,
+            self.volume.is_some(),
+        )]);
+        let sides = widget::row::with_children(vec![
+            left.into(),
+            widget::Space::new()
+                .width(Length::Fixed(w + 2.0 * NAV_GAP))
+                .into(),
+            right.into(),
+        ])
+        .height(Length::Fixed(h))
+        .padding([NAV_TOP, 0]);
+
+        let mut column = widget::column::with_children(vec![sides.into()])
+            .spacing(NAV_GAP)
+            .align_x(Alignment::Center);
+        if let Some(player) = nav(
+            "audio-x-generic-symbolic",
+            Page::Player,
+            self.media.is_some() && current != Some(Page::Player),
+        ) {
+            column = column.push(player);
+        }
+        container(column)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+    }
+
+    fn mixer_app(&self, name: &str) -> Option<&AppStream> {
+        self.volume.as_ref()?.apps.iter().find(|a| a.name == name)
+    }
+
+    /// Mixer: volume geral e uma coluna por app tocando som.
+    fn view_mixer(&self, alpha: f32) -> Element<'_, Message> {
+        let Some(volume) = &self.volume else {
+            return self.view_calendar(alpha);
+        };
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let dragged = |target: &MixerTarget, percent: u8| match &self.mixer_drag {
+            Some((t, p)) if t == target => *p,
+            _ => percent,
+        };
+
+        let mut columns = vec![mixer_column(
+            icon::from_name(volume_icon(volume.percent, volume.muted))
+                .size(18)
+                .into(),
+            MixerTarget::System,
+            dragged(&MixerTarget::System, volume.percent),
+            volume.muted,
+            alpha,
+        )];
+        columns.push(
+            container(widget::Space::new())
+                .width(Length::Fixed(1.0))
+                .height(Length::Fixed(MIXER_SLIDER + 60.0))
+                .class(cosmic::theme::Container::custom(move |_| {
+                    container::Style {
+                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.15 * alpha).into()),
+                        ..Default::default()
+                    }
+                }))
+                .into(),
+        );
+        for app in volume.apps.iter().take(MIXER_MAX_APPS) {
+            let target = MixerTarget::App(app.name.clone());
+            let icon: Element<'_, Message> = match &app.icon {
+                Some(name) => icon::from_name(name.as_str()).size(28).into(),
+                None => icon::from_name("application-x-executable-symbolic")
+                    .size(24)
+                    .into(),
+            };
+            columns.push(mixer_column(
+                icon,
+                target.clone(),
+                dragged(&target, app.percent),
+                app.muted,
+                alpha,
+            ));
+        }
+        if volume.apps.is_empty() {
+            columns.push(
+                container(
+                    text::caption("Nenhum app tocando som").class(cosmic::theme::Text::Color(dim)),
+                )
+                .height(Length::Fixed(MIXER_SLIDER + 60.0))
+                .padding([0, 12])
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+
+        widget::column::with_children(vec![
+            self.header(),
+            widget::row::with_children(vec![output_chip(&volume.description, alpha)]).into(),
+            widget::row::with_children(columns)
+                .spacing(12)
+                .align_y(Alignment::Start)
+                .into(),
+        ])
+        .spacing(10)
+        .padding([12, 4])
+        .into()
     }
 
     /// Quanto o fundo atual cobre o conteúdo de `mode` (que tem layout fixo
@@ -1109,6 +1246,25 @@ impl Ilha {
             .height(Length::Fill)
             .align_x(Alignment::Center)
             .into()
+    }
+}
+
+/// Região que recebe o mouse. Aberta, inclui os botões laterais e o de baixo
+/// (e o vão até eles, para o cursor não "sair" da ilha no caminho).
+fn input_zone(mode: Mode) -> Vec<Rectangle> {
+    let (w, h) = mode.size();
+    match mode {
+        Mode::Hidden => vec![],
+        m if m.is_panel() => {
+            let width = w + 2.0 * (NAV_GAP + NAV_BUTTON);
+            vec![Rectangle {
+                x: (SURFACE_W as f32 - width) / 2.0,
+                y: 0.0,
+                width,
+                height: h + NAV_GAP + NAV_BUTTON,
+            }]
+        }
+        _ => vec![island_rect((w, h))],
     }
 }
 
@@ -1424,6 +1580,141 @@ fn output_button(
         .into()
 }
 
+/// Botão redondo preto fora da ilha; o da página atual tem contorno branco.
+fn nav_button(
+    icon_name: &'static str,
+    page: Page,
+    active: bool,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let style = move |hovered: bool| button::Style {
+        icon_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        background: Some(
+            Color {
+                a: alpha,
+                ..Color::BLACK
+            }
+            .into(),
+        ),
+        border_radius: (NAV_BUTTON / 2.0).into(),
+        border_width: if active { 1.5 } else { 1.0 },
+        border_color: Color::from_rgba(
+            1.0,
+            1.0,
+            1.0,
+            alpha
+                * if active {
+                    0.9
+                } else if hovered {
+                    0.35
+                } else {
+                    0.15
+                },
+        ),
+        ..Default::default()
+    };
+    button::icon(icon::from_name(icon_name).size(18).symbolic(true))
+        .width(Length::Fixed(NAV_BUTTON))
+        .height(Length::Fixed(NAV_BUTTON))
+        .on_press(Message::ShowPage(page))
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .into()
+}
+
+/// Coluna do mixer: ícone, barra vertical larga, porcentagem e mudo.
+fn mixer_column(
+    icon: Element<'_, Message>,
+    target: MixerTarget,
+    percent: u8,
+    muted: bool,
+    alpha: f32,
+) -> Element<'_, Message> {
+    let style = move |_: &cosmic::Theme| slider::Style {
+        rail: slider::Rail {
+            backgrounds: (
+                Color {
+                    a: alpha,
+                    ..Color::WHITE
+                }
+                .into(),
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into(),
+            ),
+            width: MIXER_RAIL,
+            border: Border {
+                radius: 10.0.into(),
+                ..Default::default()
+            },
+        },
+        handle: slider::Handle {
+            shape: slider::HandleShape::Circle { radius: 0.0 },
+            background: Color::TRANSPARENT.into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+        breakpoint: slider::Breakpoint {
+            color: Color::TRANSPARENT,
+        },
+    };
+    let on_change = {
+        let target = target.clone();
+        move |p| Message::MixerVolume(target.clone(), p)
+    };
+    let slider = widget::vertical_slider(
+        0..=MIXER_MAX_PERCENT,
+        percent.min(MIXER_MAX_PERCENT),
+        on_change,
+    )
+    .step(1u8)
+    .width(MIXER_RAIL)
+    .height(Length::Fixed(MIXER_SLIDER))
+    .on_release(Message::MixerReleased)
+    .class(cosmic::theme::iced::Slider::Custom {
+        active: Rc::new(style),
+        hovered: Rc::new(style),
+        dragging: Rc::new(style),
+    });
+    let mute_icon = if muted {
+        "audio-volume-muted-symbolic"
+    } else {
+        "audio-volume-high-symbolic"
+    };
+    widget::column::with_children(vec![
+        container(icon)
+            .height(Length::Fixed(28.0))
+            .align_y(Alignment::Center)
+            .into(),
+        slider.into(),
+        widget::row::with_children(vec![
+            text::caption(format!("{percent}%")).size(11).into(),
+            button::custom(icon::from_name(mute_icon).size(14).symbolic(true))
+                .padding(4)
+                .on_press(Message::ToggleMute(target))
+                .class(cosmic::theme::Button::Custom {
+                    active: Box::new(move |_, _| icon_button_style(alpha, false)),
+                    disabled: Box::new(move |_| icon_button_style(alpha, false)),
+                    hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+                    pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+                })
+                .into(),
+        ])
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into(),
+    ])
+    .width(Length::Fixed(MIXER_COLUMN))
+    .spacing(8)
+    .align_x(Alignment::Center)
+    .into()
+}
+
 /// Play/pause grande: círculo branco com ícone preto.
 fn play_button(icon_name: &'static str, alpha: f32) -> Element<'static, Message> {
     let style = move |pressed: bool| button::Style {
@@ -1647,16 +1938,18 @@ impl Application for Ilha {
             player_volume: None,
             volume_control: None,
             seek_drag: None,
+            mixer_drag: None,
             position: None,
             art: None,
             event: None,
             event_seq: 0,
             hover_pending: None,
-            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|output` abre já nessa página.
+            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|output|mixer` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
                 Ok("calendar") => Page::Calendar,
                 Ok("claude") => Page::Claude,
                 Ok("output") => Page::Output,
+                Ok("mixer") => Page::Mixer,
                 _ => Page::Player,
             },
             month_offset: 0,
@@ -1845,6 +2138,36 @@ impl Application for Ilha {
                 self.app_volume = app;
                 Task::none()
             }
+            Message::MixerVolume(target, percent) => {
+                if self.mixer_drag.as_ref() == Some(&(target.clone(), percent)) {
+                    return Task::none();
+                }
+                match &target {
+                    MixerTarget::System => volume::set(percent),
+                    MixerTarget::App(name) => {
+                        if let Some(app) = self.mixer_app(name) {
+                            volume::set_app(&app.streams, percent);
+                        }
+                    }
+                }
+                self.mixer_drag = Some((target, percent));
+                Task::none()
+            }
+            Message::MixerReleased => {
+                self.mixer_drag = None;
+                Task::none()
+            }
+            Message::ToggleMute(target) => {
+                match &target {
+                    MixerTarget::System => volume::toggle_mute(),
+                    MixerTarget::App(name) => {
+                        if let Some(app) = self.mixer_app(name) {
+                            volume::toggle_app_mute(&app.streams);
+                        }
+                    }
+                }
+                Task::none()
+            }
             Message::SelectOutput(name) => {
                 volume::set_default(&name);
                 self.page = Page::Player;
@@ -1978,6 +2301,9 @@ impl Application for Ilha {
         }
         let alpha = self.anim.fade_in() * self.coverage(self.shown);
         layers.push(self.content_layer(self.shown, alpha));
+        if self.shown.is_panel() {
+            layers.push(self.nav_layer(alpha));
+        }
 
         Stack::with_children(layers)
             .width(Length::Fill)

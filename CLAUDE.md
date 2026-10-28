@@ -17,7 +17,7 @@ cargo install --path . --locked && systemctl --user restart ilha
 journalctl --user -u ilha -f                # logs do serviço
 ```
 
-Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já expandida, ou `ILHA_DEBUG_EXPANDED=calendar|claude|output` para abrir nessa página (sair/entrar com o cursor desfaz). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
+Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já expandida, ou `ILHA_DEBUG_EXPANDED=calendar|claude|output|mixer` para abrir nessa página (sair/entrar com o cursor desfaz). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
 
 `cargo test` roda os testes da lógica pura (`calendar.rs`, `claude.rs`).
 
@@ -32,6 +32,7 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
 - **Fade do conteúdo vem da cor do container** (`text_color`/`icon_color` com alpha de `content_alpha()`). Imagens e botões do cosmic **não herdam** essa cor: passe o alpha explicitamente (`Image::opacity`, `button::Style.icon_color`), senão surgem antes do fundo.
 - **Renderer é o tiny-skia (CPU), de propósito**: o feature `wgpu` do libcosmic sobe a RAM de ~29 MB para ~105 MB. No tiny-skia, sombras com desfoque estão desligadas no iced (um halo em camadas foi tentado e ficou feio; a capa usa só um contorno sutil, `framed_art`).
 - **Processos disparados do `update`** (pactl, gtk-launch) usam `crate::spawn_detached` (std + thread que faz `wait`), não `tokio::process`.
+- `button::icon` com ícone pequeno (≈12 px) não aparece; para botões de ícone pequenos use `button::custom(icon::from_name(..).size(14).symbolic(true))` com `icon_button_style`.
 - D-Bus é orientado a sinais (PropertiesChanged/NameOwnerChanged) com poll lento de fallback. Não voltar a polling rápido; em repouso o processo deve ficar em ~0% CPU.
 - **Capa do álbum é recortada em quadrado no código** (`load_art`, `spawn_blocking`): o widget de imagem não recorta com `ContentFit::Cover` e miniaturas 16:9 vazavam da ilha. Só `file://`; URLs `http(s)` são ignoradas de propósito (a ilha não acessa a rede).
 - `Position` do MPRIS não emite sinal: é consultada a cada 1 s **só enquanto expandida** com mídia.

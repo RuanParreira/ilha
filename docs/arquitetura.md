@@ -41,6 +41,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Calendar` | cursor sobre a ilha sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
 | `Output` | lista de saídas de áudio (botão ▾ do player); clicar faz `pactl set-default-sink` e volta ao player | 440×236 |
+| `Mixer` | volume geral + uma barra vertical por app tocando som (até 4), mudo, seletor de saída | 544×326 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
@@ -52,6 +53,10 @@ Prioridade: evento > notificação > tela cheia (`Hidden`) > `hovered` > mídia 
 2. `update` altera o estado e sempre chama `retarget()`.
 3. `retarget()`: se o modo mudou, atualiza `shown`, define o alvo das molas, reinicia o fade e envia `set_input_zone` com o novo retângulo.
 4. Enquanto `anim.running()`, a subscription `window::frames()` fica ativa e cada `Frame` avança a animação. Parada, não há redraw.
+
+## Navegação
+
+Com a ilha aberta (`Mode::is_panel`), botões redondos ficam fora dela (`nav_layer`): calendário e Claude à esquerda, mixer à direita, ♪ (player) embaixo quando há mídia. A região de input aberta (`input_zone`) é um retângulo que cobre a ilha, os botões e o vão até eles, para o cursor não sair da superfície no caminho. O cabeçalho das páginas só tem hora, data e bateria.
 
 ## Renderização (`view_window`)
 
@@ -82,6 +87,7 @@ Duas molas (`Motion` em `anim.rs`):
 - **Notificações**: só observa; o servidor continua sendo o `cosmic-notifications` (a ilha não pode invocar ações nem fechar notificações). Clique: dispensa e abre o app com `gtk-launch <desktop-entry>` (id validado: só `[A-Za-z0-9._-]`). Ícone: `image-data` (reduzido a 96 px) > `image-path` > `app_icon` como caminho > `app_icon`/`desktop-entry` como nome de ícone. Decodificação em `spawn_blocking`. Respeita o "Não perturbe" do COSMIC lendo `~/.config/cosmic/com.system76.CosmicNotifications/v1/do_not_disturb`.
 - **Claude Code**: leitura inicial (em `spawn_blocking`) só de arquivos modificados nos últimos 8 dias; depois inotify recursivo em `~/.claude/projects`, debounce de 300 ms, lê do último offset (guarda linha incompleta; arquivo menor que o offset = recomeça). Filtro barato por substring (`"usage"`/`"cwd"`) antes do JSON. "Trabalhando" = escrita ao vivo nos últimos 20 s (a stream acorda sozinha para virar "parado"). Os logs não têm a % do limite do plano. Na ilha fechada, ✳ laranja enquanto ativo.
 - **Volume do player**: na primeira mudança do slider com um player, testa a propriedade `Volume` do MPRIS (`probe_volume`: escreve e lê de volta após 150 ms; inconclusivo se o valor pedido já era o atual). Obedeceu (VLC, Spotify) → usa sempre o volume do player. Ignorou (Chrome aceita e ignora) → usa o fluxo de áudio do app: PID do dono do nome MPRIS (`GetConnectionUnixProcessID`) → fluxos em `pactl list sink-inputs` com o mesmo `application.process.id` ou o mesmo `application.process.binary` que `/proc/<pid>/exe` (o Chrome toca áudio num processo filho) → `pactl set-sink-input-volume`. Atualizado ao abrir e a cada 1 s aberta. Sem fluxo achado, o slider volta a mudar o volume geral.
+- **Mixer**: o mesmo `pactl subscribe` também reage a `on sink-input #`; `pactl list sink-inputs` é agrupado por `application.name` (ícone de `application.icon_name`). Rajadas de eventos são descartadas após o debounce. Mudo via `set-sink-mute`/`set-sink-input-mute toggle`.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
 

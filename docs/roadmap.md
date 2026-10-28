@@ -19,6 +19,7 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
+- [x] Mixer de volume (geral + por app) e navegação por botões laterais, como no Vorssaint
 - [x] Slider do player muda o volume do próprio player (MPRIS) ou, se ele ignorar, só do fluxo do app no mixer
 - [ ] Volume da aba do YouTube em si: só com extensão de navegador (Chrome ignora `Volume` do MPRIS e mistura todas as abas num fluxo)
 - [x] Arrastar a linha do tempo pula o vídeo/música (`SetPosition`, só se o player tiver `CanSeek`)
@@ -35,6 +36,7 @@
 ### Sistema
 - [ ] Brilho como aviso transitório
 - [ ] Decidir convivência com o OSD de volume do COSMIC (hoje os dois aparecem)
+- [ ] Mixer com mais de 4 apps (rolagem) e acima de 100%
 - [ ] Decidir convivência com os balões do `cosmic-notifications` (hoje os dois aparecem)
 - [ ] Microfone/câmera em uso (indicador de privacidade)
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada

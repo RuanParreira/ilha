@@ -25,6 +25,31 @@ pub struct Volume {
     pub muted: bool,
     /// Todas as saídas disponíveis, para escolher outra.
     pub outputs: Vec<Output>,
+    /// Apps tocando som agora, para o mixer.
+    pub apps: Vec<AppStream>,
+}
+
+/// Um app no mixer: seus fluxos de áudio somados.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppStream {
+    pub name: String,
+    /// Nome de ícone do tema (`application.icon_name`).
+    pub icon: Option<String>,
+    pub streams: Vec<u32>,
+    pub percent: u8,
+    pub muted: bool,
+}
+
+/// Um `sink-input` do `pactl list sink-inputs`.
+#[derive(Debug, Clone, PartialEq)]
+struct SinkInput {
+    index: u32,
+    app: String,
+    binary: Option<String>,
+    pid: Option<String>,
+    icon: Option<String>,
+    percent: u8,
+    muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,12 +88,19 @@ async fn follow(tx: &mut Sender<Volume>, last: &mut Option<Volume>) -> std::io::
     emit_if_changed(tx, last).await;
 
     while let Some(line) = lines.next_line().await? {
-        // Mudança de volume/mute vem como evento de sink; troca da saída
-        // padrão, como evento de server.
-        if !(line.contains("on sink #") || line.contains("on server")) {
+        // Volume/mute da saída: evento de sink; troca da saída padrão: de
+        // server; apps abrindo/fechando som ou mudando volume: de sink-input.
+        if !(line.contains("on sink #")
+            || line.contains("on server")
+            || line.contains("on sink-input #"))
+        {
             continue;
         }
         tokio::time::sleep(DEBOUNCE).await;
+        // Descarta o resto da rajada de eventos; uma leitura cobre todos.
+        while let Ok(Ok(Some(_))) =
+            tokio::time::timeout(Duration::from_millis(5), lines.next_line()).await
+        {}
         emit_if_changed(tx, last).await;
         if tx.is_closed() {
             break;
@@ -107,7 +139,10 @@ async fn read() -> Option<Volume> {
     let default = pactl().arg("get-default-sink").output().await.ok()?;
     let default = String::from_utf8_lossy(&default.stdout).trim().to_owned();
     let list = pactl().args(["list", "sinks"]).output().await.ok()?;
-    parse_sink(&String::from_utf8_lossy(&list.stdout), &default)
+    let inputs = pactl().args(["list", "sink-inputs"]).output().await.ok()?;
+    let mut volume = parse_sink(&String::from_utf8_lossy(&list.stdout), &default)?;
+    volume.apps = group_apps(parse_sink_inputs(&String::from_utf8_lossy(&inputs.stdout)));
+    Some(volume)
 }
 
 /// Extrai a saída `name` da listagem em texto de `pactl list sinks`.
@@ -142,6 +177,7 @@ fn parse_sink(listing: &str, name: &str) -> Option<Volume> {
         percent: percent.min(u32::from(u8::MAX)) as u8,
         muted: get("Mute:") == Some("yes"),
         outputs,
+        apps: Vec::new(),
     })
 }
 
@@ -185,43 +221,109 @@ pub async fn app_volume(pid: u32) -> Option<AppVolume> {
 
 fn parse_app_volume(listing: &str, pid: u32, binary: Option<&str>) -> Option<AppVolume> {
     let pid = pid.to_string();
-    let mut streams = Vec::new();
-    let mut percents = Vec::new();
-    for block in listing.split("Sink Input #").skip(1) {
-        let Some(index) = block
-            .lines()
-            .next()
-            .and_then(|l| l.trim().parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let prop = |key: &str| {
-            block.lines().find_map(|l| {
-                let (k, v) = l.trim().split_once(" = ")?;
-                (k == key).then(|| v.trim_matches('"'))
-            })
-        };
-        let same_pid = prop("application.process.id") == Some(pid.as_str());
-        let same_binary = binary.is_some() && prop("application.process.binary") == binary;
-        if !(same_pid || same_binary) {
-            continue;
-        }
-        streams.push(index);
-        percents.extend(
-            field(block, "Volume:")
-                .into_iter()
-                .flat_map(|v| v.split('/'))
-                .filter_map(|part| part.trim().strip_suffix('%')?.parse::<u32>().ok()),
-        );
-    }
-    if streams.is_empty() {
+    let mine: Vec<SinkInput> = parse_sink_inputs(listing)
+        .into_iter()
+        .filter(|i| {
+            i.pid.as_deref() == Some(pid.as_str())
+                || (binary.is_some() && i.binary.as_deref() == binary)
+        })
+        .collect();
+    if mine.is_empty() {
         return None;
     }
-    let percent = percents.iter().sum::<u32>() / percents.len().max(1) as u32;
     Some(AppVolume {
-        streams,
-        percent: percent.min(u32::from(u8::MAX)) as u8,
+        streams: mine.iter().map(|i| i.index).collect(),
+        percent: average(mine.iter().map(|i| u32::from(i.percent))),
     })
+}
+
+fn parse_sink_inputs(listing: &str) -> Vec<SinkInput> {
+    listing
+        .split("Sink Input #")
+        .skip(1)
+        .filter_map(|block| {
+            let index = block.lines().next()?.trim().parse().ok()?;
+            let prop = |key: &str| {
+                block.lines().find_map(|l| {
+                    let (k, v) = l.trim().split_once(" = ")?;
+                    (k == key).then(|| v.trim_matches('"').to_owned())
+                })
+            };
+            let percent = average(
+                field(block, "Volume:")
+                    .into_iter()
+                    .flat_map(|v| v.split('/'))
+                    .filter_map(|part| part.trim().strip_suffix('%')?.parse::<u32>().ok()),
+            );
+            let binary = prop("application.process.binary");
+            Some(SinkInput {
+                index,
+                app: prop("application.name")
+                    .or_else(|| binary.clone())
+                    .unwrap_or_else(|| format!("#{index}")),
+                binary,
+                pid: prop("application.process.id"),
+                icon: prop("application.icon_name"),
+                percent,
+                muted: field(block, "Mute:") == Some("yes"),
+            })
+        })
+        .collect()
+}
+
+/// Junta os fluxos do mesmo app (um app pode tocar vários ao mesmo tempo).
+fn group_apps(inputs: Vec<SinkInput>) -> Vec<AppStream> {
+    let mut apps: Vec<AppStream> = Vec::new();
+    let mut sums: Vec<(u32, u32)> = Vec::new();
+    for input in inputs {
+        match apps.iter().position(|a| a.name == input.app) {
+            Some(i) => {
+                apps[i].streams.push(input.index);
+                apps[i].muted &= input.muted;
+                sums[i].0 += u32::from(input.percent);
+                sums[i].1 += 1;
+            }
+            None => {
+                apps.push(AppStream {
+                    name: input.app,
+                    icon: input.icon,
+                    streams: vec![input.index],
+                    percent: 0,
+                    muted: input.muted,
+                });
+                sums.push((u32::from(input.percent), 1));
+            }
+        }
+    }
+    for (app, (sum, n)) in apps.iter_mut().zip(sums) {
+        app.percent = (sum / n).min(u32::from(u8::MAX)) as u8;
+    }
+    apps
+}
+
+fn average(values: impl Iterator<Item = u32>) -> u8 {
+    let (sum, n) = values.fold((0u32, 0u32), |(s, n), v| (s + v, n + 1));
+    (sum / n.max(1)).min(u32::from(u8::MAX)) as u8
+}
+
+/// Liga/desliga o mudo dos fluxos de um app.
+pub fn toggle_app_mute(streams: &[u32]) {
+    for stream in streams {
+        let mut cmd = std::process::Command::new("pactl");
+        cmd.args(["set-sink-input-mute", &stream.to_string(), "toggle"]);
+        if let Err(err) = crate::spawn_detached(&mut cmd) {
+            tracing::warn!(?err, "não consegui mudar o mudo do app");
+        }
+    }
+}
+
+/// Liga/desliga o mudo da saída padrão.
+pub fn toggle_mute() {
+    let mut cmd = std::process::Command::new("pactl");
+    cmd.args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"]);
+    if let Err(err) = crate::spawn_detached(&mut cmd) {
+        tracing::warn!(?err, "não consegui mudar o mudo");
+    }
 }
 
 /// Muda o volume dos fluxos de um app.
@@ -266,5 +368,10 @@ mod tests {
         let spotify = parse_app_volume(inputs, 999, None).unwrap();
         assert_eq!(spotify.streams, [11]);
         assert!(parse_app_volume(inputs, 1, Some("firefox")).is_none());
+
+        let apps = group_apps(parse_sink_inputs(inputs));
+        let names: Vec<_> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["Google Chrome", "spotify"]);
+        assert_eq!(apps[0].percent, 50);
     }
 }
