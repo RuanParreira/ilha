@@ -74,6 +74,13 @@ const PAGE_INSET: f32 = 20.0;
 /// No player, o menu começa este tanto acima da borda de baixo da ilha
 /// (logo abaixo do botão do dispositivo).
 const PLAYER_MENU_LIFT: f32 = 6.0;
+/// Configurações: altura de cada linha e topo dos menus da linha "Saída" e
+/// "Microfone" (logo abaixo do seletor).
+const SETTINGS_ROW: f32 = 32.0;
+/// Máximo de caracteres no seletor antes de cortar com "…".
+const SELECT_CHIP_CHARS: usize = 38;
+const SETTINGS_OUTPUT_MENU_TOP: f32 = 118.0;
+const SETTINGS_INPUT_MENU_TOP: f32 = 152.0;
 /// No mixer, topo do menu (logo abaixo do botão do dispositivo).
 const MIXER_MENU_TOP: f32 = 88.0;
 /// Largura máxima do botão da saída de áudio (o nome é cortado com "…").
@@ -117,6 +124,8 @@ enum Mode {
     Mixer,
     /// Ajustes de hardware da placa de som.
     Hardware,
+    /// Configurações de áudio.
+    AudioSettings,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -128,7 +137,12 @@ impl Mode {
     fn is_panel(self) -> bool {
         matches!(
             self,
-            Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Mixer | Mode::Hardware
+            Mode::Expanded
+                | Mode::Calendar
+                | Mode::Claude
+                | Mode::Mixer
+                | Mode::Hardware
+                | Mode::AudioSettings
         )
     }
 
@@ -138,7 +152,7 @@ impl Mode {
             Mode::Expanded => Some(Page::Player),
             Mode::Calendar => Some(Page::Calendar),
             Mode::Claude => Some(Page::Claude),
-            Mode::Mixer | Mode::Hardware => Some(Page::Mixer),
+            Mode::Mixer | Mode::Hardware | Mode::AudioSettings => Some(Page::Mixer),
             _ => None,
         }
     }
@@ -154,6 +168,7 @@ impl Mode {
             Mode::Claude => (420.0, 306.0),
             Mode::Mixer => (544.0, 326.0),
             Mode::Hardware => (544.0, 292.0),
+            Mode::AudioSettings => (544.0, 250.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -180,6 +195,15 @@ pub enum Page {
     Mixer,
     /// Ajustes de hardware da placa (como o `alsamixer`).
     Hardware,
+    /// Configurações de áudio: saída, microfone e volume dele.
+    AudioSettings,
+}
+
+/// Qual menu suspenso está aberto.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MenuKind {
+    Output,
+    Input,
 }
 
 /// O que um slider/botão do mixer controla.
@@ -235,6 +259,10 @@ struct Ilha {
     mixer_drag: Option<(MixerTarget, u8)>,
     /// Menu suspenso das saídas de áudio aberto.
     output_menu: bool,
+    /// Qual lista o menu suspenso mostra.
+    menu_kind: MenuKind,
+    /// Valor do slider do microfone enquanto é arrastado.
+    mic_drag: Option<u8>,
     /// Controles de hardware da placa da saída atual (página Ajustes).
     alsa: Vec<alsa::Control>,
     /// Igualar PCM e PCM 1 sozinho a cada mudança de volume (salvo em disco).
@@ -297,6 +325,11 @@ pub enum Message {
     SeekReleased,
     SelectOutput(String),
     ToggleOutputMenu,
+    ToggleInputMenu,
+    SelectInput(String),
+    SetMic(u8),
+    MicReleased,
+    ToggleMicMute,
     AlsaLoaded(Vec<alsa::Control>),
     /// Controle, canal (0 = E/mono, 1 = D) e valor.
     AlsaSet(usize, usize, u8),
@@ -353,6 +386,7 @@ impl Ilha {
                 Page::Claude if self.claude.is_some() => Mode::Claude,
                 Page::Mixer if self.volume.is_some() => Mode::Mixer,
                 Page::Hardware if self.volume.is_some() => Mode::Hardware,
+                Page::AudioSettings if self.volume.is_some() => Mode::AudioSettings,
                 _ => Mode::Calendar,
             }
         } else {
@@ -397,7 +431,7 @@ impl Ilha {
         if self.shown.is_panel() {
             self.output_menu = false;
         }
-        if self.debug_menu && matches!(mode, Mode::Expanded | Mode::Mixer) {
+        if self.debug_menu && matches!(mode, Mode::Expanded | Mode::Mixer | Mode::AudioSettings) {
             self.debug_menu = false;
             self.output_menu = true;
         }
@@ -526,8 +560,11 @@ impl Ilha {
     fn update_menu_zone(&self) -> Task<Message> {
         let mut zone = input_zone(self.shown);
         if self.output_menu {
-            let items = self.volume.as_ref().map_or(0, |v| v.outputs.len()) + 1;
-            zone.push(menu_rect(self.shown, items));
+            let items = self.volume.as_ref().map_or(0, |v| match self.menu_kind {
+                MenuKind::Output => v.outputs.len() + 1,
+                MenuKind::Input => v.inputs.len(),
+            });
+            zone.push(menu_rect(self.shown, self.menu_kind, items));
         }
         set_input_zone(self.surface, Some(bounding_box(zone.into_iter())))
     }
@@ -605,6 +642,7 @@ impl Ilha {
             Mode::Claude => self.view_claude(alpha),
             Mode::Mixer => self.view_mixer(alpha),
             Mode::Hardware => self.view_hardware(alpha),
+            Mode::AudioSettings => self.view_audio_settings(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
                 None => self.view_compact(alpha),
@@ -1162,6 +1200,23 @@ impl Ilha {
         let Some(volume) = &self.volume else {
             return widget::Space::new().into();
         };
+        if self.menu_kind == MenuKind::Input {
+            let current = volume.mic.as_ref().map(|m| m.name.as_str());
+            let items = volume
+                .inputs
+                .iter()
+                .map(|i| {
+                    menu_item(
+                        current == Some(i.name.as_str()),
+                        None,
+                        &i.description,
+                        Message::SelectInput(i.name.clone()),
+                        alpha,
+                    )
+                })
+                .collect::<Vec<_>>();
+            return menu_box(items, alpha);
+        }
         let mut items = volume
             .outputs
             .iter()
@@ -1199,21 +1254,7 @@ impl Ilha {
                 alpha,
             ));
         }
-        container(widget::column::with_children(items).spacing(1))
-            .width(Length::Fixed(OUTPUT_MENU_WIDTH))
-            .padding(5)
-            .class(cosmic::theme::Container::custom(move |_| {
-                container::Style {
-                    background: Some(Color::from_rgba(0.13, 0.13, 0.14, 0.98 * alpha).into()),
-                    border: Border {
-                        radius: 10.0.into(),
-                        width: 1.0,
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
-                    },
-                    ..Default::default()
-                }
-            }))
-            .into()
+        menu_box(items, alpha)
     }
 
     /// Botões redondos fora da ilha (como no Vorssaint): calendário e Claude
@@ -1355,6 +1396,85 @@ impl Ilha {
             .into()
     }
 
+    /// Configurações de áudio (como no Vorssaint): saída, microfone e o
+    /// volume dele, mais o atalho para os ajustes de hardware.
+    fn view_audio_settings(&self, alpha: f32) -> Element<'_, Message> {
+        let Some(volume) = &self.volume else {
+            return self.view_calendar(alpha);
+        };
+        let mic_name = volume
+            .mic
+            .as_ref()
+            .and_then(|m| volume.inputs.iter().find(|i| i.name == m.name))
+            .map_or("Nenhum", |i| i.description.as_str());
+
+        let mut rows = vec![
+            self.header(alpha),
+            widget::row::with_children(vec![
+                text::heading("Configurações de áudio")
+                    .width(Length::Fill)
+                    .into(),
+                small_icon_button(
+                    "window-close-symbolic",
+                    Message::ShowPage(Page::Mixer),
+                    alpha,
+                ),
+            ])
+            .align_y(Alignment::Center)
+            .into(),
+            setting_row(
+                "audio-speakers-symbolic",
+                "Saída",
+                select_chip(&volume.description, Message::ToggleOutputMenu, alpha),
+                alpha,
+            ),
+            setting_row(
+                "audio-input-microphone-symbolic",
+                "Microfone",
+                select_chip(mic_name, Message::ToggleInputMenu, alpha),
+                alpha,
+            ),
+        ];
+        if let Some(mic) = &volume.mic {
+            let percent = self.mic_drag.unwrap_or(mic.percent);
+            let mic_icon = if mic.muted {
+                "microphone-sensitivity-muted-symbolic"
+            } else {
+                "audio-input-microphone-symbolic"
+            };
+            rows.push(
+                widget::row::with_children(vec![
+                    small_icon_button(mic_icon, Message::ToggleMicMute, alpha),
+                    white_slider(
+                        0..=100u8,
+                        percent.min(100),
+                        1,
+                        Message::SetMic,
+                        Message::MicReleased,
+                        alpha,
+                    ),
+                    text::caption(format!("{percent}%"))
+                        .width(Length::Fixed(36.0))
+                        .align_x(Alignment::End)
+                        .into(),
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+        rows.push(setting_row(
+            "audio-card-symbolic",
+            "Ajustes do dispositivo",
+            chip_button("Abrir", Message::ShowPage(Page::Hardware), alpha),
+            alpha,
+        ));
+        widget::column::with_children(rows)
+            .spacing(2)
+            .padding([12, 4])
+            .into()
+    }
+
     fn mixer_app(&self, name: &str) -> Option<&AppStream> {
         self.volume.as_ref()?.apps.iter().find(|a| a.name == name)
     }
@@ -1422,7 +1542,7 @@ impl Ilha {
                 widget::Space::new().width(Length::Fill).into(),
                 small_icon_button(
                     "emblem-system-symbolic",
-                    Message::ShowPage(Page::Hardware),
+                    Message::ShowPage(Page::AudioSettings),
                     alpha,
                 ),
             ])
@@ -1460,7 +1580,7 @@ impl Ilha {
     /// saindo da ilha; no mixer, para baixo do botão no topo. Por baixo, uma
     /// camada transparente fecha o menu ao clicar fora dele.
     fn menu_layer(&self, alpha: f32) -> Element<'_, Message> {
-        let (left, top) = menu_origin(self.shown);
+        let (left, top) = menu_origin(self.shown, self.menu_kind);
         let menu = container(self.view_output_menu(alpha))
             .padding([top as u16, 0, 0, left as u16])
             .width(Length::Fill)
@@ -1812,6 +1932,79 @@ fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
         .into()
 }
 
+/// Caixa escura do menu suspenso.
+fn menu_box(items: Vec<Element<'_, Message>>, alpha: f32) -> Element<'_, Message> {
+    container(widget::column::with_children(items).spacing(1))
+        .width(Length::Fixed(OUTPUT_MENU_WIDTH))
+        .padding(5)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Color::from_rgba(0.13, 0.13, 0.14, 0.98 * alpha).into()),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Seletor com o nome atual e ▾ (abre um menu suspenso).
+fn select_chip(label: &str, on_press: Message, alpha: f32) -> Element<'static, Message> {
+    // Corta o nome aqui: com reticências do layout, nomes longos empurravam
+    // o ▾ para fora do botão.
+    let label = if label.chars().count() > SELECT_CHIP_CHARS {
+        let cut: String = label.chars().take(SELECT_CHIP_CHARS - 1).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        label.to_owned()
+    };
+    let content = widget::row::with_children(vec![
+        text::caption(label).size(11).into(),
+        faded_icon("pan-down-symbolic", 10, alpha).into(),
+    ])
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let style = move |highlighted: bool| button::Style {
+        text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha)),
+        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into()),
+        border_radius: 6.0.into(),
+        ..Default::default()
+    };
+    button::custom(content)
+        .padding([4, 8])
+        .on_press(on_press)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .apply(container)
+        .max_width(OUTPUT_MENU_WIDTH)
+        .into()
+}
+
+/// Linha de configuração: ícone, nome e o controle à direita.
+fn setting_row<'a>(
+    icon_name: &'static str,
+    label: &'static str,
+    control: Element<'a, Message>,
+    alpha: f32,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        faded_icon(icon_name, 14, alpha).into(),
+        text::body(label).width(Length::Fill).into(),
+        control,
+    ])
+    .spacing(10)
+    .height(Length::Fixed(SETTINGS_ROW))
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// Item do menu suspenso: ✓ (ou ícone) à esquerda e o texto.
 fn menu_item(
     checked: bool,
@@ -1861,23 +2054,29 @@ fn menu_item(
 
 /// Canto de cima à esquerda do menu de saídas, em coordenadas da superfície,
 /// logo abaixo do botão do dispositivo de cada página.
-fn menu_origin(mode: Mode) -> (f32, f32) {
+fn menu_origin(mode: Mode, kind: MenuKind) -> (f32, f32) {
     let (w, h) = mode.size();
     let island_left = (SURFACE_W as f32 - w) / 2.0;
+    let right_aligned = island_left + w - PAGE_INSET - OUTPUT_MENU_WIDTH;
     match mode {
-        // Botão no canto de baixo à direita: menu alinhado pela direita.
-        Mode::Expanded => (
-            island_left + w - PAGE_INSET - OUTPUT_MENU_WIDTH,
-            h - PLAYER_MENU_LIFT,
+        // Configurações: menu sob o seletor da linha (saída ou microfone).
+        Mode::AudioSettings => (
+            right_aligned,
+            match kind {
+                MenuKind::Output => SETTINGS_OUTPUT_MENU_TOP,
+                MenuKind::Input => SETTINGS_INPUT_MENU_TOP,
+            },
         ),
+        // Botão no canto de baixo à direita: menu alinhado pela direita.
+        Mode::Expanded => (right_aligned, h - PLAYER_MENU_LIFT),
         // Botão no topo à esquerda.
         _ => (island_left + PAGE_INSET, MIXER_MENU_TOP),
     }
 }
 
 /// Retângulo do menu de saídas aberto (para a região de mouse).
-fn menu_rect(mode: Mode, items: usize) -> Rectangle {
-    let (x, y) = menu_origin(mode);
+fn menu_rect(mode: Mode, kind: MenuKind, items: usize) -> Rectangle {
+    let (x, y) = menu_origin(mode, kind);
     Rectangle {
         x,
         y,
@@ -2369,6 +2568,8 @@ impl Application for Ilha {
             mixer_drag: None,
             output_menu: false,
             alsa: Vec::new(),
+            menu_kind: MenuKind::Output,
+            mic_drag: None,
             hw_sync: load_hw_sync(),
             // Debug: `ILHA_DEBUG_MENU=1` abre o menu de saídas (player ou mixer).
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
@@ -2382,6 +2583,7 @@ impl Application for Ilha {
                 Ok("claude") => Page::Claude,
                 Ok("mixer") => Page::Mixer,
                 Ok("hardware") => Page::Hardware,
+                Ok("settings") => Page::AudioSettings,
                 _ => Page::Player,
             },
             month_offset: 0,
@@ -2632,8 +2834,34 @@ impl Application for Ilha {
                 self.sync_hardware()
             }
             Message::ToggleOutputMenu => {
-                self.output_menu = !self.output_menu;
+                self.output_menu = !(self.output_menu && self.menu_kind == MenuKind::Output);
+                self.menu_kind = MenuKind::Output;
                 self.update_menu_zone()
+            }
+            Message::ToggleInputMenu => {
+                self.output_menu = !(self.output_menu && self.menu_kind == MenuKind::Input);
+                self.menu_kind = MenuKind::Input;
+                self.update_menu_zone()
+            }
+            Message::SelectInput(name) => {
+                volume::set_default_source(&name);
+                self.output_menu = false;
+                self.update_menu_zone()
+            }
+            Message::SetMic(percent) => {
+                if self.mic_drag != Some(percent) {
+                    self.mic_drag = Some(percent);
+                    volume::set_mic(percent);
+                }
+                Task::none()
+            }
+            Message::MicReleased => {
+                self.mic_drag = None;
+                Task::none()
+            }
+            Message::ToggleMicMute => {
+                volume::toggle_mic_mute();
+                Task::none()
             }
             Message::CloseOutputMenu => {
                 self.output_menu = false;
@@ -2775,7 +3003,12 @@ impl Application for Ilha {
         if self.shown.is_panel() {
             layers.push(self.nav_layer(alpha));
         }
-        if self.output_menu && matches!(self.shown, Mode::Expanded | Mode::Mixer) {
+        if self.output_menu
+            && matches!(
+                self.shown,
+                Mode::Expanded | Mode::Mixer | Mode::AudioSettings
+            )
+        {
             layers.push(self.menu_layer(alpha));
         }
 

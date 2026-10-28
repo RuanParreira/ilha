@@ -17,7 +17,7 @@ cargo install --path . --locked && systemctl --user restart ilha
 journalctl --user -u ilha -f                # logs do serviço
 ```
 
-Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já aberta, ou `ILHA_DEBUG_EXPANDED=calendar|claude|mixer|hardware` para abrir nessa página (`ILHA_DEBUG_MENU=1` abre junto o menu de saídas) (um clique fora ou Esc fecha). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
+Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já aberta, ou `ILHA_DEBUG_EXPANDED=calendar|claude|mixer|hardware|settings` para abrir nessa página (`ILHA_DEBUG_MENU=1` abre junto o menu de saídas) (um clique fora ou Esc fecha). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
 
 `cargo test` roda os testes da lógica pura (`calendar.rs`, `claude.rs`, `volume.rs`, `alsa.rs`).
 

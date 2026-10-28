@@ -19,6 +19,8 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
+- [x] Configurações de áudio no mixer: saída, microfone e volume do microfone
+- [ ] "Sons do sistema" em outra saída (não há equivalente simples no PipeWire)
 - [x] Ajustes de hardware da placa (alsamixer) e sincronização automática de PCM/PCM 1 (desbalanço do fone)
 - [x] Mixer de volume (geral + por app) e navegação por botões laterais, como no Vorssaint
 - [x] Slider do player muda o volume do próprio player (MPRIS) ou, se ele ignorar, só do fluxo do app no mixer

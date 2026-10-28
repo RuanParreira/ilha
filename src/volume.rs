@@ -29,6 +29,17 @@ pub struct Volume {
     pub apps: Vec<AppStream>,
     /// Placa ALSA da saída (`alsa.card`), para os ajustes de hardware.
     pub alsa_card: Option<u32>,
+    /// Microfones (entradas, sem os `.monitor` das saídas).
+    pub inputs: Vec<Output>,
+    /// Microfone padrão: nome, volume (%) e mudo.
+    pub mic: Option<Mic>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Mic {
+    pub name: String,
+    pub percent: u8,
+    pub muted: bool,
 }
 
 /// Um app no mixer: seus fluxos de áudio somados.
@@ -94,7 +105,8 @@ async fn follow(tx: &mut Sender<Volume>, last: &mut Option<Volume>) -> std::io::
         // server; apps abrindo/fechando som ou mudando volume: de sink-input.
         if !(line.contains("on sink #")
             || line.contains("on server")
-            || line.contains("on sink-input #"))
+            || line.contains("on sink-input #")
+            || line.contains("on source #"))
         {
             continue;
         }
@@ -144,6 +156,15 @@ async fn read() -> Option<Volume> {
     let inputs = pactl().args(["list", "sink-inputs"]).output().await.ok()?;
     let mut volume = parse_sink(&String::from_utf8_lossy(&list.stdout), &default)?;
     volume.apps = group_apps(parse_sink_inputs(&String::from_utf8_lossy(&inputs.stdout)));
+
+    let default_source = pactl().arg("get-default-source").output().await.ok()?;
+    let default_source = String::from_utf8_lossy(&default_source.stdout)
+        .trim()
+        .to_owned();
+    let sources = pactl().args(["list", "sources"]).output().await.ok()?;
+    let (inputs, mic) = parse_sources(&String::from_utf8_lossy(&sources.stdout), &default_source);
+    volume.inputs = inputs;
+    volume.mic = mic;
     Some(volume)
 }
 
@@ -180,11 +201,70 @@ fn parse_sink(listing: &str, name: &str) -> Option<Volume> {
         muted: get("Mute:") == Some("yes"),
         outputs,
         apps: Vec::new(),
+        inputs: Vec::new(),
+        mic: None,
         alsa_card: block.lines().find_map(|l| {
             let (k, v) = l.trim().split_once(" = ")?;
             (k == "alsa.card").then(|| v.trim_matches('"').parse().ok())?
         }),
     })
+}
+
+/// Microfones de `pactl list sources` (sem os `.monitor`) e o padrão.
+fn parse_sources(listing: &str, default: &str) -> (Vec<Output>, Option<Mic>) {
+    let mut inputs = Vec::new();
+    let mut mic = None;
+    for block in listing.split("Source #").skip(1) {
+        let Some(name) = field(block, "Name:") else {
+            continue;
+        };
+        if name.ends_with(".monitor") {
+            continue;
+        }
+        if name == default {
+            mic = Some(Mic {
+                name: name.to_owned(),
+                percent: average(
+                    field(block, "Volume:")
+                        .into_iter()
+                        .flat_map(|v| v.split('/'))
+                        .filter_map(|p| p.trim().strip_suffix('%')?.parse::<u32>().ok()),
+                ),
+                muted: field(block, "Mute:") == Some("yes"),
+            });
+        }
+        inputs.push(Output {
+            name: name.to_owned(),
+            description: field(block, "Description:").unwrap_or(name).to_owned(),
+        });
+    }
+    (inputs, mic)
+}
+
+/// Troca o microfone padrão.
+pub fn set_default_source(name: &str) {
+    run_pactl(&["set-default-source", name]);
+}
+
+/// Volume do microfone padrão.
+pub fn set_mic(percent: u8) {
+    run_pactl(&[
+        "set-source-volume",
+        "@DEFAULT_SOURCE@",
+        &format!("{percent}%"),
+    ]);
+}
+
+pub fn toggle_mic_mute() {
+    run_pactl(&["set-source-mute", "@DEFAULT_SOURCE@", "toggle"]);
+}
+
+fn run_pactl(args: &[&str]) {
+    let mut cmd = std::process::Command::new("pactl");
+    cmd.args(args);
+    if let Err(err) = crate::spawn_detached(&mut cmd) {
+        tracing::warn!(?err, ?args, "pactl falhou");
+    }
 }
 
 fn field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
@@ -362,6 +442,16 @@ mod tests {
         let names: Vec<_> = v.outputs.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["hdmi", "usb"]);
         assert!(parse_sink(LISTING, "nope").is_none());
+    }
+
+    #[test]
+    fn lists_microphones_without_monitors() {
+        let sources = "Source #1\n\tName: usb.analog-stereo.monitor\n\tDescription: Monitor of Fone\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB\nSource #2\n\tName: mic.analog\n\tDescription: Microfone\n\tMute: yes\n\tVolume: front-left: 52429 /  80% / -5.81 dB\n";
+        let (inputs, mic) = parse_sources(sources, "mic.analog");
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].description, "Microfone");
+        let mic = mic.unwrap();
+        assert_eq!((mic.percent, mic.muted), (80, true));
     }
 
     #[test]

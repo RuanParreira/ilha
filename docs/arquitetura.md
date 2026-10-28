@@ -43,6 +43,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
 | `Mixer` | volume geral + uma barra vertical por app tocando som (até 4), mudo, seletor de saída | 544×326 |
 | `Hardware` | ajustes da placa da saída atual (botão ⚙ no mixer): sliders de cada controle, "Manter PCM e PCM 1 iguais" e "Igualar agora" | 544×292 |
+| `AudioSettings` | configurações de áudio (botão ⚙ no mixer): saída e microfone em menus suspensos, volume/mudo do microfone, atalho para `Hardware` | 544×250 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
@@ -92,6 +93,7 @@ Duas molas (`Motion` em `anim.rs`):
 - **Volume do player**: na primeira mudança do slider com um player, testa a propriedade `Volume` do MPRIS (`probe_volume`: escreve e lê de volta após 150 ms; inconclusivo se o valor pedido já era o atual). Obedeceu (VLC, Spotify) → usa sempre o volume do player. Ignorou (Chrome aceita e ignora) → usa o fluxo de áudio do app: PID do dono do nome MPRIS (`GetConnectionUnixProcessID`) → fluxos em `pactl list sink-inputs` com o mesmo `application.process.id` ou o mesmo `application.process.binary` que `/proc/<pid>/exe` (o Chrome toca áudio num processo filho) → `pactl set-sink-input-volume`. Atualizado ao abrir e a cada 1 s aberta. Sem fluxo achado, o slider volta a mudar o volume geral.
 - **Mixer**: o mesmo `pactl subscribe` também reage a `on sink-input #`; `pactl list sink-inputs` é agrupado por `application.name` (ícone de `application.icon_name`). Rajadas de eventos são descartadas após o debounce. Mudo via `set-sink-mute`/`set-sink-input-mute toggle`.
 - **Desbalanço do fone (Fuxi-H3)**: o PipeWire, ao mudar o volume do sistema, mexe só no controle `PCM` (índice 0) da placa; o `PCM 1` fica para trás e o fone desbalanceia. Com "Manter PCM e PCM 1 iguais" (ligado por padrão; preferência em `~/.config/ilha/sync-hardware`, `0` = desligado), a cada mudança da saída padrão a ilha roda `alsa::equalize`: todos os canais dos controles com o mesmo nome recebem o valor do primeiro canal do índice 0.
+- **Microfone**: o mesmo `pactl subscribe` reage a `on source #`; `pactl list sources` (sem `.monitor`) + `get-default-source`. `set-default-source`, `set-source-volume`, `set-source-mute @DEFAULT_SOURCE@ toggle`. O menu suspenso é o mesmo das saídas (`MenuKind::Input`).
 - **Hardware (ALSA)**: a placa vem de `alsa.card` da saída padrão (`pactl list sinks`). A página relê `amixer -c N scontents` a cada 1 s enquanto aberta (reflete mudanças feitas no `alsamixer`); mudar um slider faz `amixer -c N -q sset 'NOME',IDX E%,D%`.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
