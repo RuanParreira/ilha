@@ -20,7 +20,7 @@ use cosmic::widget::{self, button, container, icon, text};
 use cosmic::{Application, Element};
 use futures::SinkExt;
 
-use crate::anim::{IslandAnim, smoothstep};
+use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::fullscreen;
 use crate::media::{self, Command, Media};
@@ -132,6 +132,8 @@ struct Ilha {
     hover_seq: u64,
     /// Modo cujo conteúdo está sendo mostrado.
     shown: Mode,
+    /// Modo anterior, cujo conteúdo ainda some em crossfade.
+    leaving: Option<Mode>,
     anim: IslandAnim,
 }
 
@@ -187,8 +189,16 @@ impl Ilha {
         if mode == self.shown {
             return Task::none();
         }
+        // Abrir/fechar com o mouse responde com a mola rápida; trocas
+        // sozinhas (mídia começou, aviso, tela cheia) com a suave.
+        let motion = if mode == Mode::Expanded || self.shown == Mode::Expanded {
+            Motion::SNAPPY
+        } else {
+            Motion::SOFT
+        };
+        self.leaving = Some(self.shown);
         self.shown = mode;
-        self.anim.set_target(mode.size());
+        self.anim.set_target(mode.size(), motion);
         self.anim.restart_fade();
         // Escondida, não recebe mouse nenhum (lista vazia = sem região de input).
         let zone = match mode {
@@ -307,14 +317,16 @@ impl Ilha {
         self.now.format("%H:%M").to_string()
     }
 
-    fn view_content(&self) -> Element<'_, Message> {
-        match self.shown {
-            Mode::Expanded => self.view_expanded(),
+    /// `alpha` vai para imagens, botões e barras, que não herdam a cor do
+    /// container.
+    fn view_content(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
+        match mode {
+            Mode::Expanded => self.view_expanded(alpha),
             Mode::Event => match &self.event {
-                Some((event, _)) => self.view_event(event),
+                Some((event, _)) => self.view_event(event, alpha),
                 None => self.view_compact(),
             },
-            Mode::Media => self.view_media(),
+            Mode::Media => self.view_media(alpha),
             Mode::Compact => self.view_compact(),
             Mode::Hidden => widget::Space::new().into(),
         }
@@ -324,12 +336,12 @@ impl Ilha {
         text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
     }
 
-    fn view_media(&self) -> Element<'_, Message> {
+    fn view_media(&self, alpha: f32) -> Element<'_, Message> {
         let Some(media) = &self.media else {
             return self.view_compact();
         };
         let art: Element<'_, Message> = match &self.art {
-            Some((_, handle)) => album_art(handle, 20.0, 5.0, self.content_alpha()),
+            Some((_, handle)) => album_art(handle, 20.0, 5.0, alpha),
             None => icon::from_name("audio-x-generic-symbolic").size(14).into(),
         };
         widget::row::with_children(vec![
@@ -345,9 +357,9 @@ impl Ilha {
         .into()
     }
 
-    fn view_event(&self, event: &Event) -> Element<'_, Message> {
+    fn view_event(&self, event: &Event, alpha: f32) -> Element<'_, Message> {
         let (icon_name, label) = match event {
-            Event::Volume { percent, muted } => return self.view_volume(*percent, *muted),
+            Event::Volume { percent, muted } => return self.view_volume(*percent, *muted, alpha),
             Event::Output(name) => ("audio-speakers-symbolic", name.clone()),
             Event::Charging(p) => (
                 "battery-good-charging-symbolic",
@@ -366,7 +378,7 @@ impl Ilha {
         .into()
     }
 
-    fn view_volume(&self, percent: u8, muted: bool) -> Element<'_, Message> {
+    fn view_volume(&self, percent: u8, muted: bool, alpha: f32) -> Element<'_, Message> {
         let icon_name = match percent {
             _ if muted => "audio-volume-muted-symbolic",
             0 => "audio-volume-muted-symbolic",
@@ -382,7 +394,7 @@ impl Ilha {
         };
         widget::row::with_children(vec![
             icon::from_name(icon_name).size(16).into(),
-            self.thin_bar(frac),
+            thin_bar(frac, alpha),
             text::caption(format!("{percent}%"))
                 .width(Length::Fixed(32.0))
                 .align_x(Alignment::End)
@@ -391,25 +403,6 @@ impl Ilha {
         .spacing(10)
         .align_y(Alignment::Center)
         .into()
-    }
-
-    /// Barra fina branca, que acompanha o fade do conteúdo.
-    fn thin_bar(&self, frac: f32) -> Element<'static, Message> {
-        let alpha = self.content_alpha();
-        ProgressBar::new(0.0..=1.0, frac)
-            .length(Length::Fill)
-            .girth(4)
-            .class(cosmic::theme::ProgressBar::custom(move |_| {
-                progress_bar::Style {
-                    background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
-                    bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
-                    border: Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
-                }
-            }))
-            .into()
     }
 
     fn on_volume(&mut self, new: Volume) -> Task<Message> {
@@ -429,7 +422,7 @@ impl Ilha {
         }
     }
 
-    fn view_expanded(&self) -> Element<'_, Message> {
+    fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
         let mut header = widget::row::with_children(vec![
             text::title3(self.clock()).into(),
             text::caption(date_pt_br(&self.now))
@@ -459,7 +452,6 @@ impl Ilha {
             .into();
         };
 
-        let alpha = self.content_alpha();
         let play_icon = if media.playing {
             "media-playback-pause-symbolic"
         } else {
@@ -473,7 +465,7 @@ impl Ilha {
         .spacing(4);
 
         let art: Element<'_, Message> = match &self.art {
-            Some((_, handle)) => album_art(handle, ART_SIZE, 10.0, self.content_alpha()),
+            Some((_, handle)) => album_art(handle, ART_SIZE, 10.0, alpha),
             None => container(icon::from_name("audio-x-generic-symbolic").size(28))
                 .width(Length::Fixed(ART_SIZE))
                 .height(Length::Fixed(ART_SIZE))
@@ -511,7 +503,7 @@ impl Ilha {
         if let Some(length) = media.length {
             let position = self.position.unwrap_or_default().min(length);
             let frac = position.as_secs_f32() / length.as_secs_f32();
-            let bar = self.thin_bar(frac);
+            let bar = thin_bar(frac, alpha);
             column = column.push(
                 widget::row::with_children(vec![
                     text::caption(fmt_duration(position)).into(),
@@ -526,16 +518,46 @@ impl Ilha {
         column.into()
     }
 
-    /// Opacidade atual do conteúdo: aparece conforme o fundo o cobre e com
-    /// fade ao trocar de modo.
-    fn content_alpha(&self) -> f32 {
+    /// Quanto o fundo atual cobre o conteúdo de `mode` (que tem layout fixo
+    /// no tamanho do modo), suavizado: 0 = o conteúdo vazaria, 1 = cabe.
+    /// Faz o conteúdo novo só aparecer quando o fundo chega e o antigo sumir
+    /// antes de o fundo encolher por baixo dele.
+    fn coverage(&self, mode: Mode) -> f32 {
         let (w, h) = self.anim.size();
-        let (tw, th) = self.shown.size();
-        if th <= 0.0 {
+        let (mw, mh) = mode.size();
+        if mh <= 0.0 {
             return 0.0;
         }
-        let coverage = (w / tw).min(h / th);
-        self.anim.fade.min(smoothstep(0.85, 1.0, coverage))
+        smoothstep(0.85, 1.0, (w / mw).min(h / mh))
+    }
+
+    /// Conteúdo de `mode` centralizado no topo, no tamanho final do modo
+    /// (o texto não se reorganiza enquanto o fundo anima), com opacidade
+    /// `alpha`.
+    fn content_layer(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
+        let (mw, mh) = mode.size();
+        let fg = Color {
+            a: alpha,
+            ..Color::WHITE
+        };
+        let content = container(self.view_content(mode, alpha))
+            .width(Length::Fixed(mw))
+            .height(Length::Fixed(mh))
+            .padding([0, 16])
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    text_color: Some(fg),
+                    icon_color: Some(fg),
+                    ..Default::default()
+                }
+            }));
+        container(content)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
     }
 }
 
@@ -547,6 +569,24 @@ fn island_rect((w, h): (f32, f32)) -> Rectangle {
         width: w,
         height: h,
     }
+}
+
+/// Barra fina branca com opacidade `alpha`.
+fn thin_bar(frac: f32, alpha: f32) -> Element<'static, Message> {
+    ProgressBar::new(0.0..=1.0, frac)
+        .length(Length::Fill)
+        .girth(4)
+        .class(cosmic::theme::ProgressBar::custom(move |_| {
+            progress_bar::Style {
+                background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
+                bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Default::default()
+                },
+            }
+        }))
+        .into()
 }
 
 /// Imagens e botões não herdam a cor do container, então recebem a opacidade
@@ -693,6 +733,7 @@ impl Application for Ilha {
             // Debug: abre já expandida, para validar o layout por screenshot.
             hovered: std::env::var_os("ILHA_DEBUG_EXPANDED").is_some(),
             shown: Mode::Compact,
+            leaving: None,
             anim: IslandAnim::new(Mode::Compact.size()),
         };
 
@@ -824,9 +865,6 @@ impl Application for Ilha {
         }
 
         let (w, h) = self.anim.size();
-        let (tw, th) = self.shown.size();
-        let alpha = self.content_alpha();
-
         let background = canvas(IslandShape {
             width: w,
             height: h,
@@ -834,38 +872,21 @@ impl Application for Ilha {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        // Layout sempre no tamanho final do modo: o texto não se reorganiza
-        // enquanto o fundo anima.
-        let fg = Color {
-            a: alpha,
-            ..Color::WHITE
-        };
-        let content = container(self.view_content())
-            .width(Length::Fixed(tw))
-            .height(Length::Fixed(th))
-            .padding([0, 16])
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::theme::Container::custom(move |_| {
-                container::Style {
-                    text_color: Some(fg),
-                    icon_color: Some(fg),
-                    ..Default::default()
-                }
-            }));
+        let mut layers = vec![background.into()];
+        // Crossfade: o conteúdo antigo sai enquanto o novo entra.
+        if let Some(old) = self.leaving {
+            let alpha = self.anim.fade_out() * self.coverage(old);
+            if alpha > 0.0 {
+                layers.push(self.content_layer(old, alpha));
+            }
+        }
+        let alpha = self.anim.fade_in() * self.coverage(self.shown);
+        layers.push(self.content_layer(self.shown, alpha));
 
-        let layers = Stack::with_children(vec![
-            background.into(),
-            container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        layers.into()
+        Stack::with_children(layers)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {

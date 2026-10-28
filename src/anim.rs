@@ -1,20 +1,43 @@
-//! Animações da ilha: mola para o tamanho, fade para o conteúdo.
+//! Animações da ilha: mola para o tamanho, crossfade para o conteúdo.
 
 use std::time::Instant;
 
-/// Rigidez e amortecimento da mola. Razão de amortecimento ≈ 0.78:
-/// passa um pouco do alvo e volta, como a ilha do iPhone.
-const STIFFNESS: f32 = 320.0;
-const DAMPING: f32 = 28.0;
 /// Passo fixo da integração; quadros longos são divididos em vários passos.
 const SUBSTEP: f32 = 1.0 / 240.0;
-const FADE_SECS: f32 = 0.18;
+/// O conteúdo novo entra devagar; o antigo sai mais rápido para não
+/// disputar espaço com o novo.
+const FADE_IN_SECS: f32 = 0.32;
+const FADE_OUT_SECS: f32 = 0.18;
+
+/// Rigidez e amortecimento de uma mola.
+#[derive(Debug, Clone, Copy)]
+pub struct Motion {
+    stiffness: f32,
+    damping: f32,
+}
+
+impl Motion {
+    /// Razão de amortecimento ≈ 0.78: passa um pouco do alvo e volta, como a
+    /// ilha do iPhone. Usada ao abrir/fechar com o mouse.
+    pub const SNAPPY: Motion = Motion {
+        stiffness: 320.0,
+        damping: 28.0,
+    };
+    /// Criticamente amortecida, mais lenta e sem passar do alvo. Usada nas
+    /// trocas sozinhas (relógio ↔ mídia ↔ aviso ↔ escondida), que não são
+    /// resposta a um gesto e ficavam secas com a mola rápida.
+    pub const SOFT: Motion = Motion {
+        stiffness: 110.0,
+        damping: 21.0,
+    };
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Spring {
     pub value: f32,
     velocity: f32,
     target: f32,
+    motion: Motion,
 }
 
 impl Spring {
@@ -23,11 +46,13 @@ impl Spring {
             value,
             velocity: 0.0,
             target: value,
+            motion: Motion::SNAPPY,
         }
     }
 
-    pub fn set_target(&mut self, target: f32) {
+    pub fn set_target(&mut self, target: f32, motion: Motion) {
         self.target = target;
+        self.motion = motion;
     }
 
     pub fn settled(&self) -> bool {
@@ -35,10 +60,11 @@ impl Spring {
     }
 
     fn step(&mut self, dt: f32) {
+        let Motion { stiffness, damping } = self.motion;
         let mut left = dt;
         while left > 0.0 {
             let h = left.min(SUBSTEP);
-            let accel = -STIFFNESS * (self.value - self.target) - DAMPING * self.velocity;
+            let accel = -stiffness * (self.value - self.target) - damping * self.velocity;
             self.velocity += accel * h;
             self.value += self.velocity * h;
             left -= h;
@@ -50,12 +76,14 @@ impl Spring {
     }
 }
 
-/// Tamanho da ilha (duas molas) + opacidade do conteúdo.
+/// Tamanho da ilha (duas molas) + opacidade do conteúdo que entra e do que sai.
 pub struct IslandAnim {
     pub w: Spring,
     pub h: Spring,
-    /// 0 = conteúdo invisível, 1 = totalmente visível.
-    pub fade: f32,
+    /// Progresso linear do conteúdo novo: 0 = invisível, 1 = visível.
+    fade_in: f32,
+    /// Progresso linear do conteúdo antigo: 1 = visível, 0 = sumiu.
+    fade_out: f32,
     last_frame: Option<Instant>,
 }
 
@@ -64,23 +92,35 @@ impl IslandAnim {
         Self {
             w: Spring::new(w),
             h: Spring::new(h),
-            fade: 1.0,
+            fade_in: 1.0,
+            fade_out: 0.0,
             last_frame: None,
         }
     }
 
     pub fn running(&self) -> bool {
-        !self.w.settled() || !self.h.settled() || self.fade < 1.0
+        !self.w.settled() || !self.h.settled() || self.fade_in < 1.0 || self.fade_out > 0.0
     }
 
-    pub fn set_target(&mut self, (w, h): (f32, f32)) {
-        self.w.set_target(w);
-        self.h.set_target(h);
+    pub fn set_target(&mut self, (w, h): (f32, f32), motion: Motion) {
+        self.w.set_target(w, motion);
+        self.h.set_target(h, motion);
     }
 
-    /// Reinicia o fade quando o conteúdo mostrado muda.
+    /// Começa o crossfade: o conteúdo atual passa a ser o "antigo".
     pub fn restart_fade(&mut self) {
-        self.fade = 0.0;
+        self.fade_in = 0.0;
+        self.fade_out = 1.0;
+    }
+
+    /// Opacidade do conteúdo novo, com easing.
+    pub fn fade_in(&self) -> f32 {
+        smoothstep(0.0, 1.0, self.fade_in)
+    }
+
+    /// Opacidade do conteúdo antigo, com easing.
+    pub fn fade_out(&self) -> f32 {
+        smoothstep(0.0, 1.0, self.fade_out)
     }
 
     pub fn step(&mut self, now: Instant) {
@@ -92,7 +132,8 @@ impl IslandAnim {
 
         self.w.step(dt);
         self.h.step(dt);
-        self.fade = (self.fade + dt / FADE_SECS).min(1.0);
+        self.fade_in = (self.fade_in + dt / FADE_IN_SECS).min(1.0);
+        self.fade_out = (self.fade_out - dt / FADE_OUT_SECS).max(0.0);
 
         if !self.running() {
             self.last_frame = None;

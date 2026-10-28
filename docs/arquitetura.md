@@ -48,14 +48,22 @@ Prioridade: tela cheia (só evento ou `Hidden`) > `hovered` > evento > mídia to
 
 ## Renderização (`view_window`)
 
-`Stack` de duas camadas, ambas `Fill`:
+`Stack` com até três camadas, todas `Fill`:
 
 1. `canvas(IslandShape { w, h })` com o tamanho animado (largura arredondada para par).
-2. Conteúdo do modo `shown` num container de tamanho **final** (`Mode::size`), centralizado no topo. Cor do texto/ícones = branco com alpha = `min(fade, smoothstep(0.85, 1.0, cobertura))`, onde cobertura = quanto o fundo já cobre o tamanho final. Assim o conteúdo não aparece fora do fundo durante a expansão.
+2. Conteúdo do modo anterior (`leaving`), saindo em fade (`fade_out`, 0,18 s).
+3. Conteúdo do modo atual (`shown`), entrando em fade (`fade_in`, 0,32 s).
+
+Cada conteúdo é montado no tamanho **final** do seu modo (`content_layer`), centralizado no topo. Opacidade = fade × `coverage(modo)`, onde `coverage` = quanto o fundo atual cobre o tamanho daquele modo (smoothstep 0,85→1). Assim o novo só aparece quando o fundo chega e o antigo some antes de o fundo encolher por baixo dele. A opacidade vai na cor do container (texto/ícones) e é passada explicitamente para imagens, botões e barras.
 
 ## Animação
 
-Mola com rigidez 320 e amortecimento 28 (razão ≈ 0.78: leve overshoot). `SURFACE_W/H` têm folga para o overshoot e para as orelhas (`EAR` = 10 px de cada lado). Ajustes finos: `STIFFNESS`, `DAMPING`, `FADE_SECS` em `anim.rs`; `EAR`, `CORNER` em `shape.rs`.
+Duas molas (`Motion` em `anim.rs`):
+
+- `SNAPPY` (rigidez 320, amortecimento 28, razão ≈ 0,78, leve overshoot): abrir/fechar com o mouse (`Expanded`).
+- `SOFT` (110 / 21, criticamente amortecida, sem overshoot): trocas sozinhas (relógio ↔ mídia ↔ aviso ↔ escondida).
+
+`SURFACE_W/H` têm folga para o overshoot e para as orelhas (`EAR` = 10 px de cada lado). Ajustes finos: `Motion::*`, `FADE_IN_SECS`, `FADE_OUT_SECS` em `anim.rs`; `EAR`, `CORNER` em `shape.rs`.
 
 ## Integração com o sistema
 
