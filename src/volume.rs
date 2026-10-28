@@ -160,6 +160,85 @@ pub fn set_default(name: &str) {
     }
 }
 
+/// Volume de um app no mixer: os fluxos de áudio dele (`sink-input`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppVolume {
+    pub streams: Vec<u32>,
+    pub percent: u8,
+}
+
+/// Fluxos de áudio do programa `pid`: mesmo PID ou mesmo executável (o
+/// Chrome toca o áudio num processo filho, não no que fala MPRIS).
+pub async fn app_volume(pid: u32) -> Option<AppVolume> {
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+    let binary = exe
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned());
+    let list = pactl().args(["list", "sink-inputs"]).output().await.ok()?;
+    parse_app_volume(
+        &String::from_utf8_lossy(&list.stdout),
+        pid,
+        binary.as_deref(),
+    )
+}
+
+fn parse_app_volume(listing: &str, pid: u32, binary: Option<&str>) -> Option<AppVolume> {
+    let pid = pid.to_string();
+    let mut streams = Vec::new();
+    let mut percents = Vec::new();
+    for block in listing.split("Sink Input #").skip(1) {
+        let Some(index) = block
+            .lines()
+            .next()
+            .and_then(|l| l.trim().parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let prop = |key: &str| {
+            block.lines().find_map(|l| {
+                let (k, v) = l.trim().split_once(" = ")?;
+                (k == key).then(|| v.trim_matches('"'))
+            })
+        };
+        let same_pid = prop("application.process.id") == Some(pid.as_str());
+        let same_binary = binary.is_some() && prop("application.process.binary") == binary;
+        if !(same_pid || same_binary) {
+            continue;
+        }
+        streams.push(index);
+        percents.extend(
+            field(block, "Volume:")
+                .into_iter()
+                .flat_map(|v| v.split('/'))
+                .filter_map(|part| part.trim().strip_suffix('%')?.parse::<u32>().ok()),
+        );
+    }
+    if streams.is_empty() {
+        return None;
+    }
+    let percent = percents.iter().sum::<u32>() / percents.len().max(1) as u32;
+    Some(AppVolume {
+        streams,
+        percent: percent.min(u32::from(u8::MAX)) as u8,
+    })
+}
+
+/// Muda o volume dos fluxos de um app.
+pub fn set_app(streams: &[u32], percent: u8) {
+    for stream in streams {
+        let mut cmd = std::process::Command::new("pactl");
+        cmd.args([
+            "set-sink-input-volume",
+            &stream.to_string(),
+            &format!("{percent}%"),
+        ]);
+        if let Err(err) = crate::spawn_detached(&mut cmd) {
+            tracing::warn!(?err, "não consegui mudar o volume do app");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,5 +254,17 @@ mod tests {
         let names: Vec<_> = v.outputs.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["hdmi", "usb"]);
         assert!(parse_sink(LISTING, "nope").is_none());
+    }
+
+    #[test]
+    fn finds_app_streams_by_pid_or_binary() {
+        let inputs = "Sink Input #10\n\tSink: 2\n\tVolume: front-left: 32768 /  50% / -18.06 dB,   front-right: 32768 /  50% / -18.06 dB\n\tProperties:\n\t\tapplication.name = \"Google Chrome\"\n\t\tapplication.process.id = \"61805\"\n\t\tapplication.process.binary = \"chrome\"\n\nSink Input #11\n\tVolume: front-left: 65536 / 100% / 0.00 dB\n\tProperties:\n\t\tapplication.process.id = \"999\"\n\t\tapplication.process.binary = \"spotify\"\n";
+        // PID do MPRIS é outro processo do Chrome: casa pelo executável.
+        let chrome = parse_app_volume(inputs, 60534, Some("chrome")).unwrap();
+        assert_eq!(chrome.streams, [10]);
+        assert_eq!(chrome.percent, 50);
+        let spotify = parse_app_volume(inputs, 999, None).unwrap();
+        assert_eq!(spotify.streams, [11]);
+        assert!(parse_app_volume(inputs, 1, Some("firefox")).is_none());
     }
 }

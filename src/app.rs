@@ -31,7 +31,7 @@ use crate::fullscreen;
 use crate::media::{self, Command, Media};
 use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
-use crate::volume::{self, Volume};
+use crate::volume::{self, AppVolume, Volume};
 
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
@@ -155,6 +155,8 @@ struct Ilha {
     volume: Option<Volume>,
     /// Valor do slider enquanto é arrastado (o `pactl` responde depois).
     volume_drag: Option<u8>,
+    /// Volume do app que está tocando (fluxos dele no mixer), se achado.
+    app_volume: Option<AppVolume>,
     /// Posição (fração) enquanto a linha do tempo é arrastada.
     seek_drag: Option<f32>,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
@@ -204,6 +206,7 @@ pub enum Message {
     PositionTick,
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
+    AppVolume(Option<AppVolume>),
     /// Arrastando a linha do tempo (fração 0–1).
     Seek(f32),
     SeekReleased,
@@ -358,11 +361,23 @@ impl Ilha {
             }
         };
         let position = if self.hovered {
-            self.fetch_position()
+            self.refresh_player()
         } else {
             Task::none()
         };
         Task::batch([load_art, position])
+    }
+
+    /// Posição da faixa e volume do app que toca (só com a ilha aberta).
+    fn refresh_player(&self) -> Task<Message> {
+        let app_volume =
+            match self.media.as_ref().and_then(|m| m.pid) {
+                Some(pid) => cosmic::task::future(async move {
+                    Message::AppVolume(volume::app_volume(pid).await)
+                }),
+                None => Task::none(),
+            };
+        Task::batch([self.fetch_position(), app_volume])
     }
 
     fn fetch_position(&self) -> Task<Message> {
@@ -949,11 +964,13 @@ impl Ilha {
         // Linha de baixo: volume (largura da capa) e, no canto direito, a
         // saída de áudio com o nome, que abre a lista para trocar.
         if let Some(volume) = &self.volume {
-            let percent = self.volume_drag.unwrap_or(volume.percent);
+            let (percent, muted) = match &self.app_volume {
+                Some(app) => (app.percent, false),
+                None => (volume.percent, volume.muted),
+            };
+            let percent = self.volume_drag.unwrap_or(percent);
             let inline_volume = widget::row::with_children(vec![
-                icon::from_name(volume_icon(percent, volume.muted))
-                    .size(14)
-                    .into(),
+                icon::from_name(volume_icon(percent, muted)).size(14).into(),
                 volume_slider(percent, alpha),
             ])
             .width(Length::Fixed(PLAYER_ART))
@@ -1572,6 +1589,7 @@ impl Application for Ilha {
             battery: None,
             volume: None,
             volume_drag: None,
+            app_volume: None,
             seek_drag: None,
             position: None,
             art: None,
@@ -1664,7 +1682,7 @@ impl Application for Ilha {
                     self.hover_pending = None;
                     self.hovered = true;
                     // Atualiza a barra já na abertura, sem esperar o próximo tick.
-                    self.fetch_position()
+                    self.refresh_player()
                 } else {
                     Task::none()
                 }
@@ -1685,7 +1703,7 @@ impl Application for Ilha {
                 }
                 Task::none()
             }
-            Message::PositionTick => self.fetch_position(),
+            Message::PositionTick => self.refresh_player(),
             Message::Position(position) => {
                 self.position = position;
                 Task::none()
@@ -1704,8 +1722,20 @@ impl Application for Ilha {
             Message::SetVolume(percent) => {
                 if self.volume_drag != Some(percent) {
                     self.volume_drag = Some(percent);
-                    volume::set(percent);
+                    // Com o áudio do player achado no mixer, muda só ele;
+                    // senão, o volume geral.
+                    match &mut self.app_volume {
+                        Some(app) => {
+                            volume::set_app(&app.streams, percent);
+                            app.percent = percent;
+                        }
+                        None => volume::set(percent),
+                    }
                 }
+                Task::none()
+            }
+            Message::AppVolume(app) => {
+                self.app_volume = app;
                 Task::none()
             }
             Message::SelectOutput(name) => {

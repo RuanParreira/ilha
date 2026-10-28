@@ -56,6 +56,8 @@ pub struct Media {
     pub length: Option<Duration>,
     /// `mpris:trackid`, exigido pelo `SetPosition`; só com `can_seek`.
     pub seek_id: Option<String>,
+    /// Processo dono do player no D-Bus, para achar o áudio dele no mixer.
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -208,6 +210,10 @@ async fn active_player(conn: &Connection) -> zbus::Result<Option<Media>> {
             playing: status == "Playing",
             art: art_field(&metadata),
             length: length_field(&metadata),
+            pid: match zbus::names::BusName::try_from(name) {
+                Ok(bus) => dbus.get_connection_unix_process_id(bus).await.ok(),
+                Err(_) => None,
+            },
             seek_id: if player.can_seek().await.unwrap_or(false) {
                 track_id_field(&metadata)
             } else {
