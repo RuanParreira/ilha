@@ -46,11 +46,10 @@ const TREND_HEIGHT: f32 = 40.0;
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Lado do círculo de cada dia no calendário.
 const DAY_CELL: f32 = 26.0;
-/// Capa no player expandido e quanto o brilho dela se espalha em volta.
-const PLAYER_ART: f32 = 112.0;
-const GLOW_SPREAD: f32 = 14.0;
+/// Capa no player expandido.
+const PLAYER_ART: f32 = 128.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
-const ART_PIXELS: u32 = 224;
+const ART_PIXELS: u32 = 256;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
 const VOLUME_EVENT_DURATION: Duration = Duration::from_millis(1500);
@@ -86,6 +85,8 @@ enum Mode {
     Calendar,
     /// Página de consumo do Claude Code.
     Claude,
+    /// Escolha da saída de áudio.
+    Output,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -102,6 +103,7 @@ impl Mode {
             Mode::Expanded => (440.0, 236.0),
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
+            Mode::Output => (440.0, 236.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -113,6 +115,8 @@ pub enum Page {
     Player,
     Calendar,
     Claude,
+    /// Lista de saídas de áudio (aberta pelo botão do player).
+    Output,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +199,7 @@ pub enum Message {
     PositionTick,
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
+    SelectOutput(String),
     VolumeReleased,
     Position(Option<Duration>),
     BatteryChanged(Battery),
@@ -236,6 +241,7 @@ impl Ilha {
             match self.page {
                 Page::Player if self.media.is_some() => Mode::Expanded,
                 Page::Claude if self.claude.is_some() => Mode::Claude,
+                Page::Output if self.volume.is_some() => Mode::Output,
                 _ => Mode::Calendar,
             }
         } else {
@@ -255,7 +261,7 @@ impl Ilha {
         let snappy = |m: Mode| {
             matches!(
                 m,
-                Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Notification
+                Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Output | Mode::Notification
             )
         };
         let motion = if snappy(mode) || snappy(self.shown) {
@@ -266,7 +272,12 @@ impl Ilha {
         // Troca de página com a ilha aberta (player ↔ calendário): sem
         // crossfade. O botão clicado fica sob o cursor, ainda "aceso", e
         // aparecia sobreposto à página nova enquanto a antiga sumia.
-        let page_switch = |m: Mode| matches!(m, Mode::Expanded | Mode::Calendar | Mode::Claude);
+        let page_switch = |m: Mode| {
+            matches!(
+                m,
+                Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Output
+            )
+        };
         self.leaving = if page_switch(mode) && page_switch(self.shown) {
             None
         } else {
@@ -399,6 +410,7 @@ impl Ilha {
             Mode::Expanded => self.view_expanded(alpha),
             Mode::Calendar => self.view_calendar(alpha),
             Mode::Claude => self.view_claude(alpha),
+            Mode::Output => self.view_outputs(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
                 None => self.view_compact(alpha),
@@ -814,32 +826,47 @@ impl Ilha {
         };
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
 
-        // Capa grande com brilho na cor dela.
+        // Capa grande com um contorno sutil (como no Vorssaint).
         let art: Element<'_, Message> = match &self.art {
-            Some((_, art)) => glowing_art(art, alpha),
-            None => container(
-                container(icon::from_name("audio-x-generic-symbolic").size(40))
-                    .width(Length::Fixed(PLAYER_ART))
-                    .height(Length::Fixed(PLAYER_ART))
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .class(cosmic::theme::Container::custom(move |_| {
-                        container::Style {
-                            background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
-                            border: Border {
-                                radius: 14.0.into(),
-                                ..Default::default()
-                            },
+            Some((_, art)) => framed_art(art, alpha),
+            None => container(icon::from_name("audio-x-generic-symbolic").size(40))
+                .width(Length::Fixed(PLAYER_ART))
+                .height(Length::Fixed(PLAYER_ART))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .class(cosmic::theme::Container::custom(move |_| {
+                    container::Style {
+                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
+                        border: Border {
+                            radius: 14.0.into(),
                             ..Default::default()
-                        }
-                    })),
-            )
-            .width(Length::Fixed(PLAYER_ART + 2.0 * GLOW_SPREAD))
-            .height(Length::Fixed(PLAYER_ART + 2.0 * GLOW_SPREAD))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into(),
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into(),
         };
+
+        // Embaixo da capa, na largura dela: volume e troca de saída.
+        let mut left = vec![art];
+        if let Some(volume) = &self.volume {
+            let percent = self.volume_drag.unwrap_or(volume.percent);
+            left.push(
+                widget::row::with_children(vec![
+                    icon::from_name(volume_icon(percent, volume.muted))
+                        .size(14)
+                        .into(),
+                    volume_slider(percent, alpha),
+                    output_toggle(alpha),
+                ])
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+        let left = widget::column::with_children(left)
+            .width(Length::Fixed(PLAYER_ART))
+            .spacing(4);
 
         let mut info = vec![
             text::title4(&media.title).ellipsize(ONE_LINE).into(),
@@ -897,42 +924,41 @@ impl Ilha {
         );
 
         let track = widget::row::with_children(vec![
-            art,
+            left.into(),
             widget::column::with_children(info)
                 .width(Length::Fill)
                 .spacing(2)
                 .into(),
         ])
-        .spacing(10)
-        .align_y(Alignment::Center);
+        .spacing(16)
+        .align_y(Alignment::Start);
 
-        let mut column =
-            widget::column::with_children(vec![self.header(Page::Player, alpha), track.into()])
-                .spacing(4)
-                .padding([14, 4]);
+        widget::column::with_children(vec![self.header(Page::Player, alpha), track.into()])
+            .spacing(6)
+            .padding([14, 4])
+            .into()
+    }
 
-        // Volume da saída padrão e o nome dela.
-        if let Some(volume) = &self.volume {
-            let percent = self.volume_drag.unwrap_or(volume.percent);
-            column = column.push(
-                widget::row::with_children(vec![
-                    icon::from_name(volume_icon(percent, volume.muted))
-                        .size(16)
-                        .into(),
-                    volume_slider(percent, alpha),
-                    icon::from_name("audio-speakers-symbolic").size(14).into(),
-                    text::caption(&volume.description)
-                        .class(cosmic::theme::Text::Color(dim))
-                        .width(Length::Fixed(140.0))
-                        .ellipsize(ONE_LINE)
-                        .into(),
-                ])
-                .spacing(10)
-                .align_y(Alignment::Center),
-            );
+    fn view_outputs(&self, alpha: f32) -> Element<'_, Message> {
+        let Some(volume) = &self.volume else {
+            return self.view_calendar(alpha);
+        };
+        let mut rows = vec![
+            self.header(Page::Output, alpha),
+            text::heading("Saída de áudio").into(),
+        ];
+        for output in &volume.outputs {
+            rows.push(output_button(
+                &output.description,
+                output.name.clone(),
+                output.name == volume.sink,
+                alpha,
+            ));
         }
-
-        column.into()
+        widget::column::with_children(rows)
+            .spacing(6)
+            .padding([14, 4])
+            .into()
     }
 
     /// Quanto o fundo atual cobre o conteúdo de `mode` (que tem layout fixo
@@ -1161,10 +1187,8 @@ async fn load_art(path: PathBuf) -> Message {
                 ::image::imageops::FilterType::Triangle,
             )
             .into_rgba8();
-        let glow = glow_color(&square);
         Some(Art {
             handle: image::Handle::from_rgba(ART_PIXELS, ART_PIXELS, square.into_raw()),
-            glow,
         })
     })
     .await
@@ -1173,82 +1197,98 @@ async fn load_art(path: PathBuf) -> Message {
     Message::ArtLoaded(path, handle)
 }
 
-/// Capa já recortada e a cor do brilho em volta dela.
+/// Capa já recortada.
 #[derive(Debug, Clone)]
 pub struct Art {
     handle: image::Handle,
-    glow: Color,
 }
 
-/// Cor média da capa, puxando para as partes mais saturadas e clareada:
-/// é a cor que "vaza" em volta dela no player.
-fn glow_color(img: &::image::RgbaImage) -> Color {
-    let (mut r, mut g, mut b, mut weight) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-    for px in img.pixels().step_by(7) {
-        let [pr, pg, pb, _] = px.0.map(|c| f32::from(c) / 255.0);
-        let chroma = pr.max(pg).max(pb) - pr.min(pg).min(pb);
-        let w = chroma + 0.05;
-        r += pr * w;
-        g += pg * w;
-        b += pb * w;
-        weight += w;
-    }
-    if weight == 0.0 {
-        return Color::WHITE;
-    }
-    let (r, g, b) = (r / weight, g / weight, b / weight);
-    let max = r.max(g).max(b).max(0.01);
-    let scale = 0.95 / max;
-    Color::from_rgb(r * scale, g * scale, b * scale)
+/// Capa com contorno branco bem sutil por cima.
+fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
+    let frame = container(widget::Space::new())
+        .width(Length::Fixed(PLAYER_ART))
+        .height(Length::Fixed(PLAYER_ART))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                border: Border {
+                    radius: 14.0.into(),
+                    width: 1.0,
+                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14 * alpha),
+                },
+                ..Default::default()
+            }
+        }));
+    Stack::with_children(vec![
+        album_art(&art.handle, PLAYER_ART, 14.0, alpha),
+        frame.into(),
+    ])
+    .width(Length::Fixed(PLAYER_ART))
+    .height(Length::Fixed(PLAYER_ART))
+    .into()
 }
 
-/// Capa com um brilho imitado por camadas: retângulos arredondados cada vez
-/// maiores e mais transparentes na cor da capa. (O renderer por software do
-/// iced desliga sombras com desfoque, e o de GPU custaria ~75 MB de RAM.)
-fn glowing_art(art: &Art, alpha: f32) -> Element<'static, Message> {
-    const LAYERS: u16 = 7;
-    let side = PLAYER_ART + 2.0 * GLOW_SPREAD;
-    let mut layers: Vec<Element<'static, Message>> = (1..=LAYERS)
-        .rev()
-        .map(|i| {
-            let grow = GLOW_SPREAD * f32::from(i) / f32::from(LAYERS);
-            let glow = Color {
-                a: 0.09 * alpha,
-                ..art.glow
-            };
-            container(
-                container(widget::Space::new())
-                    .width(Length::Fixed(PLAYER_ART + 2.0 * grow))
-                    .height(Length::Fixed(PLAYER_ART + 2.0 * grow))
-                    .class(cosmic::theme::Container::custom(move |_| {
-                        container::Style {
-                            background: Some(glow.into()),
-                            border: Border {
-                                radius: (14.0 + grow).into(),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }
-                    })),
-            )
-            .width(Length::Fixed(side))
-            .height(Length::Fixed(side))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
+/// Botão pequeno (alto-falante + ▾) que abre a lista de saídas.
+fn output_toggle(alpha: f32) -> Element<'static, Message> {
+    let content = widget::row::with_children(vec![
+        icon::from_name("audio-speakers-symbolic").size(14).into(),
+        icon::from_name("pan-down-symbolic").size(10).into(),
+    ])
+    .spacing(2)
+    .align_y(Alignment::Center);
+    button::custom(content)
+        .padding([4, 4])
+        .on_press(Message::ShowPage(Page::Output))
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| icon_button_style(alpha, false)),
+            disabled: Box::new(move |_| icon_button_style(alpha, false)),
+            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
         })
-        .collect();
-    layers.push(
-        container(album_art(&art.handle, PLAYER_ART, 14.0, alpha))
-            .width(Length::Fixed(side))
-            .height(Length::Fixed(side))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into(),
-    );
-    Stack::with_children(layers)
-        .width(Length::Fixed(side))
-        .height(Length::Fixed(side))
+        .into()
+}
+
+/// Uma saída de áudio na lista; a atual tem um ✓.
+fn output_button(
+    description: &str,
+    name: String,
+    current: bool,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let mut row = widget::row::with_capacity(2)
+        .push(
+            text::body(description.to_owned())
+                .width(Length::Fill)
+                .ellipsize(ONE_LINE),
+        )
+        .align_y(Alignment::Center);
+    if current {
+        row = row.push(icon::from_name("object-select-symbolic").size(16));
+    }
+    let style = move |highlighted: bool| button::Style {
+        text_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        icon_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        background: Some(
+            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.14 } else { 0.07 } * alpha).into(),
+        ),
+        border_radius: 10.0.into(),
+        ..Default::default()
+    };
+    button::custom(row)
+        .width(Length::Fill)
+        .padding([8, 12])
+        .on_press(Message::SelectOutput(name))
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
         .into()
 }
 
@@ -1348,7 +1388,16 @@ fn icon_button(
     on_press: Message,
     alpha: f32,
 ) -> Element<'static, Message> {
-    button::icon(icon::from_name(icon_name).size(20).symbolic(true))
+    icon_button_sized(icon_name, on_press, alpha, 20)
+}
+
+fn icon_button_sized(
+    icon_name: &'static str,
+    on_press: Message,
+    alpha: f32,
+    size: u16,
+) -> Element<'static, Message> {
+    button::icon(icon::from_name(icon_name).size(size).symbolic(true))
         .on_press(on_press)
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| icon_button_style(alpha, false)),
@@ -1440,10 +1489,11 @@ impl Application for Ilha {
             event: None,
             event_seq: 0,
             hover_pending: None,
-            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude` abre já nessa página.
+            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|output` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
                 Ok("calendar") => Page::Calendar,
                 Ok("claude") => Page::Claude,
+                Ok("output") => Page::Output,
                 _ => Page::Player,
             },
             month_offset: 0,
@@ -1567,6 +1617,11 @@ impl Application for Ilha {
                     self.volume_drag = Some(percent);
                     volume::set(percent);
                 }
+                Task::none()
+            }
+            Message::SelectOutput(name) => {
+                volume::set_default(&name);
+                self.page = Page::Player;
                 Task::none()
             }
             Message::VolumeReleased => {

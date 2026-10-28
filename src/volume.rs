@@ -23,6 +23,14 @@ pub struct Volume {
     pub description: String,
     pub percent: u8,
     pub muted: bool,
+    /// Todas as saídas disponíveis, para escolher outra.
+    pub outputs: Vec<Output>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub name: String,
+    pub description: String,
 }
 
 /// Stream que emite o volume da saída padrão sempre que ele muda.
@@ -108,23 +116,64 @@ fn parse_sink(listing: &str, name: &str) -> Option<Volume> {
         .split("\nSink #")
         .find(|block| block.lines().any(|l| l.trim() == format!("Name: {name}")))?;
 
-    let field = |key: &str| {
-        block
-            .lines()
-            .find_map(|l| l.trim().strip_prefix(key).map(str::trim))
-    };
+    let get = |key: &str| field(block, key);
 
     // "front-left: 65059 /  99% / -0.19 dB,   front-right: ..." → média dos canais.
-    let percents: Vec<u32> = field("Volume:")?
+    let percents: Vec<u32> = get("Volume:")?
         .split('/')
         .filter_map(|part| part.trim().strip_suffix('%')?.parse().ok())
         .collect();
     let percent = percents.iter().sum::<u32>() / percents.len().max(1) as u32;
 
+    let outputs = listing
+        .split("\nSink #")
+        .filter_map(|block| {
+            let name = field(block, "Name:")?;
+            Some(Output {
+                name: name.to_owned(),
+                description: field(block, "Description:").unwrap_or(name).to_owned(),
+            })
+        })
+        .collect();
+
     Some(Volume {
         sink: name.to_owned(),
-        description: field("Description:").unwrap_or(name).to_owned(),
+        description: get("Description:").unwrap_or(name).to_owned(),
         percent: percent.min(u32::from(u8::MAX)) as u8,
-        muted: field("Mute:") == Some("yes"),
+        muted: get("Mute:") == Some("yes"),
+        outputs,
     })
+}
+
+fn field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
+    block
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(key).map(str::trim))
+}
+
+/// Troca a saída padrão. Como em `set`, o resultado volta pelo `watch`.
+pub fn set_default(name: &str) {
+    let mut cmd = std::process::Command::new("pactl");
+    cmd.args(["set-default-sink", name]);
+    if let Err(err) = crate::spawn_detached(&mut cmd) {
+        tracing::warn!(?err, "não consegui trocar a saída de áudio");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LISTING: &str = "Sink #1\n\tState: SUSPENDED\n\tName: hdmi\n\tDescription: Monitor HDMI\n\tMute: no\n\tVolume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB\n\nSink #2\n\tName: usb\n\tDescription: Fone Estéreo analógico\n\tMute: yes\n\tVolume: front-left: 32768 /  50% / -18.06 dB,   front-right: 26214 /  40% / -23.88 dB\n";
+
+    #[test]
+    fn parses_default_sink_and_all_outputs() {
+        let v = parse_sink(LISTING, "usb").unwrap();
+        assert_eq!(v.description, "Fone Estéreo analógico");
+        assert_eq!(v.percent, 45);
+        assert!(v.muted);
+        let names: Vec<_> = v.outputs.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["hdmi", "usb"]);
+        assert!(parse_sink(LISTING, "nope").is_none());
+    }
 }

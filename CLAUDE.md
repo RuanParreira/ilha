@@ -17,7 +17,7 @@ cargo install --path . --locked && systemctl --user restart ilha
 journalctl --user -u ilha -f                # logs do serviço
 ```
 
-Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já expandida, ou `ILHA_DEBUG_EXPANDED=calendar|claude` para abrir nessa página (sair/entrar com o cursor desfaz). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
+Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já expandida, ou `ILHA_DEBUG_EXPANDED=calendar|claude|output` para abrir nessa página (sair/entrar com o cursor desfaz). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
 
 `cargo test` roda os testes da lógica pura (`calendar.rs`, `claude.rs`).
 
@@ -30,7 +30,7 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
 - **Largura animada arredondada para par** (`IslandAnim::size`), para o centro não cair em meio pixel.
 - **Hover vem de `CursorEntered`/`CursorLeft` da superfície**, não de `mouse_area`: o `mouse_area` do iced ignora a saída do cursor da superfície e a ilha ficava aberta. Funciona porque a região de input (`set_input_zone`) é exatamente o retângulo da ilha; ao mudar `Mode::size`, a zona de input acompanha em `retarget()`.
 - **Fade do conteúdo vem da cor do container** (`text_color`/`icon_color` com alpha de `content_alpha()`). Imagens e botões do cosmic **não herdam** essa cor: passe o alpha explicitamente (`Image::opacity`, `button::Style.icon_color`), senão surgem antes do fundo.
-- **Renderer é o tiny-skia (CPU), de propósito**: o feature `wgpu` do libcosmic sobe a RAM de ~29 MB para ~105 MB. No tiny-skia, sombras com desfoque estão desligadas no iced; o brilho da capa é imitado com camadas (`glowing_art`).
+- **Renderer é o tiny-skia (CPU), de propósito**: o feature `wgpu` do libcosmic sobe a RAM de ~29 MB para ~105 MB. No tiny-skia, sombras com desfoque estão desligadas no iced (um halo em camadas foi tentado e ficou feio; a capa usa só um contorno sutil, `framed_art`).
 - **Processos disparados do `update`** (pactl, gtk-launch) usam `crate::spawn_detached` (std + thread que faz `wait`), não `tokio::process`.
 - D-Bus é orientado a sinais (PropertiesChanged/NameOwnerChanged) com poll lento de fallback. Não voltar a polling rápido; em repouso o processo deve ficar em ~0% CPU.
 - **Capa do álbum é recortada em quadrado no código** (`load_art`, `spawn_blocking`): o widget de imagem não recorta com `ContentFit::Cover` e miniaturas 16:9 vazavam da ilha. Só `file://`; URLs `http(s)` são ignoradas de propósito (a ilha não acessa a rede).

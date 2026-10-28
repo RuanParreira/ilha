@@ -19,7 +19,7 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
-- [x] Player redesenhado: capa grande com brilho, play em círculo branco, tempo restante, slider de volume e saída de áudio
+- [x] Player redesenhado: capa grande com contorno sutil, play em círculo branco, tempo restante; volume embaixo da capa e lista para trocar a saída de áudio
 - [x] Consumo do Claude Code em cards (hoje com % do cache, agora/sessão, gráfico de 7 dias; ✳ quando trabalhando)
 
 ## Próximas features
