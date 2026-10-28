@@ -30,9 +30,11 @@ use crate::alsa;
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::calendar;
-use crate::claude::{self, ClaudeStats, fmt_tokens};
+use crate::claude::{self, ClaudeStats, Limits, fmt_tokens};
 use crate::fullscreen;
+use crate::mascot::{self, Mascot, Pose};
 use crate::media::{self, Command, Media};
+use crate::meter::{self, Meter};
 use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
 use crate::volume::{self, AppStream, AppVolume, Volume};
@@ -43,8 +45,6 @@ use crate::wave::{self, Wave};
 /// superfície a cada quadro fazia o conteúdo tremer.
 const SURFACE_W: u32 = 700;
 const SURFACE_H: u32 = 430;
-/// Altura da linha de cards "Hoje" / "Agora" (iguais lado a lado).
-const TOP_CARDS_HEIGHT: f32 = 96.0;
 /// Botões redondos de navegação fora da ilha: lado, vão até a ilha e a
 /// distância do topo.
 const NAV_BUTTON: f32 = 44.0;
@@ -67,6 +67,22 @@ const WAVE_FRAME: Duration = Duration::from_millis(50);
 const WAVE_DEFAULT: Color = Color::from_rgb(0.35, 0.7, 1.0);
 /// Laranja do Claude, para o indicador de atividade.
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
+/// Tamanho do pixel de arte do mascote na ilha fechada e na página do Claude.
+const MASCOT_SMALL: f32 = 2.0;
+const MASCOT_BIG: f32 = 4.0;
+/// Intervalo mínimo entre consultas de `claude /usage`, por situação.
+/// Mascote esperando aprovação.
+const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
+/// Tokens novos (não vindos do cache), na barra de hoje.
+const TOKENS_FRESH: Color = Color::from_rgb(0.45, 0.56, 0.96);
+/// Altura de cada linha de cards da página do Claude.
+const CLAUDE_ROW_HEIGHT: f32 = 120.0;
+const LIMITS_WORKING: Duration = Duration::from_secs(3 * 60);
+const LIMITS_EXHAUSTED: Duration = Duration::from_secs(10 * 60);
+const LIMITS_PAGE: Duration = Duration::from_secs(60);
+/// Depois de parar, continua consultando por este tempo (pega o limite
+/// acabando no fim de um trabalho).
+const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 /// Lado do círculo de cada dia no calendário.
 const DAY_CELL: f32 = 26.0;
 /// Capa no player expandido e o raio dos cantos dela.
@@ -166,12 +182,12 @@ impl Mode {
     fn size(self) -> (f32, f32) {
         match self {
             // Fechada, tem a altura do painel (32px) e cobre o relógio dele.
-            Mode::Compact => (190.0, 32.0),
+            Mode::Compact => (212.0, 32.0),
             Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (544.0, 262.0),
             Mode::Calendar => (420.0, 308.0),
-            Mode::Claude => (420.0, 306.0),
+            Mode::Claude => (480.0, 316.0),
             Mode::Mixer => (544.0, 326.0),
             Mode::Hardware => (544.0, 292.0),
             Mode::AudioSettings => (544.0, 250.0),
@@ -296,6 +312,15 @@ struct Ilha {
     page: Page,
     /// Consumo do Claude Code; `None` até a primeira leitura (ou sem logs).
     claude: Option<ClaudeStats>,
+    /// Limites do plano (via `claude /usage`), quando foram consultados por
+    /// último e se há uma consulta rodando.
+    limits: Option<Limits>,
+    limits_at: Option<Instant>,
+    limits_fetching: bool,
+    /// Tempo da animação do mascote (s).
+    mascot_t: f32,
+    /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
+    debug_pose: Option<Pose>,
     /// Mês exibido no calendário, relativo ao atual.
     month_offset: i32,
     /// Fila de notificações; a da frente é a exibida.
@@ -324,6 +349,8 @@ pub enum Message {
     MediaCommand(Command),
     PositionTick,
     WaveTick,
+    MascotTick,
+    LimitsFetched(Option<Limits>),
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
     AppVolume(Option<AppVolume>),
@@ -736,16 +763,85 @@ impl Ilha {
         .into()
     }
 
-    /// ✳ laranja enquanto o Claude Code está trabalhando.
-    fn claude_badge(&self, alpha: f32) -> Option<Element<'static, Message>> {
-        self.claude.as_ref().filter(|c| c.active).map(|_| {
-            text::body("✳")
-                .class(cosmic::theme::Text::Color(Color {
-                    a: alpha,
-                    ..CLAUDE_ORANGE
-                }))
-                .into()
+    /// Pose do mascote; `None` sem logs do Claude Code.
+    fn mascot_pose(&self) -> Option<Pose> {
+        let stats = self.claude.as_ref()?;
+        if self.debug_pose.is_some() {
+            return self.debug_pose;
+        }
+        // Pedido de aprovação passa na frente: é o que precisa de você.
+        Some(if stats.waiting {
+            Pose::Waiting
+        } else if stats.active {
+            match stats.doing {
+                claude::Doing::Thinking => Pose::Thinking,
+                claude::Doing::Tool(tool) => Pose::Working(tool),
+            }
+        } else if stats.celebrating {
+            Pose::Celebrating
+        } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
+            Pose::Sleeping
+        } else {
+            Pose::Idle
         })
+    }
+
+    /// Na ilha fechada o mascote só aparece quando não está parado.
+    fn badge_pose(&self) -> Option<Pose> {
+        self.mascot_pose().filter(|p| *p != Pose::Idle)
+    }
+
+    fn mascot(&self, pose: Pose, scale: f32, alpha: f32) -> Element<'static, Message> {
+        let (w, h) = mascot::size(scale);
+        canvas(Mascot {
+            pose,
+            t: self.mascot_t,
+            body: CLAUDE_ORANGE,
+            alpha,
+        })
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h))
+        .into()
+    }
+
+    /// Mascote pequeno enquanto o Claude trabalha ou o limite acabou.
+    fn claude_badge(&self, alpha: f32) -> Option<Element<'static, Message>> {
+        self.badge_pose()
+            .map(|pose| self.mascot(pose, MASCOT_SMALL, alpha))
+    }
+
+    /// Consulta os limites do plano se a última consulta for mais velha que
+    /// `max_age` (ou, sem ela, que o intervalo da situação atual). Parado há
+    /// muito tempo e com limite sobrando, não consulta.
+    fn refresh_limits(&mut self, max_age: Option<Duration>) -> Task<Message> {
+        let Some(stats) = &self.claude else {
+            return Task::none();
+        };
+        if self.limits_fetching {
+            return Task::none();
+        }
+        let recent = stats.active
+            || stats
+                .last_activity
+                .is_some_and(|t| Local::now() - t < LIMITS_TAIL);
+        let max_age = max_age.or(if recent {
+            Some(LIMITS_WORKING)
+        } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
+            Some(LIMITS_EXHAUSTED)
+        } else {
+            None
+        });
+        let due = match (self.limits_at, max_age) {
+            (None, _) => true,
+            (Some(at), Some(max)) => at.elapsed() >= max,
+            (Some(_), None) => false,
+        };
+        if !due {
+            return Task::none();
+        }
+        self.limits_fetching = true;
+        self.limits_at = Some(Instant::now());
+        cosmic::task::future(async { Message::LimitsFetched(claude::fetch_limits().await) })
     }
 
     fn view_claude(&self, alpha: f32) -> Element<'_, Message> {
@@ -753,17 +849,29 @@ impl Ilha {
             return self.view_calendar(alpha);
         };
         let today = self.now.date_naive();
-        let day = stats.day(today);
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
         let orange = Color {
             a: alpha,
             ..CLAUDE_ORANGE
         };
         let caption = |t: String| text::caption(t).class(cosmic::theme::Text::Color(dim));
-        let card_title = |icon: Element<'static, Message>, title: &'static str| {
-            widget::row::with_children(vec![icon, text::heading(title).into()])
-                .spacing(6)
-                .align_y(Alignment::Center)
+        // Título do card à esquerda (ícone + nome) e um detalhe à direita.
+        let title_row = |icon: Element<'static, Message>,
+                         title: &'static str,
+                         right: Option<Element<'static, Message>>|
+         -> Element<'static, Message> {
+            let mut row = widget::row::with_children(vec![
+                widget::row::with_children(vec![icon, text::heading(title).into()])
+                    .spacing(6)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .align_y(Alignment::Center);
+            if let Some(right) = right {
+                row = row.push(right);
+            }
+            row.into()
         };
         let claude_icon = || -> Element<'static, Message> {
             text::heading("✳")
@@ -771,54 +879,140 @@ impl Ilha {
                 .into()
         };
 
-        // Hoje: total grande, quanto veio do cache e a saída real.
-        let today_card = card(
+        // Plano: sessão e semana, com o tracinho do ritmo.
+        let exhausted = self.limits.as_ref().filter(|l| l.exhausted());
+        let badge = exhausted.map(|_| pill("esgotado", Color::from_rgb(0.95, 0.38, 0.33), alpha));
+        let mut plan = vec![title_row(claude_icon(), "Claude", badge)];
+        match &self.limits {
+            Some(limits) => {
+                plan.push(self.limit_meter("Sessão", limits.session.as_ref(), alpha));
+                plan.push(self.limit_meter("Semana", limits.week.as_ref(), alpha));
+            }
+            None => {
+                let note = if self.limits_fetching || self.limits_at.is_none() {
+                    "consultando os limites…"
+                } else {
+                    "limites indisponíveis"
+                };
+                plan.push(caption(note.to_owned()).into());
+            }
+        }
+        let plan_card = card_spaced(plan, 4, alpha);
+
+        // Agora: o mascote e o que ele está fazendo.
+        let ago = if stats.active || stats.waiting {
+            "agora".to_owned()
+        } else {
+            stats
+                .last_activity
+                .map(|t| fmt_ago(self.now - t))
+                .unwrap_or_else(|| "sem atividade".to_owned())
+        };
+        let pose = self.mascot_pose().unwrap_or(Pose::Idle);
+        let status = if let Some(label) = pose_label(pose) {
+            let color = if pose == Pose::Waiting {
+                Color {
+                    a: alpha,
+                    ..WAITING_AMBER
+                }
+            } else {
+                orange
+            };
+            text::body(label)
+                .class(cosmic::theme::Text::Color(color))
+                .ellipsize(ONE_LINE)
+                .into()
+        } else if let Some(limits) = exhausted {
+            // Dormindo até a janela esgotada zerar.
+            let until = [&limits.session, &limits.week]
+                .into_iter()
+                .flatten()
+                .find(|w| w.percent >= 100)
+                .and_then(|w| w.resets)
+                .map_or_else(
+                    || "dormindo".to_owned(),
+                    |r| format!("dormindo até {}", claude::fmt_when(r, self.now)),
+                );
+            text::body(until).ellipsize(ONE_LINE).into()
+        } else {
+            text::body("parado").into()
+        };
+        let mut about = vec![status];
+        if let Some(session) = &stats.session {
+            about.push(caption(session.project.clone()).ellipsize(ONE_LINE).into());
+            about.push(
+                caption(format!("{} tokens", fmt_tokens(session.usage.total())))
+                    .ellipsize(ONE_LINE)
+                    .into(),
+            );
+        }
+        let mut body = widget::row::with_capacity(2)
+            .spacing(12)
+            .align_y(Alignment::Center);
+        if let Some(pose) = self.mascot_pose() {
+            body = body.push(self.mascot(pose, MASCOT_BIG, alpha));
+        }
+        let body = body.push(
+            widget::column::with_children(about)
+                .spacing(2)
+                .width(Length::Fill),
+        );
+        let now_card = card_spaced(
             vec![
-                card_title(claude_icon(), "Hoje").into(),
-                text::title3(fmt_tokens(day.total())).into(),
+                title_row(
+                    faded_icon("utilities-terminal-symbolic", 14, alpha).into(),
+                    "Agora",
+                    Some(caption(ago).into()),
+                ),
+                container(body)
+                    .height(Length::Fill)
+                    .align_y(Alignment::Center)
+                    .into(),
+            ],
+            4,
+            alpha,
+        );
+
+        // Hoje: total grande e quanto veio do cache (laranja) × novo (azul).
+        let day = stats.day(today);
+        let share = day.cache_share();
+        let fresh = Color {
+            a: alpha,
+            ..TOKENS_FRESH
+        };
+        let today_card = card_spaced(
+            vec![
+                title_row(
+                    claude_icon(),
+                    "Hoje",
+                    Some(caption(format!("saída {}", fmt_tokens(day.output))).into()),
+                ),
+                widget::row::with_children(vec![
+                    text::title3(fmt_tokens(day.total())).into(),
+                    caption("tokens".to_owned()).into(),
+                ])
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+                canvas(Meter {
+                    parts: [(share, orange), (1.0 - share, fresh)],
+                    track: Color::TRANSPARENT,
+                    marker: None,
+                })
+                .width(Length::Fill)
+                .height(Length::Fixed(meter::HEIGHT))
+                .into(),
                 caption(format!(
-                    "{:.0}% do cache · saída {}",
-                    day.cache_share() * 100.0,
-                    fmt_tokens(day.output)
+                    "{:.0}% do cache · {} novos",
+                    share * 100.0,
+                    fmt_tokens(day.total() - day.cache_read)
                 ))
                 .ellipsize(ONE_LINE)
                 .into(),
             ],
+            4,
             alpha,
         );
-
-        // Agora: status e a sessão mais recente.
-        let status = if stats.active {
-            text::body("✳ trabalhando")
-                .class(cosmic::theme::Text::Color(orange))
-                .into()
-        } else {
-            let ago = stats
-                .last_activity
-                .map(|t| fmt_ago(self.now - t))
-                .unwrap_or_else(|| "sem atividade".to_owned());
-            text::body(format!("parado · {ago}")).into()
-        };
-        let mut now_lines = vec![
-            card_title(
-                faded_icon("utilities-terminal-symbolic", 14, alpha).into(),
-                "Agora",
-            )
-            .into(),
-            status,
-        ];
-        if let Some(session) = &stats.session {
-            now_lines.push(
-                caption(format!(
-                    "{} · {}",
-                    session.project,
-                    fmt_tokens(session.usage.total())
-                ))
-                .ellipsize(ONE_LINE)
-                .into(),
-            );
-        }
-        let now_card = card(now_lines, alpha);
 
         // Tendência: barras dos últimos 7 dias, hoje em laranja.
         let days: Vec<NaiveDate> = (0..7u64)
@@ -838,41 +1032,91 @@ impl Ilha {
                     let color = if *d == today {
                         orange
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.3 * alpha)
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.22 * alpha)
                     };
                     trend_bar(fraction, color, weekday_letter(*d), dim)
                 })
                 .collect::<Vec<Element<'_, Message>>>(),
         );
         let week = stats.last_days(today, 7);
-        let trend_card = card(
+        let trend_card = card_spaced(
             vec![
-                widget::row::with_children(vec![
-                    card_title(
-                        faded_icon("view-list-symbolic", 14, alpha).into(),
-                        "Últimos 7 dias",
-                    )
-                    .width(Length::Fill)
-                    .into(),
-                    caption(format!("{} tokens", fmt_tokens(week.total()))).into(),
-                ])
-                .align_y(Alignment::Center)
-                .into(),
+                title_row(
+                    faded_icon("view-list-symbolic", 14, alpha).into(),
+                    "Tendência",
+                    Some(caption(format!("7 dias · {}", fmt_tokens(week.total()))).into()),
+                ),
                 bars.into(),
             ],
+            4,
             alpha,
         );
 
+        let rows = [[plan_card, now_card], [today_card, trend_card]].map(
+            |cards| -> Element<'_, Message> {
+                widget::row::with_children(Vec::from(cards))
+                    .spacing(8)
+                    .height(Length::Fixed(CLAUDE_ROW_HEIGHT))
+                    .into()
+            },
+        );
+        let [top, bottom] = rows;
+        widget::column::with_children(vec![self.header(alpha), top, bottom])
+            .spacing(8)
+            .padding([14, 4])
+            .into()
+    }
+
+    /// Uma janela do plano: nome, tempo até zerar, % e a barra com o ritmo.
+    fn limit_meter(
+        &self,
+        label: &'static str,
+        window: Option<&claude::Window>,
+        alpha: f32,
+    ) -> Element<'static, Message> {
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let Some(window) = window else {
+            return text::caption(format!("{label} —"))
+                .class(cosmic::theme::Text::Color(dim))
+                .into();
+        };
+        let mut head = widget::row::with_capacity(4)
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .push(text::body(label));
+        if let Some(left) = window.left(self.now) {
+            head = head
+                .push(faded_icon("view-refresh-symbolic", 11, 0.55 * alpha))
+                .push(text::caption(claude::fmt_left(left)).class(cosmic::theme::Text::Color(dim)));
+        }
+        let color = if window.percent >= 90 {
+            Color::from_rgba(0.95, 0.38, 0.33, alpha)
+        } else {
+            Color {
+                a: alpha,
+                ..CLAUDE_ORANGE
+            }
+        };
+        let head = head
+            .push(widget::Space::new().width(Length::Fill))
+            .push(text::heading(format!("{}%", window.percent)));
+        let bar = Meter {
+            marker: window
+                .pace(self.now)
+                .map(|p| (p, Color::from_rgba(1.0, 1.0, 1.0, 0.85 * alpha))),
+            ..Meter::single(
+                f32::from(window.percent.min(100)) / 100.0,
+                color,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+            )
+        };
         widget::column::with_children(vec![
-            self.header(alpha),
-            widget::row::with_children(vec![today_card, now_card])
-                .spacing(8)
-                .height(Length::Fixed(TOP_CARDS_HEIGHT))
+            head.into(),
+            canvas(bar)
+                .width(Length::Fill)
+                .height(Length::Fixed(meter::HEIGHT))
                 .into(),
-            trend_card,
         ])
-        .spacing(8)
-        .padding([14, 4])
         .into()
     }
 
@@ -1736,7 +1980,16 @@ fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<
 
 /// Card cinza-escuro arredondado, como nos widgets do macOS/iOS.
 fn card(children: Vec<Element<'_, Message>>, alpha: f32) -> Element<'_, Message> {
-    container(widget::column::with_children(children).spacing(4))
+    card_spaced(children, 4, alpha)
+}
+
+/// Card com `spacing` px entre as linhas.
+fn card_spaced(
+    children: Vec<Element<'_, Message>>,
+    spacing: u16,
+    alpha: f32,
+) -> Element<'_, Message> {
+    container(widget::column::with_children(children).spacing(spacing))
         .width(Length::Fill)
         .height(Length::Fill)
         .padding(12)
@@ -1745,6 +1998,45 @@ fn card(children: Vec<Element<'_, Message>>, alpha: f32) -> Element<'_, Message>
                 background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into()),
                 border: Border {
                     radius: 14.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// O que o mascote está fazendo, em palavras; `None` parado ou dormindo
+/// (o texto deles depende de mais coisa).
+fn pose_label(pose: Pose) -> Option<&'static str> {
+    Some(match pose {
+        Pose::Thinking => "pensando",
+        Pose::Working(claude::Tool::Build) => "rodando comandos",
+        Pose::Working(claude::Tool::Write) => "editando",
+        Pose::Working(claude::Tool::Search) => "lendo o código",
+        Pose::Working(claude::Tool::Web) => "na internet",
+        Pose::Working(claude::Tool::Team) => "com ajudantes",
+        Pose::Waiting => "esperando você",
+        Pose::Celebrating => "pronto!",
+        Pose::Idle | Pose::Sleeping => return None,
+    })
+}
+
+/// Etiqueta arredondada (ex.: "esgotado") na cor `color`.
+fn pill(label: &'static str, color: Color, alpha: f32) -> Element<'static, Message> {
+    container(text::caption(label).class(cosmic::theme::Text::Color(Color { a: alpha, ..color })))
+        .padding([1, 8])
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(
+                    Color {
+                        a: 0.18 * alpha,
+                        ..color
+                    }
+                    .into(),
+                ),
+                border: Border {
+                    radius: 8.0.into(),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1806,13 +2098,18 @@ fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
 
 /// Barra branca de espessura `girth`, com opacidade `alpha`.
 fn bar(frac: f32, alpha: f32, girth: u16) -> Element<'static, Message> {
+    tinted_bar(frac, Color::from_rgba(1.0, 1.0, 1.0, alpha), alpha, girth)
+}
+
+/// Barra na cor `color` (já com o alpha), trilho branco com opacidade `alpha`.
+fn tinted_bar(frac: f32, color: Color, alpha: f32, girth: u16) -> Element<'static, Message> {
     ProgressBar::new(0.0..=1.0, frac)
         .length(Length::Fill)
         .girth(girth)
         .class(cosmic::theme::ProgressBar::custom(move |_| {
             progress_bar::Style {
                 background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
-                bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
+                bar: color.into(),
                 border: Border {
                     radius: (f32::from(girth) / 2.0).into(),
                     ..Default::default()
@@ -2656,6 +2953,25 @@ impl Application for Ilha {
             },
             month_offset: 0,
             claude: None,
+            limits: None,
+            limits_at: None,
+            limits_fetching: false,
+            mascot_t: 0.0,
+            // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
+            // waiting|celebrating|idle|sleeping` fixa a pose.
+            debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
+                Ok("thinking") => Some(Pose::Thinking),
+                Ok("working") => Some(Pose::Working(claude::Tool::Build)),
+                Ok("writing") => Some(Pose::Working(claude::Tool::Write)),
+                Ok("searching") => Some(Pose::Working(claude::Tool::Search)),
+                Ok("web") => Some(Pose::Working(claude::Tool::Web)),
+                Ok("team") => Some(Pose::Working(claude::Tool::Team)),
+                Ok("waiting") => Some(Pose::Waiting),
+                Ok("celebrating") => Some(Pose::Celebrating),
+                Ok("idle") => Some(Pose::Idle),
+                Ok("sleeping") => Some(Pose::Sleeping),
+                _ => None,
+            },
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,
@@ -2706,7 +3022,7 @@ impl Application for Ilha {
         let task = match message {
             Message::MinuteTick => {
                 self.now = Local::now();
-                Task::none()
+                self.refresh_limits(None)
             }
             Message::Frame(now) => {
                 self.anim.step(now);
@@ -2722,8 +3038,13 @@ impl Application for Ilha {
                     return Task::none();
                 }
                 self.open = true;
+                let limits = if self.page == Page::Claude {
+                    self.refresh_limits(Some(LIMITS_PAGE))
+                } else {
+                    Task::none()
+                };
                 // Atualiza barra e volume já na abertura.
-                self.refresh_player()
+                Task::batch([self.refresh_player(), limits])
             }
             Message::Close => self.close(),
             Message::MediaChanged(media) => self.on_media(media),
@@ -2745,6 +3066,18 @@ impl Application for Ilha {
             Message::PositionTick => self.refresh_player(),
             Message::WaveTick => {
                 self.wave_t = self.wave_start.elapsed().as_secs_f32();
+                Task::none()
+            }
+            Message::MascotTick => {
+                self.mascot_t = self.wave_start.elapsed().as_secs_f32();
+                Task::none()
+            }
+            Message::LimitsFetched(limits) => {
+                self.limits_fetching = false;
+                // Falhou: mantém o último valor conhecido.
+                if limits.is_some() {
+                    self.limits = limits;
+                }
                 Task::none()
             }
             Message::Position(position) => {
@@ -2972,13 +3305,15 @@ impl Application for Ilha {
             }
             Message::ClaudeChanged(stats) => {
                 self.claude = Some(stats);
-                Task::none()
+                self.refresh_limits(None)
             }
             Message::ShowPage(page) => {
                 self.page = page;
                 self.month_offset = 0;
                 if page == Page::Hardware {
                     self.fetch_alsa()
+                } else if page == Page::Claude {
+                    self.refresh_limits(Some(LIMITS_PAGE))
                 } else {
                     Task::none()
                 }
@@ -3130,6 +3465,15 @@ impl Application for Ilha {
         // Ondinhas: só redesenha enquanto o modo mídia mostra algo tocando.
         if self.shown == Mode::Media && self.media.as_ref().is_some_and(|m| m.playing) {
             subs.push(iced::time::every(WAVE_FRAME).map(|_| Message::WaveTick));
+        }
+        // Mascote: só anima enquanto aparece.
+        let mascot_shown = match self.shown {
+            Mode::Claude => self.mascot_pose().is_some(),
+            Mode::Compact => self.badge_pose().is_some(),
+            _ => false,
+        };
+        if mascot_shown {
+            subs.push(iced::time::every(mascot::FRAME).map(|_| Message::MascotTick));
         }
         // Ajustes de hardware: relê para refletir mudanças feitas por fora
         // (ex.: no `alsamixer`).

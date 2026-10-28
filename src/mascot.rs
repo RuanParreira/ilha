@@ -1,0 +1,472 @@
+//! Mascote do Claude Code em pixel art: um slime laranja com um brotinho na
+//! cabeça (desenho próprio). Pensando, olha para um balão com bolinhas que
+//! acendem; usando ferramentas, cada família tem um adereço (capacete e
+//! martelo nos comandos, lápis ao editar, lupa ao ler/buscar, antena na web,
+//! ajudantes nos subagentes); esperando aprovação, acena com um "!"; ao
+//! terminar um turno, pula com estrelinhas; parado, pisca de vez em quando;
+//! dorme (olhos fechados, "z" subindo) quando o limite do plano acaba.
+//!
+//! A animação é por quadros (`FRAME`), como pixel art de verdade: só redesenha
+//! uns 7 quadros por segundo, e só enquanto o mascote está na tela.
+
+use std::time::Duration;
+
+use cosmic::iced::widget::canvas::{self, Frame, Geometry, Path};
+use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
+use cosmic::{Renderer, Theme};
+
+use crate::claude::Tool;
+
+/// Duração de um quadro da animação.
+pub const FRAME: Duration = Duration::from_millis(150);
+
+/// Grade total, em pixels de arte: o corpo à esquerda, espaço à direita para
+/// o balão, o martelo e os "z".
+pub const COLS: i32 = 17;
+pub const ROWS: i32 = 11;
+
+/// Linhas 0–1: brotinho; 2–8: corpo. `o` corpo, `h` brilho. Os olhos são
+/// desenhados à parte (mudam com a pose).
+const SPROUT_UP: [&str; 2] = ["...gg.gg...", ".....g....."];
+/// Dormindo, as folhas caem.
+const SPROUT_DOWN: [&str; 2] = [".....g.....", "...gg.gg..."];
+const BODY: [&str; 7] = [
+    "...ooooo...",
+    "..ohooooo..",
+    ".ooooooooo.",
+    ".ooooooooo.",
+    "ooooooooooo",
+    "ooooooooooo",
+    ".ooooooooo.",
+];
+/// Capacete de obra, das linhas -1 a 2 do sprite (cobre o topo do corpo). As
+/// folhas do brotinho escapam por cima. `y` amarelo, `Y` friso claro.
+const HAT: [&str; 4] = ["....g.g....", "....yYy....", "...yyYyy...", ".yyyyyyyyy."];
+/// Linha (na grade) onde o sprite começa: sobra espaço em cima para pular.
+const TOP: i32 = 2;
+/// Colunas dos olhos (esquerdo, direito) e a linha de cima deles, no sprite.
+const EYES: [i32; 2] = [3, 7];
+const EYE_ROW: i32 = 5;
+/// Balão de pensamento (canto de cima à direita); `d` são as bolinhas.
+const CLOUD: [&str; 4] = [".wwwww.", "wwwwwww", "wdwdwdw", ".wwwww."];
+const CLOUD_AT: (i32, i32) = (10, 0);
+/// Bolinha que liga a cabeça ao balão.
+const BUBBLE: (i32, i32) = (9, 4);
+/// "z" de 4×4 dos sonhos.
+const ZED: [&str; 4] = ["zzzz", "..z.", ".z..", "zzzz"];
+
+/// Antena (no lugar do brotinho) quando o Claude está na internet.
+const ANTENNA_X: i32 = 5;
+/// Ajudante (subagente): mini slime 3×3 com um olho.
+const BUDDY: [&str; 3] = [".m.", "mem", "mmm"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pose {
+    /// Vez do modelo: pensando ou escrevendo.
+    Thinking,
+    /// Usando uma ferramenta; cada família tem seu adereço.
+    Working(Tool),
+    /// Esperando você aprovar algo.
+    Waiting,
+    /// Acabou um turno.
+    Celebrating,
+    Idle,
+    /// Limite do plano esgotado.
+    Sleeping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ink {
+    Body,
+    Shine,
+    Eye,
+    Sprout,
+    Hat,
+    HatShine,
+    Handle,
+    Metal,
+    Cloud,
+    /// Bolinha do balão ainda apagada; texto no papel.
+    Dot,
+    /// Faíscas do martelo, ondas e os "z".
+    Mark,
+    /// Exclamação, ponta da antena, estrelinhas.
+    Alert,
+    /// Ajudante azul (o outro é verde, `Sprout`).
+    Buddy,
+}
+
+/// Desenha `art` com o canto em (`x0`, `y0`); `.` é vazio.
+fn stamp(out: &mut Vec<(i32, i32, Ink)>, art: &[&str], x0: i32, y0: i32, ink: fn(char) -> Ink) {
+    for (y, row) in art.iter().enumerate() {
+        for (x, c) in row.chars().enumerate() {
+            if c != '.' {
+                out.push((x0 + x as i32, y0 + y as i32, ink(c)));
+            }
+        }
+    }
+}
+
+/// Pixels (coluna, linha, tinta) da `pose` no quadro `frame`.
+fn pixels(pose: Pose, frame: u32) -> Vec<(i32, i32, Ink)> {
+    let mut out = Vec::with_capacity(128);
+    let phase = |every: u32| (frame / every) % 2 == 1;
+    // Quanto o corpo sobe neste quadro.
+    let dy = match pose {
+        // Sobe com o martelo e desce batendo.
+        Pose::Working(Tool::Build) if phase(2) => -1,
+        Pose::Waiting if phase(4) => -1,
+        // Pulos de alegria.
+        Pose::Celebrating if phase(2) => -2,
+        _ => 0,
+    };
+
+    // Cabeça: brotinho (murcho dormindo), capacete ou antena.
+    match pose {
+        Pose::Working(Tool::Build) => {}
+        Pose::Working(Tool::Web) => {
+            let tip = if phase(2) { Ink::Alert } else { Ink::Metal };
+            out.extend([
+                (ANTENNA_X, TOP - 1 + dy, tip),
+                (ANTENNA_X, TOP + dy, Ink::Metal),
+                (ANTENNA_X, TOP + 1 + dy, Ink::Metal),
+            ]);
+        }
+        Pose::Sleeping => stamp(&mut out, &SPROUT_DOWN, 0, TOP + dy, |_| Ink::Sprout),
+        _ => stamp(&mut out, &SPROUT_UP, 0, TOP + dy, |_| Ink::Sprout),
+    }
+    stamp(&mut out, &BODY, 0, TOP + 2 + dy, |c| match c {
+        'h' => Ink::Shine,
+        _ => Ink::Body,
+    });
+    if pose == Pose::Working(Tool::Build) {
+        stamp(&mut out, &HAT, 0, TOP - 1 + dy, |c| match c {
+            'g' => Ink::Sprout,
+            'Y' => Ink::HatShine,
+            _ => Ink::Hat,
+        });
+    }
+
+    // Olhos: abertos têm 2 pixels de altura; fechados, 2 de largura na linha
+    // de baixo (piscando ou dormindo); felizes, um "^".
+    let blink = matches!(pose, Pose::Idle | Pose::Thinking) && frame % 27 == 26;
+    let closed = blink || pose == Pose::Sleeping;
+    // Olha para o adereço à direita (o martelo, só de vez em quando).
+    let look = match pose {
+        Pose::Working(Tool::Build) => i32::from(phase(8)),
+        Pose::Thinking | Pose::Working(_) => 1,
+        _ => 0,
+    };
+    for (i, col) in EYES.into_iter().enumerate() {
+        let x = col + look;
+        let y = TOP + EYE_ROW + dy;
+        if pose == Pose::Celebrating {
+            out.extend([
+                (x - 1, y + 1, Ink::Eye),
+                (x, y, Ink::Eye),
+                (x + 1, y + 1, Ink::Eye),
+            ]);
+        } else if closed {
+            // Fechados crescem para fora, para continuar simétricos.
+            let outer = if i == 0 { x - 1 } else { x + 1 };
+            out.push((outer, y + 1, Ink::Eye));
+            out.push((x, y + 1, Ink::Eye));
+        } else {
+            out.push((x, y, Ink::Eye));
+            out.push((x, y + 1, Ink::Eye));
+        }
+    }
+
+    match pose {
+        // Bolinhas do balão acendendo uma por vez (e apagando juntas).
+        Pose::Thinking => {
+            let lit = ((frame / 2) % 4) as usize;
+            let mut dots = 0;
+            for (y, row) in CLOUD.iter().enumerate() {
+                for (x, c) in row.chars().enumerate() {
+                    let ink = match c {
+                        'w' => Ink::Cloud,
+                        'd' => {
+                            dots += 1;
+                            if dots <= lit { Ink::Eye } else { Ink::Dot }
+                        }
+                        _ => continue,
+                    };
+                    out.push((CLOUD_AT.0 + x as i32, CLOUD_AT.1 + y as i32, ink));
+                }
+            }
+            out.push((BUBBLE.0, BUBBLE.1, Ink::Cloud));
+        }
+        // Martelo erguido ou batendo (com faíscas), na mão direita.
+        Pose::Working(Tool::Build) => {
+            if dy < 0 {
+                out.extend([
+                    (10, 4, Ink::Metal),
+                    (11, 4, Ink::Metal),
+                    (12, 4, Ink::Metal),
+                    (11, 5, Ink::Handle),
+                    (11, 6, Ink::Handle),
+                ]);
+            } else {
+                out.extend([
+                    (10, 7, Ink::Handle),
+                    (11, 7, Ink::Handle),
+                    (12, 7, Ink::Handle),
+                    (13, 6, Ink::Metal),
+                    (13, 7, Ink::Metal),
+                    (13, 8, Ink::Metal),
+                    (15, 6, Ink::Mark),
+                    (15, 9, Ink::Mark),
+                    (16, 7, Ink::Mark),
+                ]);
+            }
+        }
+        // Lápis escrevendo uma linha num papel.
+        Pose::Working(Tool::Write) => {
+            for x in 11..COLS {
+                for y in 8..ROWS {
+                    out.push((x, y, Ink::Cloud));
+                }
+            }
+            let x = 12 + ((frame / 2) % 4) as i32;
+            out.extend((12..x).map(|lx| (lx, 9, Ink::Dot)));
+            out.extend([
+                (x, 9, Ink::Eye),
+                (x, 8, Ink::Hat),
+                (x + 1, 7, Ink::Hat),
+                (x + 1, 6, Ink::Shine),
+            ]);
+        }
+        // Lupa passeando de um lado para o outro.
+        Pose::Working(Tool::Search) => {
+            let cx = 13 + [0, 1, 0, -1][((frame / 3) % 4) as usize];
+            let cy = 4;
+            out.extend([
+                (cx, cy - 1, Ink::Metal),
+                (cx - 1, cy, Ink::Metal),
+                (cx + 1, cy, Ink::Metal),
+                (cx, cy + 1, Ink::Metal),
+                (cx, cy, Ink::Cloud),
+                (cx - 1, cy + 1, Ink::Handle),
+                (cx - 2, cy + 2, Ink::Handle),
+            ]);
+        }
+        // Ondas saindo da antena, uma por vez.
+        Pose::Working(Tool::Web) => {
+            for i in 0..(frame % 4) as i32 {
+                let x = 10 + i * 2;
+                out.extend([(x, 1, Ink::Mark), (x + 1, 2, Ink::Mark), (x, 3, Ink::Mark)]);
+            }
+        }
+        // Dois ajudantes pulando alternados.
+        Pose::Working(Tool::Team) => {
+            for (i, (x, ink)) in [(11, Ink::Buddy), (14, Ink::Sprout)]
+                .into_iter()
+                .enumerate()
+            {
+                let hop = -i32::from((frame / 2 + i as u32) % 2 == 1);
+                for (y, row) in BUDDY.iter().enumerate() {
+                    for (dx, c) in row.chars().enumerate() {
+                        let pixel = match c {
+                            'm' => ink,
+                            'e' => Ink::Eye,
+                            _ => continue,
+                        };
+                        out.push((x + dx as i32, 8 + y as i32 + hop, pixel));
+                    }
+                }
+            }
+        }
+        // Braço levantado acenando e um "!" piscando.
+        Pose::Waiting => {
+            let hand = if phase(3) { (11, 5) } else { (12, 5) };
+            out.extend([
+                (10, 7 + dy, Ink::Body),
+                (11, 6 + dy, Ink::Body),
+                (hand.0, hand.1 + dy, Ink::Body),
+            ]);
+            if frame % 4 != 3 {
+                out.extend([
+                    (14, 0, Ink::Alert),
+                    (14, 1, Ink::Alert),
+                    (14, 2, Ink::Alert),
+                ]);
+                out.push((14, 4, Ink::Alert));
+            }
+        }
+        // Estrelinhas piscando em volta.
+        Pose::Celebrating => {
+            let stars: [(i32, i32); 3] = if phase(2) {
+                [(12, 1), (15, 4), (11, 7)]
+            } else {
+                [(14, 0), (12, 5), (16, 8)]
+            };
+            out.extend(stars.map(|(x, y)| (x, y, Ink::Alert)));
+        }
+        // Um "z" subindo devagar (um passo a cada 3 quadros).
+        Pose::Sleeping => {
+            let y0 = 5 - ((frame / 3) % 5) as i32;
+            stamp(&mut out, &ZED, 11, y0 - 3, |_| Ink::Mark);
+        }
+        Pose::Idle => {}
+    }
+    // O "z" sai por cima da grade antes de recomeçar.
+    out.retain(|&(x, y, _)| (0..COLS).contains(&x) && (0..ROWS).contains(&y));
+    out
+}
+
+/// Tamanho do mascote com pixels de arte de `scale` px.
+pub fn size(scale: f32) -> (f32, f32) {
+    (COLS as f32 * scale, ROWS as f32 * scale)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Mascot {
+    pub pose: Pose,
+    /// Tempo da animação, em segundos.
+    pub t: f32,
+    pub body: Color,
+    pub alpha: f32,
+}
+
+impl Mascot {
+    fn color(&self, ink: Ink) -> Color {
+        let rgb = match ink {
+            Ink::Body => self.body,
+            Ink::Shine => Color::from_rgb(1.0, 0.86, 0.76),
+            Ink::Eye => Color::from_rgb(0.16, 0.1, 0.08),
+            Ink::Sprout => Color::from_rgb(0.45, 0.78, 0.42),
+            Ink::Hat => Color::from_rgb(0.98, 0.76, 0.18),
+            Ink::HatShine => Color::from_rgb(1.0, 0.91, 0.55),
+            Ink::Handle => Color::from_rgb(0.58, 0.38, 0.22),
+            Ink::Metal => Color::from_rgb(0.7, 0.73, 0.78),
+            Ink::Cloud => Color::from_rgb(0.95, 0.95, 0.95),
+            Ink::Dot => Color::from_rgb(0.72, 0.72, 0.74),
+            Ink::Mark => Color::from_rgb(0.92, 0.92, 0.92),
+            Ink::Alert => Color::from_rgb(1.0, 0.74, 0.22),
+            Ink::Buddy => Color::from_rgb(0.45, 0.56, 0.96),
+        };
+        Color {
+            a: self.alpha,
+            ..rgb
+        }
+    }
+}
+
+impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        // Pixel inteiro: pixel art borrada perde a graça.
+        let scale = (bounds.width / COLS as f32).floor().max(1.0);
+        let index = (self.t / FRAME.as_secs_f32()) as u32;
+        for (x, y, ink) in pixels(self.pose, index) {
+            let px = Path::rectangle(
+                Point::new(x as f32 * scale, y as f32 * scale),
+                Size::new(scale, scale),
+            );
+            frame.fill(&px, self.color(ink));
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POSES: [Pose; 10] = [
+        Pose::Thinking,
+        Pose::Working(Tool::Build),
+        Pose::Working(Tool::Write),
+        Pose::Working(Tool::Search),
+        Pose::Working(Tool::Web),
+        Pose::Working(Tool::Team),
+        Pose::Waiting,
+        Pose::Celebrating,
+        Pose::Idle,
+        Pose::Sleeping,
+    ];
+
+    #[test]
+    fn every_frame_stays_inside_the_grid() {
+        for pose in POSES {
+            for frame in 0..200 {
+                for (x, y, _) in pixels(pose, frame) {
+                    assert!((0..COLS).contains(&x) && (0..ROWS).contains(&y));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resting_sprite_is_symmetric() {
+        let px = pixels(Pose::Idle, 0);
+        for &(x, y, ink) in &px {
+            if ink == Ink::Shine {
+                continue;
+            }
+            let mirror = 10 - x;
+            assert!(
+                px.iter().any(|&(mx, my, mi)| mx == mirror
+                    && my == y
+                    && (mi == ink || mi == Ink::Shine)),
+                "sem espelho para ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn sleeping_has_closed_eyes_and_a_z() {
+        let px = pixels(Pose::Sleeping, 0);
+        let eyes: Vec<_> = px.iter().filter(|p| p.2 == Ink::Eye).collect();
+        assert_eq!(eyes.len(), 4);
+        assert!(eyes.iter().all(|p| p.1 == TOP + EYE_ROW + 1));
+        assert!(px.iter().any(|p| p.2 == Ink::Mark));
+    }
+
+    #[test]
+    fn thinking_lights_the_dots_one_by_one() {
+        let lit = |frame| {
+            pixels(Pose::Thinking, frame)
+                .iter()
+                .filter(|p| p.2 == Ink::Eye && p.1 == CLOUD_AT.1 + 2)
+                .count()
+        };
+        assert_eq!([lit(0), lit(2), lit(4), lit(6), lit(8)], [0, 1, 2, 3, 0]);
+    }
+
+    #[test]
+    fn every_pose_has_its_own_look() {
+        let frames: Vec<_> = POSES.iter().map(|p| pixels(*p, 4)).collect();
+        for (i, a) in frames.iter().enumerate() {
+            for b in &frames[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn working_wears_the_hat_and_swings() {
+        let down = pixels(Pose::Working(Tool::Build), 0);
+        let up = pixels(Pose::Working(Tool::Build), 2);
+        assert!(down.iter().any(|p| p.2 == Ink::Hat));
+        // O brotinho só aparece por cima do capacete.
+        let top = down.iter().filter(|p| p.2 == Ink::Hat).map(|p| p.1).min();
+        assert!(
+            down.iter()
+                .filter(|p| p.2 == Ink::Sprout)
+                .all(|p| Some(p.1) < top)
+        );
+        let metal = |px: &[(i32, i32, Ink)]| px.iter().find(|p| p.2 == Ink::Metal).map(|p| p.1);
+        assert!(metal(&up) < metal(&down));
+    }
+}

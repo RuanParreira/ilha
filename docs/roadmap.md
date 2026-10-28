@@ -46,7 +46,7 @@
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada
 
 ### Claude Code
-- [ ] % do limite do plano / tempo até resetar. Não está nos logs locais. O Vorssaint (GPL, macOS) obtém rodando o próprio `claude` no protocolo de controle estruturado (`get_usage`, o mesmo dado do `/usage`): o Claude Code consulta a conta com o login dele, sem o app tocar na credencial; janelas `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`. Ele também lê `~/.claude.json` → `cachedUsageUtilization` (aqui ausente). Exige rede (feita pelo Claude Code) e rodar `claude` periodicamente: decisão do usuário. Não copiar código (GPL).
+- [x] % do limite do plano / tempo até resetar (via `claude -p /usage`; o mascote dorme quando acaba). Não está nos logs locais. O Vorssaint (GPL, macOS) obtém rodando o próprio `claude` no protocolo de controle estruturado (`get_usage`, o mesmo dado do `/usage`): o Claude Code consulta a conta com o login dele, sem o app tocar na credencial; janelas `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`. Ele também lê `~/.claude.json` → `cachedUsageUtilization` (aqui ausente). Exige rede (feita pelo Claude Code) e rodar `claude` periodicamente: decisão do usuário. Não copiar código (GPL).
 - [ ] Consumo por projeto
 
 ### Comportamento

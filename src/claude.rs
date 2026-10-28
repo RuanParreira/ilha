@@ -15,7 +15,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone};
 use futures::SinkExt;
 use futures::channel::mpsc::Sender;
 use notify::{RecursiveMode, Watcher};
@@ -25,8 +25,20 @@ use serde::Deserialize;
 const HISTORY: Duration = Duration::from_secs(8 * 24 * 3600);
 /// Por quantos dias guardamos os totais diários.
 const HISTORY_DAYS: u64 = 8;
-/// Sem escrita nos logs por este tempo = Claude parado.
+/// Subagentes não fecham turno: sem escrita deles por este tempo = parados.
 const ACTIVE_WINDOW: Duration = Duration::from_secs(20);
+/// Turno aberto (sem `turn_duration` ainda) segue ativo mesmo sem escrita,
+/// por até este tempo: um comando longo não grava nada até terminar. O teto
+/// cobre o Claude Code fechado no meio de um turno.
+const TURN_CAP: Duration = Duration::from_secs(10 * 60);
+/// Quanto dura a comemoração depois que um turno termina.
+const CELEBRATE: Duration = Duration::from_secs(4);
+/// Marca de "esperando aprovação" mais velha que isso é lixo (Claude Code
+/// fechado com o pedido aberto).
+const WAITING_CAP: Duration = Duration::from_secs(30 * 60);
+/// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
+/// (`<sessão>.waiting`), relativo ao HOME. Ver docs/arquitetura.md.
+const WAITING_DIR: &str = ".cache/ilha/claude";
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -66,6 +78,53 @@ pub struct Session {
     pub usage: Usage,
 }
 
+/// O que o Claude está fazendo, pela última linha escrita nos logs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Doing {
+    /// Prompt ou resultado de ferramenta recebido, ou pensando/escrevendo:
+    /// a vez é do modelo.
+    #[default]
+    Thinking,
+    /// Pediu uma ferramenta e ela roda.
+    Tool(Tool),
+}
+
+/// Família da ferramenta em uso (cada uma tem uma animação).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    /// Comandos e o resto.
+    Build,
+    /// Edit, Write, NotebookEdit.
+    Write,
+    /// Read, Grep, Glob, LSP.
+    Search,
+    /// WebSearch, WebFetch e ferramentas MCP.
+    Web,
+    /// Subagentes (Agent/Task).
+    Team,
+}
+
+impl Tool {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Tool::Write,
+            "Read" | "Grep" | "Glob" | "LSP" => Tool::Search,
+            "WebSearch" | "WebFetch" => Tool::Web,
+            "Agent" | "Task" => Tool::Team,
+            _ if name.starts_with("mcp__") => Tool::Web,
+            _ => Tool::Build,
+        }
+    }
+}
+
+/// Nome da ferramenta numa linha com `"type":"tool_use"`.
+fn tool_name(line: &str) -> Option<&str> {
+    let after = &line[line.find("\"type\":\"tool_use\"")?..];
+    let start = after.find("\"name\":\"")? + "\"name\":\"".len();
+    let rest = &after[start..];
+    Some(&rest[..rest.find('"')?])
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClaudeStats {
     /// Totais por dia (data local), só dos últimos dias.
@@ -74,6 +133,12 @@ pub struct ClaudeStats {
     pub session: Option<Session>,
     /// Algum log foi escrito há pouco: o Claude está trabalhando.
     pub active: bool,
+    /// O que ele faz enquanto `active`.
+    pub doing: Doing,
+    /// Algum pedido de aprovação aberto (marcado pelos hooks).
+    pub waiting: bool,
+    /// Um turno acabou de terminar.
+    pub celebrating: bool,
     /// Quando algum log do Claude foi escrito por último.
     pub last_activity: Option<DateTime<Local>>,
 }
@@ -111,10 +176,13 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel::<PathBuf>();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res
-                && (event.kind.is_modify() || event.kind.is_create())
+                && (event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove())
             {
                 for path in event.paths {
-                    if path.extension().is_some_and(|e| e == "jsonl") {
+                    if path
+                        .extension()
+                        .is_some_and(|e| e == "jsonl" || e == "waiting")
+                    {
                         let _ = events_tx.send(path);
                     }
                 }
@@ -131,12 +199,20 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             tracing::warn!(?err, "não consegui observar ~/.claude/projects");
             return;
         }
+        // Pasta dos hooks: criada já para o inotify poder observá-la.
+        let waiting_dir = root.join("../../").join(WAITING_DIR);
+        if std::fs::create_dir_all(&waiting_dir).is_ok()
+            && let Err(err) = watcher.watch(&waiting_dir, RecursiveMode::NonRecursive)
+        {
+            tracing::warn!(?err, "não consegui observar a pasta dos hooks");
+        }
 
         let scan_root = root.clone();
         let Ok(mut tracker) = tokio::task::spawn_blocking(move || Tracker::scan(&scan_root)).await
         else {
             return;
         };
+        tracker.waiting_dir = Some(waiting_dir);
 
         let mut last = None;
         loop {
@@ -149,7 +225,7 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             }
 
             // Ativo: acorda quando a janela de atividade acabar.
-            let idle_at = tracker.last_write.map(|at| at + ACTIVE_WINDOW);
+            let idle_at = tracker.idle_at();
             let wake = async {
                 match idle_at {
                     Some(at) if at > Instant::now() => {
@@ -169,7 +245,7 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
                     changed.sort();
                     changed.dedup();
                     tracker = tokio::task::spawn_blocking(move || {
-                        for path in &changed {
+                        for path in changed.iter().filter(|p| p.extension().is_some_and(|e| e == "jsonl")) {
                             tracker.read_new(path);
                         }
                         tracker
@@ -183,13 +259,34 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
     })
 }
 
+fn is_subagent(path: &Path) -> bool {
+    path.components().any(|c| c.as_os_str() == "subagents")
+}
+
 #[derive(Default)]
 struct FileState {
+    /// Turno em andamento: prompt ou resposta vista, sem o fim do turno.
+    turn_open: bool,
+    /// Última escrita vista ao vivo neste arquivo.
+    live_write: Option<Instant>,
     /// Bytes já lidos.
     offset: u64,
     /// Linha incompleta no fim da última leitura.
     partial: String,
     project: Option<String>,
+}
+
+impl FileState {
+    /// Até quando este arquivo deixa o Claude ativo: turno aberto (com teto)
+    /// ou, em subagentes, que não fecham turno, só a escrita recente.
+    fn active_until(&self, path: &Path) -> Option<Instant> {
+        let at = self.live_write?;
+        if is_subagent(path) {
+            Some(at + ACTIVE_WINDOW)
+        } else {
+            self.turn_open.then_some(at + TURN_CAP)
+        }
+    }
 }
 
 struct Message {
@@ -205,10 +302,12 @@ struct Tracker {
     messages: HashMap<String, Message>,
     /// Arquivo da sessão atual (o escrito por último).
     current: Option<PathBuf>,
-    /// Última escrita vista ao vivo; a leitura inicial não conta.
-    last_write: Option<Instant>,
     /// Hora da última escrita (ao vivo ou, na partida, data do arquivo).
     last_activity: Option<DateTime<Local>>,
+    doing: Doing,
+    /// Quando um turno terminou ao vivo por último.
+    turn_ended: Option<Instant>,
+    waiting_dir: Option<PathBuf>,
 }
 
 impl Tracker {
@@ -240,7 +339,10 @@ impl Tracker {
             }
         }
         // A leitura inicial não conta como atividade.
-        tracker.last_write = None;
+        tracker.turn_ended = None;
+        for state in tracker.files.values_mut() {
+            state.live_write = None;
+        }
         tracker.last_activity = newest.as_ref().map(|(t, _)| DateTime::<Local>::from(*t));
         tracker.current = newest.map(|(_, path)| path);
         tracker
@@ -278,6 +380,27 @@ impl Tracker {
         for line in complete.lines() {
             // Filtro barato antes do JSON: só interessam respostas e o cwd.
             let has_usage = line.contains("\"usage\"");
+            // Fim do turno (ou interrompido): parado de verdade.
+            if line.contains("\"subtype\":\"turn_duration\"")
+                || line.contains("\"text\":\"[Request interrupted by user")
+            {
+                state.turn_open = false;
+                self.turn_ended = Some(Instant::now());
+                continue;
+            }
+            if (has_usage || line.contains("\"type\":\"user\"")) && !is_subagent(path) {
+                state.turn_open = true;
+            }
+            // Cada resposta vem numa linha por bloco; dentro de strings as
+            // aspas vêm escapadas, então a substring só casa com o campo.
+            if has_usage {
+                self.doing = match tool_name(line) {
+                    Some(name) => Doing::Tool(Tool::from_name(name)),
+                    None => Doing::Thinking,
+                };
+            } else if line.contains("\"type\":\"user\"") {
+                self.doing = Doing::Thinking;
+            }
             if !has_usage && (state.project.is_some() || !line.contains("\"cwd\"")) {
                 continue;
             }
@@ -318,8 +441,46 @@ impl Tracker {
             );
         }
         self.current = Some(path.to_owned());
-        self.last_write = Some(Instant::now());
+        if let Some(state) = self.files.get_mut(path) {
+            state.live_write = Some(Instant::now());
+        }
         self.last_activity = Some(Local::now());
+    }
+
+    /// Quando o Claude passa a contar como parado: escrita recente ou turno
+    /// aberto (com teto).
+    fn idle_at(&self) -> Option<Instant> {
+        let party = self.turn_ended.map(|at| at + CELEBRATE);
+        self.files
+            .iter()
+            .filter_map(|(path, f)| f.active_until(path))
+            .chain(party)
+            .max()
+    }
+
+    /// Algum arquivo com turno aberto (ou subagente escrevendo).
+    fn active(&self) -> bool {
+        let now = Instant::now();
+        self.files
+            .iter()
+            .any(|(path, f)| f.active_until(path).is_some_and(|at| at > now))
+    }
+
+    /// Há marca de aprovação pendente recente na pasta dos hooks.
+    fn waiting(&self) -> bool {
+        let Some(entries) = self
+            .waiting_dir
+            .as_ref()
+            .and_then(|d| std::fs::read_dir(d).ok())
+        else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            e.path().extension().is_some_and(|x| x == "waiting")
+                && e.metadata()
+                    .and_then(|m| m.modified())
+                    .is_ok_and(|t| t.elapsed().unwrap_or_default() < WAITING_CAP)
+        })
     }
 
     fn stats(&self) -> ClaudeStats {
@@ -346,9 +507,12 @@ impl Tracker {
         ClaudeStats {
             by_day,
             session,
-            active: self
-                .last_write
-                .is_some_and(|at| at.elapsed() < ACTIVE_WINDOW),
+            active: self.active(),
+            doing: self.doing,
+            waiting: self.waiting(),
+            // Comemora só se nada recomeçou depois do fim do turno.
+            celebrating: self.turn_ended.is_some_and(|at| at.elapsed() < CELEBRATE)
+                && self.files.values().all(|f| !f.turn_open),
             last_activity: self.last_activity,
         }
     }
@@ -400,6 +564,183 @@ struct RawUsage {
     cache_read_input_tokens: u64,
 }
 
+/// Uso de uma janela do plano (sessão de 5 h ou semana).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    pub percent: u8,
+    /// Quando zera.
+    pub resets: Option<DateTime<Local>>,
+    /// Duração da janela (5 h ou 7 dias).
+    pub span: TimeDelta,
+}
+
+impl Window {
+    /// Quanto falta para zerar.
+    pub fn left(&self, now: DateTime<Local>) -> Option<TimeDelta> {
+        self.resets.map(|r| (r - now).max(TimeDelta::zero()))
+    }
+
+    /// Fração da janela já passada (0–1): onde o uso "deveria" estar se o
+    /// consumo fosse uniforme.
+    pub fn pace(&self, now: DateTime<Local>) -> Option<f32> {
+        let left = self.left(now)?;
+        let done = 1.0 - left.num_seconds() as f32 / self.span.num_seconds() as f32;
+        Some(done.clamp(0.0, 1.0))
+    }
+}
+
+const SESSION_SPAN: TimeDelta = TimeDelta::hours(5);
+const WEEK_SPAN: TimeDelta = TimeDelta::days(7);
+
+/// Limites do plano, como o `/usage` do Claude Code mostra.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    pub session: Option<Window>,
+    pub week: Option<Window>,
+}
+
+impl Limits {
+    /// Alguma janela chegou a 100%: o Claude não responde até zerar.
+    pub fn exhausted(&self) -> bool {
+        [&self.session, &self.week]
+            .iter()
+            .any(|w| w.as_ref().is_some_and(|w| w.percent >= 100))
+    }
+}
+
+/// Pergunta os limites ao próprio Claude Code (`claude -p /usage`): ele
+/// consulta a conta com o login dele; a ilha não toca na credencial nem na
+/// rede. `/usage` é um comando local, não manda mensagem ao modelo, e
+/// `--no-session-persistence` evita um log novo (que pareceria atividade).
+pub async fn fetch_limits() -> Option<Limits> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    // O serviço systemd não tem `~/.local/bin` (onde o instalador põe o
+    // `claude`) no PATH.
+    let local = home.join(".local/bin/claude");
+    let program = if local.is_file() {
+        local.into_os_string()
+    } else {
+        "claude".into()
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(["-p", "--no-session-persistence", "/usage"])
+        .current_dir(home)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => out,
+        Ok(Ok(out)) => {
+            tracing::warn!(status = ?out.status, "`claude /usage` falhou");
+            return None;
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(?err, "não consegui rodar `claude`");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!("`claude /usage` demorou demais");
+            return None;
+        }
+    };
+    let limits = parse_limits(&String::from_utf8_lossy(&output.stdout), Local::now());
+    if limits.is_none() {
+        tracing::info!("`claude /usage` sem limites (conta sem plano ou endpoint limitado)");
+    }
+    limits
+}
+
+/// Lê as linhas `Current session: 68% used · resets Oct 28, 6:19pm (...)` e
+/// `Current week (all models): 22% used · resets Nov 2, 1:59pm (...)`.
+fn parse_limits(text: &str, now: DateTime<Local>) -> Option<Limits> {
+    let mut limits = Limits::default();
+    for line in text.lines().map(str::trim) {
+        let Some((label, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let (slot, span) = match label {
+            "Current session" => (&mut limits.session, SESSION_SPAN),
+            "Current week (all models)" => (&mut limits.week, WEEK_SPAN),
+            _ => continue,
+        };
+        let Some(percent) = rest
+            .trim_start()
+            .split_once('%')
+            .and_then(|(n, _)| n.trim().parse::<u8>().ok())
+        else {
+            continue;
+        };
+        let resets = rest
+            .split_once("resets ")
+            .and_then(|(_, r)| parse_reset(r.split(" (").next().unwrap_or(r), now));
+        *slot = Some(Window {
+            percent,
+            resets,
+            span,
+        });
+    }
+    (limits.session.is_some() || limits.week.is_some()).then_some(limits)
+}
+
+const MONTHS_EN: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTHS_PT: [&str; 12] = [
+    "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+];
+
+/// "Oct 28, 6:19pm" ou só "6:19pm" (hora local). O ano não vem: é o próximo
+/// em que a data ainda não passou.
+fn parse_reset(text: &str, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    let (date, time) = match text.rsplit_once(", ") {
+        Some((date, time)) => (Some(date), time),
+        None => (None, text),
+    };
+    let (time, pm) = match time.strip_suffix("pm") {
+        Some(t) => (t, true),
+        None => (time.strip_suffix("am")?, false),
+    };
+    let (h, m) = time.split_once(':')?;
+    let hour = h.trim().parse::<u32>().ok()? % 12 + if pm { 12 } else { 0 };
+    let time = NaiveTime::from_hms_opt(hour, m.trim().parse().ok()?, 0)?;
+    let today = now.date_naive();
+    let day = match date {
+        None => today,
+        Some(date) => {
+            let (month, day) = date.split_once(' ')?;
+            let month = MONTHS_EN.iter().position(|m| *m == month)? as u32 + 1;
+            NaiveDate::from_ymd_opt(now.year(), month, day.trim().parse().ok()?)?
+        }
+    };
+    let at = |day: NaiveDate| Local.from_local_datetime(&day.and_time(time)).earliest();
+    let reset = at(day)?;
+    match date {
+        // Só a hora, e já passou: é amanhã.
+        None if reset < now => at(today.succ_opt()?),
+        // Passou há mais de um dia: é a mesma data do ano que vem.
+        Some(_) if reset + TimeDelta::days(1) < now => at(day.with_year(now.year() + 1)?),
+        _ => Some(reset),
+    }
+}
+
+/// Tempo até zerar: "1h 49m", "3d 3h", "12m".
+pub fn fmt_left(left: TimeDelta) -> String {
+    let minutes = left.num_minutes();
+    match minutes {
+        ..60 => format!("{}m", minutes.max(0)),
+        60..1440 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ => format!("{}d {}h", minutes / 1440, minutes / 60 % 24),
+    }
+}
+
+/// Quando zera: "18:19" se for hoje, senão "2 nov".
+pub fn fmt_when(at: DateTime<Local>, now: DateTime<Local>) -> String {
+    if at.date_naive() == now.date_naive() {
+        at.format("%H:%M").to_string()
+    } else {
+        format!("{} {}", at.day(), MONTHS_PT[at.month0() as usize])
+    }
+}
+
 /// "834", "12,3 mil", "1,2 mi", "3,4 bi".
 pub fn fmt_tokens(n: u64) -> String {
     let (value, unit) = match n {
@@ -428,6 +769,58 @@ mod tests {
         assert_eq!(fmt_tokens(250_400), "250 mil");
         assert_eq!(fmt_tokens(1_234_567), "1,2 mi");
         assert_eq!(fmt_tokens(3_400_000_000), "3,4 bi");
+    }
+
+    #[test]
+    fn names_the_tool_in_use() {
+        let line = r#"{"message":{"content":[{"type":"tool_use","id":"t1","name":"Grep","input":{"pattern":"\"name\":\"x\""}}]},"type":"assistant"}"#;
+        assert_eq!(tool_name(line), Some("Grep"));
+        assert_eq!(Tool::from_name("Grep"), Tool::Search);
+        assert_eq!(Tool::from_name("Edit"), Tool::Write);
+        assert_eq!(Tool::from_name("mcp__figma__x"), Tool::Web);
+        assert_eq!(Tool::from_name("Agent"), Tool::Team);
+        assert_eq!(Tool::from_name("Bash"), Tool::Build);
+        assert_eq!(tool_name(r#"{"type":"text","name":"x"}"#), None);
+    }
+
+    #[test]
+    fn parses_usage_limits() {
+        let text = "You are currently using your subscription to power your Claude Code usage\n\
+            \n\
+            Current session: 68% used · resets Oct 28, 6:19pm (America/Sao_Paulo)\n\
+            Current week (all models): 100% used · resets Nov 2, 1:59pm (America/Sao_Paulo)\n\
+            \n\
+            Last 24h · 692 requests · 9 sessions\n\
+              87%  Start fresh when you switch tasks · run /clear\n";
+        let now = Local.with_ymd_and_hms(2026, 10, 28, 16, 0, 0).unwrap();
+        let limits = parse_limits(text, now).unwrap();
+        let session = limits.session.as_ref().unwrap();
+        let week = limits.week.as_ref().unwrap();
+        assert_eq!(session.percent, 68);
+        assert_eq!(
+            session.resets,
+            Some(Local.with_ymd_and_hms(2026, 10, 28, 18, 19, 0).unwrap())
+        );
+        assert_eq!(week.percent, 100);
+        assert!(limits.exhausted());
+        assert_eq!(fmt_left(session.left(now).unwrap()), "2h 19m");
+        assert_eq!(fmt_left(week.left(now).unwrap()), "4d 21h");
+        assert_eq!(fmt_when(session.resets.unwrap(), now), "18:19");
+        assert_eq!(fmt_when(week.resets.unwrap(), now), "2 nov");
+        // 5 h de janela, faltam 2h19: passou pouco mais da metade.
+        let pace = session.pace(now).unwrap();
+        assert!((0.53..0.54).contains(&pace), "{pace}");
+        assert_eq!(
+            parse_reset("12:05am", now),
+            Some(Local.with_ymd_and_hms(2026, 10, 29, 0, 5, 0).unwrap())
+        );
+        // Janeiro visto em dezembro é do ano seguinte.
+        let december = Local.with_ymd_and_hms(2026, 12, 30, 10, 0, 0).unwrap();
+        assert_eq!(
+            parse_reset("Jan 2, 1:00pm", december),
+            Some(Local.with_ymd_and_hms(2027, 1, 2, 13, 0, 0).unwrap())
+        );
+        assert!(parse_limits("Last 24h · 3 requests", now).is_none());
     }
 
     #[test]
@@ -460,6 +853,35 @@ mod tests {
         assert_eq!(stats.day(today).total(), 2 * (10 + 100 + 1000) + 12);
         assert_eq!(stats.session.unwrap().project, "meu-projeto");
         assert!(stats.active);
+        assert_eq!(stats.doing, Doing::Thinking);
+
+        // Pediu uma ferramenta: está trabalhando.
+        let tool = line("c", 1).replace(
+            r#""message":{"#,
+            r#""message":{"content":[{"type":"tool_use","name":"Bash"}],"#,
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, tool.as_bytes()).unwrap();
+        tracker.read_new(&path);
+        assert_eq!(tracker.stats().doing, Doing::Tool(Tool::Build));
+
+        // Comando longo: nada escrito há 30 s, mas o turno segue aberto.
+        for state in tracker.files.values_mut() {
+            state.live_write = Some(Instant::now() - Duration::from_secs(30));
+        }
+        assert!(tracker.stats().active);
+
+        // Fim do turno: parado na hora, comemorando.
+        let end =
+            r#"{"type":"system","subtype":"turn_duration","durationMs":1000}"#.to_owned() + "\n";
+        std::io::Write::write_all(&mut file, end.as_bytes()).unwrap();
+        tracker.read_new(&path);
+        let stats = tracker.stats();
+        assert!(!stats.active);
+        assert!(stats.celebrating);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
