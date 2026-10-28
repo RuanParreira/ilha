@@ -36,7 +36,7 @@ use crate::volume::{self, Volume};
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
 /// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
 /// superfície a cada quadro fazia o conteúdo tremer.
-const SURFACE_W: u32 = 500;
+const SURFACE_W: u32 = 600;
 const SURFACE_H: u32 = 324;
 /// Altura da linha de cards "Hoje" / "Agora" (iguais lado a lado).
 const TOP_CARDS_HEIGHT: f32 = 96.0;
@@ -46,10 +46,13 @@ const TREND_HEIGHT: f32 = 40.0;
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Lado do círculo de cada dia no calendário.
 const DAY_CELL: f32 = 26.0;
-/// Capa no player expandido.
-const PLAYER_ART: f32 = 128.0;
+/// Capa no player expandido e o raio dos cantos dela.
+const PLAYER_ART: f32 = 148.0;
+const PLAYER_ART_RADIUS: f32 = 28.0;
+/// Largura máxima do botão da saída de áudio (o nome é cortado com "…").
+const OUTPUT_CHIP_MAX: f32 = 220.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
-const ART_PIXELS: u32 = 256;
+const ART_PIXELS: u32 = 296;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
 const VOLUME_EVENT_DURATION: Duration = Duration::from_millis(1500);
@@ -100,7 +103,7 @@ impl Mode {
             Mode::Compact => (190.0, 32.0),
             Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
-            Mode::Expanded => (440.0, 236.0),
+            Mode::Expanded => (544.0, 262.0),
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
             Mode::Output => (440.0, 236.0),
@@ -689,7 +692,7 @@ impl Ilha {
         };
         widget::row::with_children(vec![
             icon::from_name(icon_name).size(16).into(),
-            thin_bar(frac, alpha),
+            bar(frac, alpha, 4),
             text::caption(format!("{percent}%"))
                 .width(Length::Fixed(32.0))
                 .align_x(Alignment::End)
@@ -820,16 +823,19 @@ impl Ilha {
             .into()
     }
 
+    /// Player. Medidas copiadas do player do Vorssaint (px CSS da página
+    /// deles): conteúdo 504 de largura, capa 148 com raio 28, 20 entre capa e
+    /// texto, título 20, artista 13, barra de 8, tempos 10, play de 44; embaixo
+    /// volume à esquerda e a saída de áudio com o nome no canto direito.
     fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
         let Some(media) = &self.media else {
             return self.view_calendar(alpha);
         };
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
 
-        // Capa grande com um contorno sutil (como no Vorssaint).
         let art: Element<'_, Message> = match &self.art {
             Some((_, art)) => framed_art(art, alpha),
-            None => container(icon::from_name("audio-x-generic-symbolic").size(40))
+            None => container(icon::from_name("audio-x-generic-symbolic").size(48))
                 .width(Length::Fixed(PLAYER_ART))
                 .height(Length::Fixed(PLAYER_ART))
                 .align_x(Alignment::Center)
@@ -838,7 +844,7 @@ impl Ilha {
                     container::Style {
                         background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
                         border: Border {
-                            radius: 14.0.into(),
+                            radius: PLAYER_ART_RADIUS.into(),
                             ..Default::default()
                         },
                         ..Default::default()
@@ -847,48 +853,33 @@ impl Ilha {
                 .into(),
         };
 
-        // Embaixo da capa, na largura dela: volume e troca de saída.
-        let mut left = vec![art];
-        if let Some(volume) = &self.volume {
-            let percent = self.volume_drag.unwrap_or(volume.percent);
-            left.push(
-                widget::row::with_children(vec![
-                    icon::from_name(volume_icon(percent, volume.muted))
-                        .size(14)
-                        .into(),
-                    volume_slider(percent, alpha),
-                    output_toggle(alpha),
-                ])
-                .spacing(4)
-                .align_y(Alignment::Center)
+        let mut details = vec![
+            text::title4(&media.title)
+                .size(20)
+                .ellipsize(ONE_LINE)
                 .into(),
-            );
-        }
-        let left = widget::column::with_children(left)
-            .width(Length::Fixed(PLAYER_ART))
-            .spacing(4);
-
-        let mut info = vec![
-            text::title4(&media.title).ellipsize(ONE_LINE).into(),
             text::body(&media.artist)
+                .size(13)
                 .class(cosmic::theme::Text::Color(dim))
                 .ellipsize(ONE_LINE)
                 .into(),
-            widget::Space::new().height(Length::Fixed(6.0)).into(),
+            widget::Space::new().height(Length::Fixed(8.0)).into(),
         ];
 
-        // Barra com decorrido à esquerda e restante à direita.
+        // Barra grossa com decorrido à esquerda e restante à direita.
         if let Some(length) = media.length {
             let position = self.position.unwrap_or_default().min(length);
             let frac = position.as_secs_f32() / length.as_secs_f32();
-            info.push(thin_bar(frac, alpha));
-            info.push(
+            details.push(bar(frac, alpha, 8));
+            details.push(
                 widget::row::with_children(vec![
                     text::caption(fmt_duration(position))
+                        .size(10)
                         .class(cosmic::theme::Text::Color(dim))
                         .width(Length::Fill)
                         .into(),
                     text::caption(format!("-{}", fmt_duration(length - position)))
+                        .size(10)
                         .class(cosmic::theme::Text::Color(dim))
                         .into(),
                 ])
@@ -901,7 +892,7 @@ impl Ilha {
         } else {
             "media-playback-start-symbolic"
         };
-        info.push(
+        details.push(
             widget::row::with_children(vec![
                 icon_button(
                     "media-skip-backward-symbolic",
@@ -915,7 +906,7 @@ impl Ilha {
                     alpha,
                 ),
             ])
-            .spacing(20)
+            .spacing(16)
             .align_y(Alignment::Center)
             .apply(container)
             .width(Length::Fill)
@@ -924,18 +915,44 @@ impl Ilha {
         );
 
         let track = widget::row::with_children(vec![
-            left.into(),
-            widget::column::with_children(info)
+            art,
+            widget::column::with_children(details)
                 .width(Length::Fill)
-                .spacing(2)
+                .spacing(3)
                 .into(),
         ])
-        .spacing(16)
+        .spacing(20)
         .align_y(Alignment::Start);
 
-        widget::column::with_children(vec![self.header(Page::Player, alpha), track.into()])
-            .spacing(6)
-            .padding([14, 4])
+        let mut rows = vec![self.header(Page::Player, alpha), track.into()];
+
+        // Linha de baixo: volume (largura da capa) e, no canto direito, a
+        // saída de áudio com o nome, que abre a lista para trocar.
+        if let Some(volume) = &self.volume {
+            let percent = self.volume_drag.unwrap_or(volume.percent);
+            let inline_volume = widget::row::with_children(vec![
+                icon::from_name(volume_icon(percent, volume.muted))
+                    .size(14)
+                    .into(),
+                volume_slider(percent, alpha),
+            ])
+            .width(Length::Fixed(PLAYER_ART))
+            .spacing(10)
+            .align_y(Alignment::Center);
+            rows.push(
+                widget::row::with_children(vec![
+                    inline_volume.into(),
+                    widget::Space::new().width(Length::Fill).into(),
+                    output_chip(&volume.description, alpha),
+                ])
+                .align_y(Alignment::Center)
+                .into(),
+            );
+        }
+
+        widget::column::with_children(rows)
+            .spacing(10)
+            .padding([12, 4])
             .into()
     }
 
@@ -1127,17 +1144,17 @@ fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
     }
 }
 
-/// Barra fina branca com opacidade `alpha`.
-fn thin_bar(frac: f32, alpha: f32) -> Element<'static, Message> {
+/// Barra branca de espessura `girth`, com opacidade `alpha`.
+fn bar(frac: f32, alpha: f32, girth: u16) -> Element<'static, Message> {
     ProgressBar::new(0.0..=1.0, frac)
         .length(Length::Fill)
-        .girth(4)
+        .girth(girth)
         .class(cosmic::theme::ProgressBar::custom(move |_| {
             progress_bar::Style {
                 background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
                 bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
                 border: Border {
-                    radius: 2.0.into(),
+                    radius: (f32::from(girth) / 2.0).into(),
                     ..Default::default()
                 },
             }
@@ -1211,7 +1228,7 @@ fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
         .class(cosmic::theme::Container::custom(move |_| {
             container::Style {
                 border: Border {
-                    radius: 14.0.into(),
+                    radius: PLAYER_ART_RADIUS.into(),
                     width: 1.0,
                     color: Color::from_rgba(1.0, 1.0, 1.0, 0.14 * alpha),
                 },
@@ -1219,7 +1236,7 @@ fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
             }
         }));
     Stack::with_children(vec![
-        album_art(&art.handle, PLAYER_ART, 14.0, alpha),
+        album_art(&art.handle, PLAYER_ART, PLAYER_ART_RADIUS, alpha),
         frame.into(),
     ])
     .width(Length::Fixed(PLAYER_ART))
@@ -1227,23 +1244,47 @@ fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
     .into()
 }
 
-/// Botão pequeno (alto-falante + ▾) que abre a lista de saídas.
-fn output_toggle(alpha: f32) -> Element<'static, Message> {
+/// Botão do canto: alto-falante, nome da saída e ▾; abre a lista de saídas.
+fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
     let content = widget::row::with_children(vec![
-        icon::from_name("audio-speakers-symbolic").size(14).into(),
+        icon::from_name("audio-speakers-symbolic").size(12).into(),
+        text::caption(name.to_owned())
+            .size(11)
+            .width(Length::Shrink)
+            .ellipsize(ONE_LINE)
+            .into(),
         icon::from_name("pan-down-symbolic").size(10).into(),
     ])
-    .spacing(2)
+    .spacing(6)
     .align_y(Alignment::Center);
+    let style = move |highlighted: bool| button::Style {
+        text_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        icon_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        background: Some(
+            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.16 } else { 0.08 } * alpha).into(),
+        ),
+        border_radius: 8.0.into(),
+        ..Default::default()
+    };
     button::custom(content)
-        .padding([4, 4])
+        .padding([6, 10])
+        .height(Length::Fixed(27.0))
+        .width(Length::Shrink)
         .on_press(Message::ShowPage(Page::Output))
         .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| icon_button_style(alpha, false)),
-            disabled: Box::new(move |_| icon_button_style(alpha, false)),
-            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
         })
+        .apply(container)
+        .max_width(OUTPUT_CHIP_MAX)
         .into()
 }
 
@@ -1332,14 +1373,15 @@ fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
                 .into(),
                 Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
             ),
-            width: 4.0,
+            width: 8.0,
             border: Border {
-                radius: 2.0.into(),
+                radius: 4.0.into(),
                 ..Default::default()
             },
         },
         handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 6.0 },
+            // Sem bolinha, como no Vorssaint: a barra inteira é arrastável.
+            shape: slider::HandleShape::Circle { radius: 0.0 },
             background: Color {
                 a: alpha,
                 ..Color::WHITE

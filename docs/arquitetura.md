@@ -37,7 +37,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Compact` | padrão | 190×32 (altura do painel) |
 | `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
-| `Expanded` | cursor sobre a ilha, com mídia, página player | 440×236 |
+| `Expanded` | cursor sobre a ilha, com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
 | `Calendar` | cursor sobre a ilha sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
 | `Output` | lista de saídas de áudio (botão ▾ do player); clicar faz `pactl set-default-sink` e volta ao player | 440×236 |
