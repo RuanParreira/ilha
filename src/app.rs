@@ -22,6 +22,7 @@ use futures::SinkExt;
 
 use crate::anim::{IslandAnim, smoothstep};
 use crate::battery::{self, Battery};
+use crate::fullscreen;
 use crate::media::{self, Command, Media};
 use crate::shape::IslandShape;
 use crate::volume::{self, Volume};
@@ -62,6 +63,8 @@ enum Mode {
     Media,
     Event,
     Expanded,
+    /// Recolhida para dentro da borda: há uma janela em tela cheia.
+    Hidden,
 }
 
 impl Mode {
@@ -72,6 +75,7 @@ impl Mode {
             Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (420.0, 176.0),
+            Mode::Hidden => (190.0, 0.0),
         }
     }
 }
@@ -121,6 +125,8 @@ struct Ilha {
     linger: Option<u64>,
     linger_seq: u64,
     hovered: bool,
+    /// Há janela em tela cheia na área de trabalho ativa.
+    fullscreen: bool,
     /// Cursor entrou e espera `HOVER_DELAY` para abrir (número de série).
     hover_pending: Option<u64>,
     hover_seq: u64,
@@ -141,6 +147,7 @@ pub enum Message {
     ArtLoaded(PathBuf, Option<image::Handle>),
     Position(Option<Duration>),
     BatteryChanged(Battery),
+    Fullscreen(bool),
     VolumeChanged(Volume),
     EventExpired(u64),
     MediaLingerExpired(u64),
@@ -160,7 +167,14 @@ impl Ilha {
     }
 
     fn mode(&self) -> Mode {
-        if self.hovered {
+        if self.fullscreen {
+            // Em tela cheia só avisos (volume, saída de áudio...) aparecem.
+            if self.event.is_some() {
+                Mode::Event
+            } else {
+                Mode::Hidden
+            }
+        } else if self.hovered {
             Mode::Expanded
         } else {
             self.resting_mode()
@@ -176,7 +190,12 @@ impl Ilha {
         self.shown = mode;
         self.anim.set_target(mode.size());
         self.anim.restart_fade();
-        set_input_zone(self.surface, Some(vec![island_rect(mode.size())]))
+        // Escondida, não recebe mouse nenhum (lista vazia = sem região de input).
+        let zone = match mode {
+            Mode::Hidden => vec![],
+            _ => vec![island_rect(mode.size())],
+        };
+        set_input_zone(self.surface, Some(zone))
     }
 
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
@@ -297,6 +316,7 @@ impl Ilha {
             },
             Mode::Media => self.view_media(),
             Mode::Compact => self.view_compact(),
+            Mode::Hidden => widget::Space::new().into(),
         }
     }
 
@@ -511,6 +531,9 @@ impl Ilha {
     fn content_alpha(&self) -> f32 {
         let (w, h) = self.anim.size();
         let (tw, th) = self.shown.size();
+        if th <= 0.0 {
+            return 0.0;
+        }
         let coverage = (w / tw).min(h / th);
         self.anim.fade.min(smoothstep(0.85, 1.0, coverage))
     }
@@ -662,6 +685,7 @@ impl Application for Ilha {
             event: None,
             event_seq: 0,
             hover_pending: None,
+            fullscreen: false,
             hover_seq: 0,
             latest_media: None,
             linger: None,
@@ -769,6 +793,14 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
+            Message::Fullscreen(fullscreen) => {
+                self.fullscreen = fullscreen;
+                if fullscreen {
+                    self.hover_pending = None;
+                    self.hovered = false;
+                }
+                Task::none()
+            }
             Message::VolumeChanged(v) => self.on_volume(v),
             Message::EventExpired(seq) => {
                 if self.event.as_ref().is_some_and(|(_, s)| *s == seq) {
@@ -842,6 +874,7 @@ impl Application for Ilha {
             Subscription::run(media::watch).map(Message::MediaChanged),
             Subscription::run(battery::watch).map(Message::BatteryChanged),
             Subscription::run(volume::watch).map(Message::VolumeChanged),
+            Subscription::run(fullscreen::watch).map(Message::Fullscreen),
             // A região de input da superfície é exatamente a ilha, então
             // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
             // do iced não detecta a saída quando o cursor deixa a superfície.)

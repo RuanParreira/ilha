@@ -15,6 +15,7 @@
 - [x] Tolerância de 4 s antes de sair do modo mídia (sem piscar em seek)
 - [x] Atraso de 150 ms no hover
 - [x] Aviso de volume e de troca de saída de áudio
+- [x] Recolhe em tela cheia (avisos ainda aparecem por cima)
 
 ## Próximas features
 
@@ -33,7 +34,6 @@
 - [ ] Clique no relógio abre calendário (o painel perdeu o do applet de tempo)
 
 ### Comportamento
-- [ ] Esconder/encolher em tela cheia (hoje fica por cima por estar em `Overlay`)
 - [ ] Suporte a múltiplos monitores (hoje `IcedOutput::Active`)
 
 ### Configuração

@@ -103,7 +103,8 @@ impl IslandAnim {
     /// em meio pixel (era isso que fazia o texto tremer).
     pub fn size(&self) -> (f32, f32) {
         let w = (self.w.value / 2.0).round() * 2.0;
-        (w.max(2.0), self.h.value.round().max(1.0))
+        // Altura pode chegar a 0 (modo escondido); a mola pode passar do alvo.
+        (w.max(2.0), self.h.value.round().max(0.0))
     }
 }
 

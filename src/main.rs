@@ -1,6 +1,7 @@
 mod anim;
 mod app;
 mod battery;
+mod fullscreen;
 mod media;
 mod shape;
 mod volume;

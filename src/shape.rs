@@ -29,6 +29,9 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
         let (w, h) = (self.width, self.height);
+        if h < 1.0 {
+            return vec![];
+        }
         let x0 = ((bounds.width - w) / 2.0).round();
         let x1 = x0 + w;
         let r = (h / 2.0).min(CORNER);

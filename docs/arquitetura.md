@@ -21,6 +21,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/shape.rs` | `canvas::Program` que desenha a silhueta: topo reto, "orelhas" côncavas, cantos de baixo arredondados |
 | `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
+| `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
 
@@ -34,8 +35,9 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
 | `Expanded` | cursor sobre a ilha | 420×176 |
+| `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
-Prioridade: `hovered` > evento > mídia tocando > compacto (`mode()` / `resting_mode()`).
+Prioridade: tela cheia (só evento ou `Hidden`) > `hovered` > evento > mídia tocando > compacto (`mode()` / `resting_mode()`).
 
 ## Fluxo de uma mudança
 
