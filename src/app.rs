@@ -309,7 +309,7 @@ impl Ilha {
             return self.view_compact();
         };
         let art: Element<'_, Message> = match &self.art {
-            Some((_, handle)) => album_art(handle, 20.0, 5.0),
+            Some((_, handle)) => album_art(handle, 20.0, 5.0, self.content_alpha()),
             None => icon::from_name("audio-x-generic-symbolic").size(14).into(),
         };
         widget::row::with_children(vec![
@@ -439,20 +439,21 @@ impl Ilha {
             .into();
         };
 
+        let alpha = self.content_alpha();
         let play_icon = if media.playing {
             "media-playback-pause-symbolic"
         } else {
             "media-playback-start-symbolic"
         };
         let controls = widget::row::with_children(vec![
-            media_button("media-skip-backward-symbolic", Command::Previous),
-            media_button(play_icon, Command::PlayPause),
-            media_button("media-skip-forward-symbolic", Command::Next),
+            media_button("media-skip-backward-symbolic", Command::Previous, alpha),
+            media_button(play_icon, Command::PlayPause, alpha),
+            media_button("media-skip-forward-symbolic", Command::Next, alpha),
         ])
         .spacing(4);
 
         let art: Element<'_, Message> = match &self.art {
-            Some((_, handle)) => album_art(handle, ART_SIZE, 10.0),
+            Some((_, handle)) => album_art(handle, ART_SIZE, 10.0, self.content_alpha()),
             None => container(icon::from_name("audio-x-generic-symbolic").size(28))
                 .width(Length::Fixed(ART_SIZE))
                 .height(Length::Fixed(ART_SIZE))
@@ -525,8 +526,16 @@ fn island_rect((w, h): (f32, f32)) -> Rectangle {
     }
 }
 
-fn album_art(handle: &image::Handle, size: f32, radius: f32) -> Element<'static, Message> {
+/// Imagens e botões não herdam a cor do container, então recebem a opacidade
+/// do conteúdo explicitamente (senão surgem antes do fundo chegar).
+fn album_art(
+    handle: &image::Handle,
+    size: f32,
+    radius: f32,
+    alpha: f32,
+) -> Element<'static, Message> {
     widget::image(handle.clone())
+        .opacity(alpha)
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .border_radius(radius)
@@ -580,10 +589,28 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
-fn media_button(icon_name: &'static str, cmd: Command) -> Element<'static, Message> {
+fn media_button(icon_name: &'static str, cmd: Command, alpha: f32) -> Element<'static, Message> {
     button::icon(icon::from_name(icon_name).size(20).symbolic(true))
         .on_press(Message::MediaCommand(cmd))
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| media_button_style(alpha, false)),
+            disabled: Box::new(move |_| media_button_style(alpha, false)),
+            hovered: Box::new(move |_, _| media_button_style(alpha, true)),
+            pressed: Box::new(move |_, _| media_button_style(alpha, true)),
+        })
         .into()
+}
+
+fn media_button_style(alpha: f32, highlighted: bool) -> button::Style {
+    button::Style {
+        icon_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into()),
+        border_radius: 16.0.into(),
+        ..Default::default()
+    }
 }
 
 fn date_pt_br(date: &DateTime<Local>) -> String {
