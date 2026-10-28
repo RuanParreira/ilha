@@ -1,0 +1,68 @@
+# Arquitetura
+
+## Visão geral
+
+Um processo libcosmic **sem janela principal** (`no_main_window(true)`) que cria uma única layer surface no `init`:
+
+- camada `Overlay` (acima do painel do COSMIC, que usa `Top`; também fica sobre tela cheia);
+- ancorada em `TOP`, margem 0, `exclusive_zone: -1` (ignora a zona do painel para ficar por cima dele);
+- tamanho fixo `SURFACE_W`×`SURFACE_H`, fundo transparente;
+- `KeyboardInteractivity::None`;
+- região de input = retângulo da ilha (o resto da superfície deixa o clique passar).
+
+Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para satisfazer o trait.
+
+## Módulos
+
+| Arquivo | Papel |
+|---|---|
+| `src/app.rs` | `Application` (estado, `update`, `view_window`, subscriptions), modos, avisos, relógio |
+| `src/anim.rs` | `Spring` (mola semi-implícita, subpassos de 1/240 s) e `IslandAnim` (largura, altura, fade) |
+| `src/shape.rs` | `canvas::Program` que desenha a silhueta: topo reto, "orelhas" côncavas, cantos de baixo arredondados |
+| `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
+| `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
+| `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
+
+## Modos
+
+`Mode` define o que é mostrado e o tamanho-alvo (`Mode::size`):
+
+| Modo | Quando | Tamanho |
+|---|---|---|
+| `Compact` | padrão | 190×32 (altura do painel) |
+| `Media` | algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
+| `Event` | aviso transitório (bateria) por `EVENT_DURATION` | 260×32 |
+| `Expanded` | cursor sobre a ilha | 420×176 |
+
+Prioridade: `hovered` > evento > mídia tocando > compacto (`mode()` / `resting_mode()`).
+
+## Fluxo de uma mudança
+
+1. Subscription emite mensagem (`MediaChanged`, `BatteryChanged`, `MinuteTick`, `Hover`, `Frame`).
+2. `update` altera o estado e sempre chama `retarget()`.
+3. `retarget()`: se o modo mudou, atualiza `shown`, define o alvo das molas, reinicia o fade e envia `set_input_zone` com o novo retângulo.
+4. Enquanto `anim.running()`, a subscription `window::frames()` fica ativa e cada `Frame` avança a animação. Parada, não há redraw.
+
+## Renderização (`view_window`)
+
+`Stack` de duas camadas, ambas `Fill`:
+
+1. `canvas(IslandShape { w, h })` com o tamanho animado (largura arredondada para par).
+2. Conteúdo do modo `shown` num container de tamanho **final** (`Mode::size`), centralizado no topo. Cor do texto/ícones = branco com alpha = `min(fade, smoothstep(0.85, 1.0, cobertura))`, onde cobertura = quanto o fundo já cobre o tamanho final. Assim o conteúdo não aparece fora do fundo durante a expansão.
+
+## Animação
+
+Mola com rigidez 320 e amortecimento 28 (razão ≈ 0.78: leve overshoot). `SURFACE_W/H` têm folga para o overshoot e para as orelhas (`EAR` = 10 px de cada lado). Ajustes finos: `STIFFNESS`, `DAMPING`, `FADE_SECS` em `anim.rs`; `EAR`, `CORNER` em `shape.rs`.
+
+## Integração com o sistema
+
+- **MPRIS**: match rule em `PropertiesChanged` no path `/org/mpris/MediaPlayer2` + `NameOwnerChanged` filtrado por `org.mpris.MediaPlayer2.*`, debounce de 60 ms, fallback a cada 10 s. Escolhe o primeiro player `Playing`, senão o primeiro `Paused`. Proxies com `CacheProperties::No`.
+- **Capa**: `mpris:artUrl` só se for `file://` e o arquivo existir. Ao mudar o caminho, `load_art` decodifica em `spawn_blocking`, recorta o centro em quadrado e reduz para 112 px (`ART_PIXELS`); resultado chega em `ArtLoaded` e é descartado se a faixa já mudou. `org.mpris.MediaPlayer2.playerctld` é ignorado (só espelha outro player).
+- **Progresso**: `mpris:length` vem no metadata; `Position` é consultada a cada 1 s apenas com a ilha expandida e mídia com duração.
+- **UPower**: `PropertiesChanged` no `DisplayDevice`, fallback 60 s. Se `IsPresent` for falso (desktop), a stream termina sem emitir nada.
+- **Relógio**: stream que dorme até a virada do minuto.
+- **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
+
+## Segurança / privacidade
+
+Sem rede, sem escrita em disco, sem root. Lê só metadados de mídia e bateria. Único comando enviado: play/pause/próxima/anterior ao clicar.

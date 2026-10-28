@@ -1,0 +1,735 @@
+//! A ilha: superfície layer-shell no topo da tela que muda de forma.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Datelike, Local, Timelike};
+use cosmic::app::{Core, Settings, Task};
+use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::platform_specific::shell::commands::layer_surface::{
+    Anchor, KeyboardInteractivity, Layer, get_layer_surface, set_input_zone,
+};
+use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
+    IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
+};
+use cosmic::iced::widget::progress_bar::{self, ProgressBar};
+use cosmic::iced::widget::{Stack, canvas, image};
+use cosmic::iced::window::Id as SurfaceId;
+use cosmic::iced::{self, Alignment, Border, Color, Length, Rectangle, Subscription, event, mouse};
+use cosmic::widget::{self, button, container, icon, text};
+use cosmic::{Application, Element};
+use futures::SinkExt;
+
+use crate::anim::{IslandAnim, smoothstep};
+use crate::battery::{self, Battery};
+use crate::media::{self, Command, Media};
+use crate::shape::IslandShape;
+
+/// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
+/// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
+/// superfície a cada quadro fazia o conteúdo tremer.
+const SURFACE_W: u32 = 480;
+const SURFACE_H: u32 = 200;
+/// Lado da capa do álbum na ilha expandida.
+const ART_SIZE: f32 = 56.0;
+/// Resolução em que a capa é guardada (2× para telas com escala).
+const ART_PIXELS: u32 = 112;
+/// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
+const EVENT_DURATION: Duration = Duration::from_secs(3);
+/// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
+const MEDIA_LINGER: Duration = Duration::from_secs(4);
+const LOW_BATTERY: u8 = 15;
+const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+
+pub fn run() -> cosmic::iced::Result {
+    cosmic::app::run::<Ilha>(
+        Settings::default()
+            .antialiasing(true)
+            .client_decorations(true)
+            .no_main_window(true)
+            .exit_on_close(false),
+        (),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Compact,
+    Media,
+    Event,
+    Expanded,
+}
+
+impl Mode {
+    fn size(self) -> (f32, f32) {
+        match self {
+            // Fechada, tem a altura do painel (32px) e cobre o relógio dele.
+            Mode::Compact => (190.0, 32.0),
+            Mode::Media => (320.0, 32.0),
+            Mode::Event => (260.0, 32.0),
+            Mode::Expanded => (420.0, 176.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Event {
+    Charging(u8),
+    Unplugged(u8),
+    Full,
+    Low(u8),
+}
+
+struct Ilha {
+    core: Core,
+    surface: SurfaceId,
+    now: DateTime<Local>,
+    media: Option<Media>,
+    battery: Option<Battery>,
+    /// Posição da faixa; só é consultada enquanto a ilha está expandida.
+    position: Option<Duration>,
+    /// Capa já recortada, e o arquivo de onde veio.
+    art: Option<(PathBuf, image::Handle)>,
+    /// Aviso atual e seu número de série (para ignorar expirações antigas).
+    event: Option<(Event, u64)>,
+    event_seq: u64,
+    /// Último estado vindo do MPRIS. `media` é o que está na tela e pode
+    /// ficar "atrasado" durante a tolerância.
+    latest_media: Option<Media>,
+    /// Tolerância ativa (número de série) depois que a mídia parou.
+    linger: Option<u64>,
+    linger_seq: u64,
+    hovered: bool,
+    /// Modo cujo conteúdo está sendo mostrado.
+    shown: Mode,
+    anim: IslandAnim,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    MinuteTick,
+    Frame(Instant),
+    Hover(bool),
+    MediaChanged(Option<Media>),
+    MediaCommand(Command),
+    PositionTick,
+    ArtLoaded(PathBuf, Option<image::Handle>),
+    Position(Option<Duration>),
+    BatteryChanged(Battery),
+    EventExpired(u64),
+    MediaLingerExpired(u64),
+    Noop,
+}
+
+impl Ilha {
+    /// Modo quando o mouse não está sobre a ilha.
+    fn resting_mode(&self) -> Mode {
+        if self.event.is_some() {
+            Mode::Event
+        } else if self.media.as_ref().is_some_and(|m| m.playing) || self.linger.is_some() {
+            Mode::Media
+        } else {
+            Mode::Compact
+        }
+    }
+
+    fn mode(&self) -> Mode {
+        if self.hovered {
+            Mode::Expanded
+        } else {
+            self.resting_mode()
+        }
+    }
+
+    /// Ajusta animação e região de input ao modo atual.
+    fn retarget(&mut self) -> Task<Message> {
+        let mode = self.mode();
+        if mode == self.shown {
+            return Task::none();
+        }
+        self.shown = mode;
+        self.anim.set_target(mode.size());
+        self.anim.restart_fade();
+        set_input_zone(self.surface, Some(vec![island_rect(mode.size())]))
+    }
+
+    /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
+    /// MPRIS): segura o modo mídia por `MEDIA_LINGER` antes de voltar ao
+    /// relógio, para a ilha não piscar.
+    fn on_media(&mut self, media: Option<Media>) -> Task<Message> {
+        self.latest_media = media.clone();
+        let playing = media.as_ref().is_some_and(|m| m.playing);
+        let was_playing = self.media.as_ref().is_some_and(|m| m.playing);
+
+        if playing {
+            self.linger = None;
+            return self.show_media(media);
+        }
+
+        let mut tasks = Vec::new();
+        if was_playing && self.linger.is_none() {
+            self.linger_seq += 1;
+            let seq = self.linger_seq;
+            self.linger = Some(seq);
+            tasks.push(cosmic::task::future(async move {
+                tokio::time::sleep(MEDIA_LINGER).await;
+                Message::MediaLingerExpired(seq)
+            }));
+        }
+
+        // Se o player sumiu durante a tolerância, continua mostrando a
+        // última faixa (pausada) em vez de esvaziar a ilha.
+        let shown = match (media, &self.media) {
+            (None, Some(old)) if self.linger.is_some() => Some(Media {
+                playing: false,
+                ..old.clone()
+            }),
+            (media, _) => media,
+        };
+        tasks.push(self.show_media(shown));
+        Task::batch(tasks)
+    }
+
+    /// Troca a mídia exibida e carrega capa/posição se preciso.
+    fn show_media(&mut self, media: Option<Media>) -> Task<Message> {
+        let same_track = |a: &Media, b: &Media| a.bus_name == b.bus_name && a.title == b.title;
+        if !matches!((&self.media, &media), (Some(a), Some(b)) if same_track(a, b)) {
+            self.position = None;
+        }
+        self.media = media;
+
+        let wanted = self.media.as_ref().and_then(|m| m.art.clone());
+        let loaded = self.art.as_ref().map(|(p, _)| p);
+        let load_art = match wanted {
+            Some(path) if loaded != Some(&path) => cosmic::task::future(load_art(path)),
+            Some(_) => Task::none(),
+            None => {
+                self.art = None;
+                Task::none()
+            }
+        };
+        let position = if self.hovered {
+            self.fetch_position()
+        } else {
+            Task::none()
+        };
+        Task::batch([load_art, position])
+    }
+
+    fn fetch_position(&self) -> Task<Message> {
+        match &self.media {
+            Some(media) if media.length.is_some() => {
+                let bus_name = media.bus_name.clone();
+                cosmic::task::future(
+                    async move { Message::Position(media::position(bus_name).await) },
+                )
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn show_event(&mut self, event: Event) -> Task<Message> {
+        self.event_seq += 1;
+        let seq = self.event_seq;
+        self.event = Some((event, seq));
+        cosmic::task::future(async move {
+            tokio::time::sleep(EVENT_DURATION).await;
+            Message::EventExpired(seq)
+        })
+    }
+
+    fn on_battery(&mut self, new: Battery) -> Task<Message> {
+        let old = self.battery.replace(new);
+        let Some(old) = old else {
+            return Task::none();
+        };
+        let event = if new.charging && !old.charging {
+            Event::Charging(new.percent)
+        } else if !new.charging && !new.full && (old.charging || old.full) {
+            Event::Unplugged(new.percent)
+        } else if new.full && !old.full {
+            Event::Full
+        } else if !new.charging && new.percent <= LOW_BATTERY && old.percent > LOW_BATTERY {
+            Event::Low(new.percent)
+        } else {
+            return Task::none();
+        };
+        self.show_event(event)
+    }
+
+    fn clock(&self) -> String {
+        self.now.format("%H:%M").to_string()
+    }
+
+    fn view_content(&self) -> Element<'_, Message> {
+        match self.shown {
+            Mode::Expanded => self.view_expanded(),
+            Mode::Event => match &self.event {
+                Some((event, _)) => self.view_event(event),
+                None => self.view_compact(),
+            },
+            Mode::Media => self.view_media(),
+            Mode::Compact => self.view_compact(),
+        }
+    }
+
+    fn view_compact(&self) -> Element<'_, Message> {
+        text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
+    }
+
+    fn view_media(&self) -> Element<'_, Message> {
+        let Some(media) = &self.media else {
+            return self.view_compact();
+        };
+        let art: Element<'_, Message> = match &self.art {
+            Some((_, handle)) => album_art(handle, 20.0, 5.0),
+            None => icon::from_name("audio-x-generic-symbolic").size(14).into(),
+        };
+        widget::row::with_children(vec![
+            art,
+            text::body(&media.title)
+                .width(Length::Fill)
+                .ellipsize(ONE_LINE)
+                .into(),
+            text::caption(self.clock()).into(),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn view_event(&self, event: &Event) -> Element<'_, Message> {
+        let (icon_name, label) = match event {
+            Event::Charging(p) => (
+                "battery-good-charging-symbolic",
+                format!("Carregando · {p}%"),
+            ),
+            Event::Unplugged(p) => ("battery-good-symbolic", format!("Na bateria · {p}%")),
+            Event::Full => ("battery-full-charged-symbolic", "Bateria cheia".to_owned()),
+            Event::Low(p) => ("battery-caution-symbolic", format!("Bateria fraca · {p}%")),
+        };
+        widget::row::with_children(vec![
+            icon::from_name(icon_name).size(16).into(),
+            text::body(label).into(),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    fn view_expanded(&self) -> Element<'_, Message> {
+        let mut header = widget::row::with_children(vec![
+            text::title3(self.clock()).into(),
+            text::caption(date_pt_br(&self.now))
+                .width(Length::Fill)
+                .into(),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center);
+
+        if let Some(b) = self.battery {
+            let icon_name = if b.charging {
+                "battery-good-charging-symbolic"
+            } else {
+                "battery-good-symbolic"
+            };
+            header = header.push(icon::from_name(icon_name).size(14));
+            header = header.push(text::caption(format!("{}%", b.percent)));
+        }
+
+        let Some(media) = &self.media else {
+            return widget::column::with_children(vec![
+                header.into(),
+                text::caption("Nada tocando").into(),
+            ])
+            .spacing(16)
+            .padding([14, 4])
+            .into();
+        };
+
+        let play_icon = if media.playing {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-playback-start-symbolic"
+        };
+        let controls = widget::row::with_children(vec![
+            media_button("media-skip-backward-symbolic", Command::Previous),
+            media_button(play_icon, Command::PlayPause),
+            media_button("media-skip-forward-symbolic", Command::Next),
+        ])
+        .spacing(4);
+
+        let art: Element<'_, Message> = match &self.art {
+            Some((_, handle)) => album_art(handle, ART_SIZE, 10.0),
+            None => container(icon::from_name("audio-x-generic-symbolic").size(28))
+                .width(Length::Fixed(ART_SIZE))
+                .height(Length::Fixed(ART_SIZE))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .class(cosmic::theme::Container::custom(|_| container::Style {
+                    background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1).into()),
+                    border: Border {
+                        radius: 10.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }))
+                .into(),
+        };
+
+        let track = widget::row::with_children(vec![
+            art,
+            widget::column::with_children(vec![
+                text::heading(&media.title).ellipsize(ONE_LINE).into(),
+                text::caption(&media.artist).ellipsize(ONE_LINE).into(),
+            ])
+            .width(Length::Fill)
+            .spacing(2)
+            .into(),
+            controls.into(),
+        ])
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        let mut column = widget::column::with_children(vec![header.into(), track.into()])
+            .spacing(12)
+            .padding([14, 4]);
+
+        if let Some(length) = media.length {
+            let position = self.position.unwrap_or_default().min(length);
+            let frac = position.as_secs_f32() / length.as_secs_f32();
+            let alpha = self.content_alpha();
+            let bar = ProgressBar::new(0.0..=1.0, frac)
+                .length(Length::Fill)
+                .girth(4)
+                .class(cosmic::theme::ProgressBar::custom(move |_| {
+                    progress_bar::Style {
+                        background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
+                        bar: Color::from_rgba(1.0, 1.0, 1.0, alpha).into(),
+                        border: Border {
+                            radius: 2.0.into(),
+                            ..Default::default()
+                        },
+                    }
+                }));
+            column = column.push(
+                widget::row::with_children(vec![
+                    text::caption(fmt_duration(position)).into(),
+                    bar.into(),
+                    text::caption(fmt_duration(length)).into(),
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        column.into()
+    }
+
+    /// Opacidade atual do conteúdo: aparece conforme o fundo o cobre e com
+    /// fade ao trocar de modo.
+    fn content_alpha(&self) -> f32 {
+        let (w, h) = self.anim.size();
+        let (tw, th) = self.shown.size();
+        let coverage = (w / tw).min(h / th);
+        self.anim.fade.min(smoothstep(0.85, 1.0, coverage))
+    }
+}
+
+/// Retângulo da ilha em coordenadas da superfície (centralizada, no topo).
+fn island_rect((w, h): (f32, f32)) -> Rectangle {
+    Rectangle {
+        x: (SURFACE_W as f32 - w) / 2.0,
+        y: 0.0,
+        width: w,
+        height: h,
+    }
+}
+
+fn album_art(handle: &image::Handle, size: f32, radius: f32) -> Element<'static, Message> {
+    widget::image(handle.clone())
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .border_radius(radius)
+        .into()
+}
+
+/// Lê a capa, corta o centro em quadrado e reduz para `ART_PIXELS`.
+/// O widget de imagem não recorta com `ContentFit::Cover`: uma miniatura 16:9
+/// (YouTube) vazava para fora da ilha.
+async fn load_art(path: PathBuf) -> Message {
+    let decode_path = path.clone();
+    let handle = tokio::task::spawn_blocking(move || {
+        let img = ::image::ImageReader::open(&decode_path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?;
+        let side = img.width().min(img.height());
+        let square = img
+            .crop_imm(
+                (img.width() - side) / 2,
+                (img.height() - side) / 2,
+                side,
+                side,
+            )
+            .resize_exact(
+                ART_PIXELS,
+                ART_PIXELS,
+                ::image::imageops::FilterType::Triangle,
+            )
+            .into_rgba8();
+        Some(image::Handle::from_rgba(
+            ART_PIXELS,
+            ART_PIXELS,
+            square.into_raw(),
+        ))
+    })
+    .await
+    .ok()
+    .flatten();
+    Message::ArtLoaded(path, handle)
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn media_button(icon_name: &'static str, cmd: Command) -> Element<'static, Message> {
+    button::icon(icon::from_name(icon_name).size(20).symbolic(true))
+        .on_press(Message::MediaCommand(cmd))
+        .into()
+}
+
+fn date_pt_br(date: &DateTime<Local>) -> String {
+    const WEEKDAYS: [&str; 7] = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"];
+    const MONTHS: [&str; 12] = [
+        "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
+    ];
+    format!(
+        "{}, {} {}",
+        WEEKDAYS[date.weekday().num_days_from_monday() as usize],
+        date.day(),
+        MONTHS[date.month0() as usize]
+    )
+}
+
+/// Emite uma vez a cada virada de minuto (em vez de acordar todo segundo).
+fn minute_ticks() -> impl futures::Stream<Item = ()> {
+    cosmic::iced::stream::channel(1, |mut tx: futures::channel::mpsc::Sender<()>| async move {
+        loop {
+            let now = Local::now();
+            let into_minute =
+                Duration::new(u64::from(now.second()), now.nanosecond().min(999_999_999));
+            let wait = Duration::from_secs(60).saturating_sub(into_minute);
+            tokio::time::sleep(wait + Duration::from_millis(5)).await;
+            if tx.send(()).await.is_err() {
+                return;
+            }
+        }
+    })
+}
+
+impl Application for Ilha {
+    type Message = Message;
+    type Executor = cosmic::executor::Default;
+    type Flags = ();
+    const APP_ID: &'static str = "io.github.ruanparreira.Ilha";
+
+    fn init(core: Core, _flags: ()) -> (Self, Task<Message>) {
+        let surface = SurfaceId::unique();
+        let app = Ilha {
+            core,
+            surface,
+            now: Local::now(),
+            media: None,
+            battery: None,
+            position: None,
+            art: None,
+            event: None,
+            event_seq: 0,
+            latest_media: None,
+            linger: None,
+            linger_seq: 0,
+            // Debug: abre já expandida, para validar o layout por screenshot.
+            hovered: std::env::var_os("ILHA_DEBUG_EXPANDED").is_some(),
+            shown: Mode::Compact,
+            anim: IslandAnim::new(Mode::Compact.size()),
+        };
+
+        let task = get_layer_surface(SctkLayerSurfaceSettings {
+            id: surface,
+            // Acima do painel, que também usa a camada Top.
+            layer: Layer::Overlay,
+            keyboard_interactivity: KeyboardInteractivity::None,
+            anchor: Anchor::TOP,
+            namespace: "ilha".into(),
+            // Encostada na borda de cima, sobre o painel do COSMIC.
+            margin: IcedMargin::default(),
+            size: Some((Some(SURFACE_W), Some(SURFACE_H))),
+            // Só a ilha recebe o mouse; o resto da superfície deixa passar.
+            input_zone: Some(vec![island_rect(Mode::Compact.size())]),
+            // Ignora a zona exclusiva do painel para poder ficar sobre ele.
+            exclusive_zone: -1,
+            output: IcedOutput::Active,
+            ..Default::default()
+        });
+
+        (app, task)
+    }
+
+    fn core(&self) -> &Core {
+        &self.core
+    }
+
+    fn core_mut(&mut self) -> &mut Core {
+        &mut self.core
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let task = match message {
+            Message::MinuteTick => {
+                self.now = Local::now();
+                Task::none()
+            }
+            Message::Frame(now) => {
+                self.anim.step(now);
+                Task::none()
+            }
+            Message::Hover(hovered) => {
+                self.hovered = hovered;
+                // Atualiza a barra já na abertura, sem esperar o próximo tick.
+                if hovered {
+                    self.fetch_position()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::MediaChanged(media) => self.on_media(media),
+            Message::MediaLingerExpired(seq) => {
+                if self.linger == Some(seq) {
+                    self.linger = None;
+                    self.show_media(self.latest_media.clone())
+                } else {
+                    Task::none()
+                }
+            }
+            Message::ArtLoaded(path, handle) => {
+                // Ignora resultado atrasado de uma faixa que já mudou.
+                if self.media.as_ref().and_then(|m| m.art.as_ref()) == Some(&path) {
+                    self.art = handle.map(|h| (path, h));
+                }
+                Task::none()
+            }
+            Message::PositionTick => self.fetch_position(),
+            Message::Position(position) => {
+                self.position = position;
+                Task::none()
+            }
+            Message::MediaCommand(cmd) => match &self.media {
+                Some(media) => {
+                    let bus_name = media.bus_name.clone();
+                    cosmic::task::future(async move {
+                        media::send(bus_name, cmd).await;
+                        Message::Noop
+                    })
+                }
+                None => Task::none(),
+            },
+            Message::BatteryChanged(b) => self.on_battery(b),
+            Message::EventExpired(seq) => {
+                if self.event.as_ref().is_some_and(|(_, s)| *s == seq) {
+                    self.event = None;
+                }
+                Task::none()
+            }
+            Message::Noop => Task::none(),
+        };
+        Task::batch([task, self.retarget()])
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        // Sem janela principal; tudo acontece em `view_window`.
+        widget::Space::new().into()
+    }
+
+    fn view_window(&self, id: SurfaceId) -> Element<'_, Message> {
+        if id != self.surface {
+            return widget::Space::new().into();
+        }
+
+        let (w, h) = self.anim.size();
+        let (tw, th) = self.shown.size();
+        let alpha = self.content_alpha();
+
+        let background = canvas(IslandShape {
+            width: w,
+            height: h,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        // Layout sempre no tamanho final do modo: o texto não se reorganiza
+        // enquanto o fundo anima.
+        let fg = Color {
+            a: alpha,
+            ..Color::WHITE
+        };
+        let content = container(self.view_content())
+            .width(Length::Fixed(tw))
+            .height(Length::Fixed(th))
+            .padding([0, 16])
+            .align_x(Alignment::Center)
+            .align_y(Alignment::Center)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    text_color: Some(fg),
+                    icon_color: Some(fg),
+                    ..Default::default()
+                }
+            }));
+
+        let layers = Stack::with_children(vec![
+            background.into(),
+            container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        layers.into()
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            Subscription::run(minute_ticks).map(|()| Message::MinuteTick),
+            Subscription::run(media::watch).map(Message::MediaChanged),
+            Subscription::run(battery::watch).map(Message::BatteryChanged),
+            // A região de input da superfície é exatamente a ilha, então
+            // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
+            // do iced não detecta a saída quando o cursor deixa a superfície.)
+            event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
+                iced::Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
+                _ => None,
+            }),
+        ];
+        // `Position` não emite sinal: consulta só enquanto a barra está visível.
+        if self.hovered && self.media.as_ref().is_some_and(|m| m.length.is_some()) {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PositionTick));
+        }
+        if self.anim.running() {
+            subs.push(iced::window::frames().map(|(_, now)| Message::Frame(now)));
+        }
+        Subscription::batch(subs)
+    }
+}

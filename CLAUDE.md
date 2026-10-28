@@ -1,0 +1,39 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+Ilha: dynamic island para o COSMIC desktop (Pop!_OS 24.04, Wayland). Rust + libcosmic, desenhada como layer-shell surface. Projeto pessoal, local. Código, comentários e textos da UI em português.
+
+## Comandos
+
+```sh
+cargo build --release                       # build
+cargo clippy && cargo fmt                   # lint/format (manter clippy sem warnings)
+./target/release/ilha                       # rodar à mão (pare o serviço antes: systemctl --user stop ilha)
+RUST_LOG=warn,ilha=debug ./target/release/ilha   # com logs de debug
+
+# Instalar a versão que sobe no login (serviço systemd de usuário)
+cargo install --path . --locked && systemctl --user restart ilha
+journalctl --user -u ilha -f                # logs do serviço
+```
+
+Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já expandida (sair/entrar com o cursor desfaz).
+
+Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontconfig-dev libfreetype-dev cmake`.
+
+## Armadilhas (não reintroduzir)
+
+- **Superfície tem tamanho fixo** (`SURFACE_W`×`SURFACE_H`); a ilha é desenhada dentro. Redimensionar a layer surface por quadro fazia o texto tremer.
+- **Conteúdo é montado no tamanho final do modo** (`Mode::size`) numa camada do `Stack` separada do fundo animado. Não colocar conteúdo dentro de container com o tamanho animado (re-layout/ellipsis por quadro = tremor).
+- **Largura animada arredondada para par** (`IslandAnim::size`), para o centro não cair em meio pixel.
+- **Hover vem de `CursorEntered`/`CursorLeft` da superfície**, não de `mouse_area`: o `mouse_area` do iced ignora a saída do cursor da superfície e a ilha ficava aberta. Funciona porque a região de input (`set_input_zone`) é exatamente o retângulo da ilha; ao mudar `Mode::size`, a zona de input acompanha em `retarget()`.
+- D-Bus é orientado a sinais (PropertiesChanged/NameOwnerChanged) com poll lento de fallback. Não voltar a polling rápido; em repouso o processo deve ficar em ~0% CPU.
+- **Capa do álbum é recortada em quadrado no código** (`load_art`, `spawn_blocking`): o widget de imagem não recorta com `ContentFit::Cover` e miniaturas 16:9 vazavam da ilha. Só `file://`; URLs `http(s)` são ignoradas de propósito (a ilha não acessa a rede).
+- `Position` do MPRIS não emite sinal: é consultada a cada 1 s **só enquanto expandida** com mídia.
+- libcosmic está fixado num `rev` no `Cargo.toml`; APIs de layer-shell vêm de `cosmic::iced::platform_specific`. Ao atualizar o rev, conferir `get_layer_surface`, `set_input_zone`, `SctkLayerSurfaceSettings`.
+
+## Docs
+
+- `docs/arquitetura.md`: módulos, fluxo de mensagens, modos, animação, integração com o sistema.
+- `docs/roadmap.md`: features futuras e ideias.
+- `docs/referencias.md`: projetos estudados e por que não foram usados como base.

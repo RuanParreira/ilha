@@ -1,0 +1,245 @@
+//! Players de mídia via MPRIS (D-Bus de sessão).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use futures::channel::mpsc::Sender;
+use futures::stream::BoxStream;
+use futures::{FutureExt, SinkExt, StreamExt};
+use zbus::fdo::DBusProxy;
+use zbus::proxy::CacheProperties;
+use zbus::zvariant::OwnedValue;
+use zbus::{Connection, MatchRule, MessageStream};
+
+const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
+/// O playerctld só espelha outro player; mostrá-lo duplicaria o real.
+const IGNORED_PLAYERS: &[&str] = &["org.mpris.MediaPlayer2.playerctld"];
+const DEBOUNCE: Duration = Duration::from_millis(60);
+const FALLBACK_POLL: Duration = Duration::from_secs(10);
+
+#[zbus::proxy(
+    interface = "org.mpris.MediaPlayer2.Player",
+    default_path = "/org/mpris/MediaPlayer2"
+)]
+trait Player {
+    fn play_pause(&self) -> zbus::Result<()>;
+    fn next(&self) -> zbus::Result<()>;
+    fn previous(&self) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn playback_status(&self) -> zbus::Result<String>;
+
+    #[zbus(property)]
+    fn metadata(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+
+    /// Microssegundos. Não emite `PropertiesChanged`; precisa ser consultado.
+    #[zbus(property)]
+    fn position(&self) -> zbus::Result<i64>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Media {
+    /// Nome no barramento, ex. `org.mpris.MediaPlayer2.spotify`.
+    pub bus_name: String,
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    /// Capa do álbum, só quando é arquivo local (`file://`). URLs `http(s)`
+    /// são ignoradas: a ilha não acessa a rede.
+    pub art: Option<PathBuf>,
+    pub length: Option<Duration>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Command {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+/// Stream que emite o player ativo sempre que ele muda.
+///
+/// Reavalia só quando um player emite `PropertiesChanged` ou aparece/some do
+/// barramento; um poll lento cobre players que não emitem sinais.
+pub fn watch() -> impl futures::Stream<Item = Option<Media>> {
+    cosmic::iced::stream::channel(8, |mut tx: Sender<Option<Media>>| async move {
+        let conn = match Connection::session().await {
+            Ok(c) => c,
+            Err(err) => {
+                tracing::error!(?err, "sem D-Bus de sessão; mídia desativada");
+                return;
+            }
+        };
+
+        let mut signals = signals(&conn).await.unwrap_or_else(|err| {
+            tracing::warn!(?err, "sem sinais MPRIS; usando só poll");
+            futures::stream::pending().boxed()
+        });
+
+        let mut last: Option<Media> = None;
+        loop {
+            let current = active_player(&conn).await.unwrap_or_else(|err| {
+                tracing::debug!(?err, "falha ao ler MPRIS");
+                None
+            });
+            if current != last {
+                if tx.send(current.clone()).await.is_err() {
+                    return;
+                }
+                last = current;
+            }
+
+            tokio::select! {
+                Some(()) = signals.next() => {
+                    // Players costumam mandar vários sinais seguidos.
+                    tokio::time::sleep(DEBOUNCE).await;
+                    while let Some(Some(())) = signals.next().now_or_never() {}
+                }
+                () = tokio::time::sleep(FALLBACK_POLL) => {}
+            }
+        }
+    })
+}
+
+async fn signals(conn: &Connection) -> zbus::Result<BoxStream<'static, ()>> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("org.freedesktop.DBus.Properties")?
+        .member("PropertiesChanged")?
+        .path("/org/mpris/MediaPlayer2")?
+        .build();
+    let props = MessageStream::for_match_rule(rule, conn, None).await?;
+
+    let owners = DBusProxy::new(conn)
+        .await?
+        .receive_name_owner_changed()
+        .await?
+        .filter(|signal| {
+            let is_mpris = signal
+                .args()
+                .is_ok_and(|args| args.name().starts_with(MPRIS_PREFIX));
+            futures::future::ready(is_mpris)
+        });
+
+    Ok(futures::stream::select(props.map(|_| ()), owners.map(|_| ())).boxed())
+}
+
+pub async fn send(bus_name: String, cmd: Command) {
+    let result = async {
+        let conn = Connection::session().await?;
+        let player = player_proxy(&conn, &bus_name).await?;
+        match cmd {
+            Command::PlayPause => player.play_pause().await,
+            Command::Next => player.next().await,
+            Command::Previous => player.previous().await,
+        }
+    }
+    .await;
+
+    if let Err(err) = result {
+        tracing::warn!(?err, %bus_name, ?cmd, "comando MPRIS falhou");
+    }
+}
+
+/// Posição atual da faixa, ou `None` se o player não informar.
+pub async fn position(bus_name: String) -> Option<Duration> {
+    let conn = Connection::session().await.ok()?;
+    let player = player_proxy(&conn, &bus_name).await.ok()?;
+    let micros = player.position().await.ok()?;
+    u64::try_from(micros).ok().map(Duration::from_micros)
+}
+
+async fn player_proxy<'a>(conn: &Connection, bus_name: &'a str) -> zbus::Result<PlayerProxy<'a>> {
+    PlayerProxy::builder(conn)
+        .destination(bus_name)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .await
+}
+
+/// Escolhe o player tocando; senão, o primeiro pausado.
+async fn active_player(conn: &Connection) -> zbus::Result<Option<Media>> {
+    let dbus = DBusProxy::new(conn).await?;
+    let mut paused = None;
+
+    for name in dbus.list_names().await? {
+        let name = name.as_str();
+        if !name.starts_with(MPRIS_PREFIX) || IGNORED_PLAYERS.contains(&name) {
+            continue;
+        }
+        let Ok(player) = player_proxy(conn, name).await else {
+            continue;
+        };
+        let Ok(status) = player.playback_status().await else {
+            continue;
+        };
+        if status == "Stopped" {
+            continue;
+        }
+
+        let metadata = player.metadata().await.unwrap_or_default();
+        let media = Media {
+            bus_name: name.to_owned(),
+            title: string_field(&metadata, "xesam:title").unwrap_or_default(),
+            artist: artist_field(&metadata).unwrap_or_default(),
+            playing: status == "Playing",
+            art: art_field(&metadata),
+            length: length_field(&metadata),
+        };
+
+        if media.playing {
+            return Ok(Some(media));
+        }
+        paused.get_or_insert(media);
+    }
+
+    Ok(paused)
+}
+
+fn string_field(metadata: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    let value = metadata.get(key)?.try_clone().ok()?;
+    String::try_from(value).ok().filter(|s| !s.is_empty())
+}
+
+fn artist_field(metadata: &HashMap<String, OwnedValue>) -> Option<String> {
+    let value = metadata.get("xesam:artist")?.try_clone().ok()?;
+    let artists = Vec::<String>::try_from(value).ok()?;
+    Some(artists.join(", ")).filter(|s| !s.is_empty())
+}
+
+fn art_field(metadata: &HashMap<String, OwnedValue>) -> Option<PathBuf> {
+    let url = string_field(metadata, "mpris:artUrl")?;
+    let path = PathBuf::from(percent_decode(url.strip_prefix("file://")?));
+    path.is_file().then_some(path)
+}
+
+/// `mpris:length` em microssegundos; players usam `x` (i64) ou `t` (u64).
+fn length_field(metadata: &HashMap<String, OwnedValue>) -> Option<Duration> {
+    let value = metadata.get("mpris:length")?;
+    let micros = i64::try_from(value.try_clone().ok()?)
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .or_else(|| u64::try_from(value.try_clone().ok()?).ok())?;
+    (micros > 0).then(|| Duration::from_micros(micros))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = s
+                .get(i + 1..i + 3)
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
