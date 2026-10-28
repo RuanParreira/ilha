@@ -113,6 +113,17 @@ impl Mode {
     }
 }
 
+/// Como o slider do player muda o volume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VolumeControl {
+    /// Testando se o player obedece ao volume pelo MPRIS.
+    Probing,
+    /// O próprio player (VLC, Spotify...).
+    Player,
+    /// O fluxo de áudio do app no mixer (Chrome ignora o MPRIS).
+    Stream,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Page {
     Player,
@@ -157,6 +168,10 @@ struct Ilha {
     volume_drag: Option<u8>,
     /// Volume do app que está tocando (fluxos dele no mixer), se achado.
     app_volume: Option<AppVolume>,
+    /// Volume do próprio player (MPRIS), quando ele obedece.
+    player_volume: Option<u8>,
+    /// Para qual player (nome no barramento) e como o volume é controlado.
+    volume_control: Option<(String, VolumeControl)>,
     /// Posição (fração) enquanto a linha do tempo é arrastada.
     seek_drag: Option<f32>,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
@@ -207,6 +222,9 @@ pub enum Message {
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
     AppVolume(Option<AppVolume>),
+    PlayerVolume(Option<u8>),
+    /// Resultado do teste: o player obedeceu ao volume pelo MPRIS?
+    VolumeProbed(String, Option<bool>, u8),
     /// Arrastando a linha do tempo (fração 0–1).
     Seek(f32),
     SeekReleased,
@@ -370,14 +388,44 @@ impl Ilha {
 
     /// Posição da faixa e volume do app que toca (só com a ilha aberta).
     fn refresh_player(&self) -> Task<Message> {
-        let app_volume =
-            match self.media.as_ref().and_then(|m| m.pid) {
+        let Some(media) = &self.media else {
+            return Task::none();
+        };
+        let volume = match self.volume_control_for(&media.bus_name) {
+            // O player controla o próprio volume: mostra o dele.
+            Some(VolumeControl::Player) => {
+                let bus_name = media.bus_name.clone();
+                cosmic::task::future(
+                    async move { Message::PlayerVolume(media::volume(bus_name).await) },
+                )
+            }
+            _ => match media.pid {
                 Some(pid) => cosmic::task::future(async move {
                     Message::AppVolume(volume::app_volume(pid).await)
                 }),
                 None => Task::none(),
-            };
-        Task::batch([self.fetch_position(), app_volume])
+            },
+        };
+        Task::batch([self.fetch_position(), volume])
+    }
+
+    /// Como o volume do player `bus_name` é controlado, se já se sabe.
+    fn volume_control_for(&self, bus_name: &str) -> Option<VolumeControl> {
+        self.volume_control
+            .as_ref()
+            .filter(|(bus, _)| bus == bus_name)
+            .map(|(_, control)| *control)
+    }
+
+    /// Aplica `percent` pelo fluxo de áudio do app ou, sem ele, no geral.
+    fn set_stream_volume(&mut self, percent: u8) {
+        match &mut self.app_volume {
+            Some(app) => {
+                volume::set_app(&app.streams, percent);
+                app.percent = percent;
+            }
+            None => volume::set(percent),
+        }
     }
 
     fn fetch_position(&self) -> Task<Message> {
@@ -964,9 +1012,15 @@ impl Ilha {
         // Linha de baixo: volume (largura da capa) e, no canto direito, a
         // saída de áudio com o nome, que abre a lista para trocar.
         if let Some(volume) = &self.volume {
-            let (percent, muted) = match &self.app_volume {
-                Some(app) => (app.percent, false),
-                None => (volume.percent, volume.muted),
+            let player_controls = self
+                .media
+                .as_ref()
+                .and_then(|m| self.volume_control_for(&m.bus_name))
+                == Some(VolumeControl::Player);
+            let (percent, muted) = match (&self.app_volume, self.player_volume) {
+                (_, Some(p)) if player_controls => (p, false),
+                (Some(app), _) => (app.percent, false),
+                _ => (volume.percent, volume.muted),
             };
             let percent = self.volume_drag.unwrap_or(percent);
             let inline_volume = widget::row::with_children(vec![
@@ -1590,6 +1644,8 @@ impl Application for Ilha {
             volume: None,
             volume_drag: None,
             app_volume: None,
+            player_volume: None,
+            volume_control: None,
             seek_drag: None,
             position: None,
             art: None,
@@ -1720,18 +1776,69 @@ impl Application for Ilha {
             },
             Message::BatteryChanged(b) => self.on_battery(b),
             Message::SetVolume(percent) => {
-                if self.volume_drag != Some(percent) {
-                    self.volume_drag = Some(percent);
-                    // Com o áudio do player achado no mixer, muda só ele;
-                    // senão, o volume geral.
-                    match &mut self.app_volume {
-                        Some(app) => {
-                            volume::set_app(&app.streams, percent);
-                            app.percent = percent;
-                        }
-                        None => volume::set(percent),
-                    }
+                if self.volume_drag == Some(percent) {
+                    return Task::none();
                 }
+                self.volume_drag = Some(percent);
+                let Some(bus_name) = self.media.as_ref().map(|m| m.bus_name.clone()) else {
+                    volume::set(percent);
+                    return Task::none();
+                };
+                match self.volume_control_for(&bus_name) {
+                    Some(VolumeControl::Player) => {
+                        self.player_volume = Some(percent);
+                        cosmic::task::future(async move {
+                            media::set_volume(bus_name, percent).await;
+                            Message::Noop
+                        })
+                    }
+                    Some(VolumeControl::Stream) => {
+                        self.set_stream_volume(percent);
+                        Task::none()
+                    }
+                    // Primeira vez com este player: tenta o volume dele e vê
+                    // se obedeceu. Enquanto testa, guarda só o valor do slider.
+                    None => {
+                        self.volume_control = Some((bus_name.clone(), VolumeControl::Probing));
+                        cosmic::task::future(async move {
+                            let obeyed = media::probe_volume(bus_name.clone(), percent).await;
+                            Message::VolumeProbed(bus_name, obeyed, percent)
+                        })
+                    }
+                    Some(VolumeControl::Probing) => Task::none(),
+                }
+            }
+            Message::VolumeProbed(bus_name, obeyed, probed) => {
+                let control = match obeyed {
+                    Some(true) => VolumeControl::Player,
+                    Some(false) => VolumeControl::Stream,
+                    // Inconclusivo: aplica pelo fluxo e testa de novo depois.
+                    None => {
+                        self.volume_control = None;
+                        self.set_stream_volume(self.volume_drag.unwrap_or(probed));
+                        return Task::none();
+                    }
+                };
+                tracing::debug!(%bus_name, ?control, "volume do player");
+                self.volume_control = Some((bus_name.clone(), control));
+                // Aplica o valor mais recente do slider (ou o testado).
+                let latest = self.volume_drag.unwrap_or(probed);
+                match control {
+                    VolumeControl::Player => {
+                        self.player_volume = Some(latest);
+                        if latest != probed {
+                            return cosmic::task::future(async move {
+                                media::set_volume(bus_name, latest).await;
+                                Message::Noop
+                            });
+                        }
+                    }
+                    _ => self.set_stream_volume(latest),
+                }
+                Task::none()
+            }
+            Message::PlayerVolume(percent) => {
+                self.player_volume = percent;
                 Task::none()
             }
             Message::AppVolume(app) => {
