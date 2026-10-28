@@ -1,3 +1,4 @@
+mod alsa;
 mod anim;
 mod app;
 mod battery;

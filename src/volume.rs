@@ -27,6 +27,8 @@ pub struct Volume {
     pub outputs: Vec<Output>,
     /// Apps tocando som agora, para o mixer.
     pub apps: Vec<AppStream>,
+    /// Placa ALSA da saída (`alsa.card`), para os ajustes de hardware.
+    pub alsa_card: Option<u32>,
 }
 
 /// Um app no mixer: seus fluxos de áudio somados.
@@ -178,6 +180,10 @@ fn parse_sink(listing: &str, name: &str) -> Option<Volume> {
         muted: get("Mute:") == Some("yes"),
         outputs,
         apps: Vec::new(),
+        alsa_card: block.lines().find_map(|l| {
+            let (k, v) = l.trim().split_once(" = ")?;
+            (k == "alsa.card").then(|| v.trim_matches('"').parse().ok())?
+        }),
     })
 }
 

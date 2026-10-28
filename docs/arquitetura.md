@@ -25,6 +25,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/calendar.rs` | Grade do mês (6 semanas, domingo primeiro) e nomes em pt-BR; tem testes |
 | `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
+| `src/alsa.rs` | Controles de hardware da placa (o mesmo do `alsamixer`) via `amixer -c N scontents`/`sset`; tem testes |
 | `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
 
@@ -41,6 +42,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Calendar` | ilha aberta sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
 | `Mixer` | volume geral + uma barra vertical por app tocando som (até 4), mudo, seletor de saída | 544×326 |
+| `Hardware` | ajustes da placa da saída atual (botão ⚙ no mixer): E/D de cada controle e "Igualar E/D" | 544×266 |
 | `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
 
@@ -89,9 +91,10 @@ Duas molas (`Motion` em `anim.rs`):
 - **Claude Code**: leitura inicial (em `spawn_blocking`) só de arquivos modificados nos últimos 8 dias; depois inotify recursivo em `~/.claude/projects`, debounce de 300 ms, lê do último offset (guarda linha incompleta; arquivo menor que o offset = recomeça). Filtro barato por substring (`"usage"`/`"cwd"`) antes do JSON. "Trabalhando" = escrita ao vivo nos últimos 20 s (a stream acorda sozinha para virar "parado"). Os logs não têm a % do limite do plano. Na ilha fechada, ✳ laranja enquanto ativo.
 - **Volume do player**: na primeira mudança do slider com um player, testa a propriedade `Volume` do MPRIS (`probe_volume`: escreve e lê de volta após 150 ms; inconclusivo se o valor pedido já era o atual). Obedeceu (VLC, Spotify) → usa sempre o volume do player. Ignorou (Chrome aceita e ignora) → usa o fluxo de áudio do app: PID do dono do nome MPRIS (`GetConnectionUnixProcessID`) → fluxos em `pactl list sink-inputs` com o mesmo `application.process.id` ou o mesmo `application.process.binary` que `/proc/<pid>/exe` (o Chrome toca áudio num processo filho) → `pactl set-sink-input-volume`. Atualizado ao abrir e a cada 1 s aberta. Sem fluxo achado, o slider volta a mudar o volume geral.
 - **Mixer**: o mesmo `pactl subscribe` também reage a `on sink-input #`; `pactl list sink-inputs` é agrupado por `application.name` (ícone de `application.icon_name`). Rajadas de eventos são descartadas após o debounce. Mudo via `set-sink-mute`/`set-sink-input-mute toggle`.
+- **Hardware (ALSA)**: a placa vem de `alsa.card` da saída padrão (`pactl list sinks`). A página relê `amixer -c N scontents` a cada 1 s enquanto aberta (reflete mudanças feitas no `alsamixer`); mudar um slider faz `amixer -c N -q sset 'NOME',IDX E%,D%`.
 - **Relógio**: stream que dorme até a virada do minuto.
 - **Painel do COSMIC**: o relógio do painel é removido pelo override `~/.config/cosmic/com.system76.CosmicPanel.Panel/v1/plugins_center` = `Some([])`. Apagar o arquivo restaura o padrão (`/usr/share/cosmic/...`).
 
 ## Segurança / privacidade
 
-Sem rede, sem escrita em disco, sem root. Executa só `pactl` (leitura). Lê metadados de mídia e bateria, os contadores de tokens dos logs do Claude Code (não o texto das conversas, que é pulado pelo filtro) e **o conteúdo das notificações** (só para exibir; nada é guardado além da fila em memória). Único comando enviado: play/pause/próxima/anterior ao clicar.
+Sem rede, sem escrita em disco, sem root. Executa `pactl`, `amixer` e `gtk-launch`. Lê metadados de mídia e bateria, os contadores de tokens dos logs do Claude Code (não o texto das conversas, que é pulado pelo filtro) e **o conteúdo das notificações** (só para exibir; nada é guardado além da fila em memória). Único comando enviado: play/pause/próxima/anterior ao clicar.

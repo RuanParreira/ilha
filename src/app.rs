@@ -26,6 +26,7 @@ use cosmic::widget::{self, button, container, icon, mouse_area, text};
 use cosmic::{Application, Apply, Element};
 use futures::SinkExt;
 
+use crate::alsa;
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::calendar;
@@ -55,6 +56,8 @@ const MIXER_SLIDER: f32 = 150.0;
 const MIXER_COLUMN: f32 = 84.0;
 const MIXER_MAX_APPS: usize = 4;
 const MIXER_MAX_PERCENT: u8 = 100;
+/// Quantos controles de hardware cabem na página de ajustes.
+const ALSA_MAX_CONTROLS: usize = 3;
 /// Altura máxima das barras do gráfico de tendência.
 const TREND_HEIGHT: f32 = 40.0;
 /// Laranja do Claude, para o indicador de atividade.
@@ -112,6 +115,8 @@ enum Mode {
     Claude,
     /// Mixer de volume.
     Mixer,
+    /// Ajustes de hardware da placa de som.
+    Hardware,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -123,7 +128,7 @@ impl Mode {
     fn is_panel(self) -> bool {
         matches!(
             self,
-            Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Mixer
+            Mode::Expanded | Mode::Calendar | Mode::Claude | Mode::Mixer | Mode::Hardware
         )
     }
 
@@ -133,7 +138,7 @@ impl Mode {
             Mode::Expanded => Some(Page::Player),
             Mode::Calendar => Some(Page::Calendar),
             Mode::Claude => Some(Page::Claude),
-            Mode::Mixer => Some(Page::Mixer),
+            Mode::Mixer | Mode::Hardware => Some(Page::Mixer),
             _ => None,
         }
     }
@@ -148,6 +153,7 @@ impl Mode {
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (420.0, 306.0),
             Mode::Mixer => (544.0, 326.0),
+            Mode::Hardware => (544.0, 266.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -172,6 +178,8 @@ pub enum Page {
     Claude,
     /// Mixer: volume geral e por app.
     Mixer,
+    /// Ajustes de hardware da placa (como o `alsamixer`).
+    Hardware,
 }
 
 /// O que um slider/botão do mixer controla.
@@ -227,6 +235,8 @@ struct Ilha {
     mixer_drag: Option<(MixerTarget, u8)>,
     /// Menu suspenso das saídas de áudio aberto.
     output_menu: bool,
+    /// Controles de hardware da placa da saída atual (página Ajustes).
+    alsa: Vec<alsa::Control>,
     /// Debug: abre o menu de saídas na primeira vez que o player/mixer aparecer.
     debug_menu: bool,
     /// Posição da faixa; só é consultada enquanto a ilha está expandida.
@@ -285,6 +295,12 @@ pub enum Message {
     SeekReleased,
     SelectOutput(String),
     ToggleOutputMenu,
+    AlsaLoaded(Vec<alsa::Control>),
+    /// Controle, canal (0 = E/mono, 1 = D) e valor.
+    AlsaSet(usize, usize, u8),
+    /// Iguala esquerdo e direito de um controle.
+    AlsaBalance(usize),
+    AlsaTick,
     CloseOutputMenu,
     MixerVolume(MixerTarget, u8),
     MixerReleased,
@@ -331,6 +347,7 @@ impl Ilha {
                 Page::Player if self.media.is_some() => Mode::Expanded,
                 Page::Claude if self.claude.is_some() => Mode::Claude,
                 Page::Mixer if self.volume.is_some() => Mode::Mixer,
+                Page::Hardware if self.volume.is_some() => Mode::Hardware,
                 _ => Mode::Calendar,
             }
         } else {
@@ -490,6 +507,16 @@ impl Ilha {
         }
     }
 
+    /// Relê os controles de hardware da placa da saída atual.
+    fn fetch_alsa(&self) -> Task<Message> {
+        match self.volume.as_ref().and_then(|v| v.alsa_card) {
+            Some(card) => {
+                cosmic::task::future(async move { Message::AlsaLoaded(alsa::read(card).await) })
+            }
+            None => Task::none(),
+        }
+    }
+
     /// No player o menu sai da ilha: a região de mouse inclui o menu aberto.
     fn update_menu_zone(&self) -> Task<Message> {
         let mut zone = input_zone(self.shown);
@@ -572,6 +599,7 @@ impl Ilha {
             Mode::Calendar => self.view_calendar(alpha),
             Mode::Claude => self.view_claude(alpha),
             Mode::Mixer => self.view_mixer(alpha),
+            Mode::Hardware => self.view_hardware(alpha),
             Mode::Event => match &self.event {
                 Some((event, _)) => self.view_event(event, alpha),
                 None => self.view_compact(alpha),
@@ -1218,6 +1246,81 @@ impl Ilha {
             .into()
     }
 
+    /// Ajustes de hardware: cada controle de reprodução da placa, com E e D
+    /// separados e um botão para igualar (o desbalanço do fone).
+    fn view_hardware(&self, alpha: f32) -> Element<'_, Message> {
+        let Some(volume) = &self.volume else {
+            return self.view_calendar(alpha);
+        };
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let mut rows = vec![
+            self.header(alpha),
+            widget::row::with_children(vec![
+                text::heading("Ajustes do dispositivo").into(),
+                text::caption(volume.description.clone())
+                    .class(cosmic::theme::Text::Color(dim))
+                    .width(Length::Fill)
+                    .ellipsize(ONE_LINE)
+                    .into(),
+            ])
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into(),
+        ];
+        if volume.alsa_card.is_none() || self.alsa.is_empty() {
+            rows.push(
+                text::caption("Esta saída não tem controles de hardware.")
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            );
+        }
+        for (ci, control) in self.alsa.iter().enumerate().take(ALSA_MAX_CONTROLS) {
+            let mut title = widget::row::with_children(vec![
+                text::body(control.label()).width(Length::Fill).into(),
+            ])
+            .align_y(Alignment::Center);
+            if control.is_stereo() && !control.balanced() {
+                title = title.push(chip_button("Igualar E/D", Message::AlsaBalance(ci), alpha));
+            }
+            let mut block = vec![title.into()];
+            let names: &[&'static str] = if control.is_stereo() {
+                &["E", "D"]
+            } else {
+                &[""]
+            };
+            for (ch, (&value, name)) in control.channels.iter().zip(names).enumerate() {
+                block.push(
+                    widget::row::with_children(vec![
+                        text::caption(*name)
+                            .class(cosmic::theme::Text::Color(dim))
+                            .width(Length::Fixed(12.0))
+                            .into(),
+                        white_slider(
+                            0..=100u8,
+                            value.min(100),
+                            1,
+                            move |v| Message::AlsaSet(ci, ch, v),
+                            Message::Noop,
+                            alpha,
+                        ),
+                        text::caption(format!("{value}%"))
+                            .width(Length::Fixed(36.0))
+                            .align_x(Alignment::End)
+                            .into(),
+                    ])
+                    .spacing(10)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+            }
+            rows.push(card(block, alpha));
+        }
+        widget::column::with_children(rows)
+            .spacing(8)
+            .padding([12, 4])
+            .into()
+    }
+
     fn mixer_app(&self, name: &str) -> Option<&AppStream> {
         self.volume.as_ref()?.apps.iter().find(|a| a.name == name)
     }
@@ -1280,7 +1383,17 @@ impl Ilha {
 
         widget::column::with_children(vec![
             self.header(alpha),
-            widget::row::with_children(vec![output_chip(&volume.description, alpha)]).into(),
+            widget::row::with_children(vec![
+                output_chip(&volume.description, alpha),
+                widget::Space::new().width(Length::Fill).into(),
+                small_icon_button(
+                    "emblem-system-symbolic",
+                    Message::ShowPage(Page::Hardware),
+                    alpha,
+                ),
+            ])
+            .align_y(Alignment::Center)
+            .into(),
             widget::row::with_children(columns)
                 .spacing(12)
                 .align_y(Alignment::Start)
@@ -1875,6 +1988,49 @@ fn mixer_column(
     .into()
 }
 
+/// Botão de ícone pequeno e discreto.
+fn small_icon_button(
+    icon_name: &'static str,
+    on_press: Message,
+    alpha: f32,
+) -> Element<'static, Message> {
+    button::custom(faded_icon(icon_name, 16, alpha))
+        .padding(6)
+        .on_press(on_press)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| icon_button_style(alpha, false)),
+            disabled: Box::new(move |_| icon_button_style(alpha, false)),
+            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+        })
+        .into()
+}
+
+/// Botão-pílula com texto, como "Lyrics" no Vorssaint.
+fn chip_button(label: &'static str, on_press: Message, alpha: f32) -> Element<'static, Message> {
+    let style = move |highlighted: bool| button::Style {
+        text_color: Some(Color {
+            a: alpha,
+            ..Color::WHITE
+        }),
+        background: Some(
+            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.18 } else { 0.1 } * alpha).into(),
+        ),
+        border_radius: 8.0.into(),
+        ..Default::default()
+    };
+    button::custom(text::caption(label).size(11))
+        .padding([4, 10])
+        .on_press(on_press)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .into()
+}
+
 /// Play/pause grande: círculo branco com ícone preto.
 fn play_button(icon_name: &'static str, alpha: f32) -> Element<'static, Message> {
     let style = move |pressed: bool| button::Style {
@@ -2101,6 +2257,7 @@ impl Application for Ilha {
             seek_drag: None,
             mixer_drag: None,
             output_menu: false,
+            alsa: Vec::new(),
             // Debug: `ILHA_DEBUG_MENU=1` abre o menu de saídas (player ou mixer).
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
             position: None,
@@ -2112,6 +2269,7 @@ impl Application for Ilha {
                 Ok("calendar") => Page::Calendar,
                 Ok("claude") => Page::Claude,
                 Ok("mixer") => Page::Mixer,
+                Ok("hardware") => Page::Hardware,
                 _ => Page::Player,
             },
             month_offset: 0,
@@ -2323,6 +2481,32 @@ impl Application for Ilha {
                 self.output_menu = false;
                 Task::none()
             }
+            Message::AlsaTick => self.fetch_alsa(),
+            Message::AlsaLoaded(controls) => {
+                self.alsa = controls;
+                Task::none()
+            }
+            Message::AlsaSet(control, channel, value) => {
+                let card = self.volume.as_ref().and_then(|v| v.alsa_card);
+                if let (Some(card), Some(c)) = (card, self.alsa.get_mut(control))
+                    && let Some(slot) = c.channels.get_mut(channel)
+                    && *slot != value
+                {
+                    *slot = value;
+                    alsa::set(card, c, &c.channels);
+                }
+                Task::none()
+            }
+            Message::AlsaBalance(control) => {
+                let card = self.volume.as_ref().and_then(|v| v.alsa_card);
+                if let (Some(card), Some(c)) = (card, self.alsa.get_mut(control)) {
+                    let sum: u32 = c.channels.iter().map(|&v| u32::from(v)).sum();
+                    let avg = (sum / c.channels.len().max(1) as u32) as u8;
+                    c.channels.iter_mut().for_each(|v| *v = avg);
+                    alsa::set(card, c, &c.channels);
+                }
+                Task::none()
+            }
             Message::ToggleOutputMenu => {
                 self.output_menu = !self.output_menu;
                 self.update_menu_zone()
@@ -2369,7 +2553,11 @@ impl Application for Ilha {
             Message::ShowPage(page) => {
                 self.page = page;
                 self.month_offset = 0;
-                Task::none()
+                if page == Page::Hardware {
+                    self.fetch_alsa()
+                } else {
+                    Task::none()
+                }
             }
             Message::ShiftMonth(delta) => {
                 self.month_offset += delta;
@@ -2510,6 +2698,11 @@ impl Application for Ilha {
                 _ => None,
             }),
         ];
+        // Ajustes de hardware: relê para refletir mudanças feitas por fora
+        // (ex.: no `alsamixer`).
+        if self.shown == Mode::Hardware {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::AlsaTick));
+        }
         // `Position` não emite sinal: consulta só enquanto a barra está visível.
         if self.open && self.media.as_ref().is_some_and(|m| m.length.is_some()) {
             subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PositionTick));
