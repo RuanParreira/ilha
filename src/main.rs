@@ -4,6 +4,7 @@ mod app;
 mod battery;
 mod calendar;
 mod claude;
+mod dots;
 mod fullscreen;
 mod mascot;
 mod media;

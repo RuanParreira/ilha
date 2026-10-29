@@ -31,6 +31,7 @@ use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::calendar;
 use crate::claude::{self, ClaudeStats, Limits, fmt_tokens};
+use crate::dots::{self, Dots};
 use crate::fullscreen;
 use crate::mascot::{self, Mascot, Pose};
 use crate::media::{self, Command, Media};
@@ -804,18 +805,35 @@ impl Ilha {
     }
 
     fn view_compact(&self, alpha: f32) -> Element<'_, Message> {
-        let mut row = widget::row::with_capacity(2)
-            .spacing(8)
-            .align_y(Alignment::Center);
-        if let Some(badge) = self.claude_badge(alpha) {
-            row = row.push(badge);
+        // Com o mascote na tela vira uma atividade ao vivo: ele à esquerda,
+        // pontinhos à direita, nada no meio (sem relógio).
+        if let Some(pose) = self.badge_pose() {
+            let busy = matches!(
+                pose,
+                Pose::Thinking | Pose::Working(_) | Pose::Sweeping | Pose::Waiting
+            );
+            let color = if pose == Pose::Waiting {
+                WAITING_AMBER
+            } else {
+                CLAUDE_ORANGE
+            };
+            return widget::row::with_children(vec![
+                self.mascot(pose, MASCOT_SMALL, alpha),
+                widget::Space::new().width(Length::Fill).into(),
+                canvas(Dots {
+                    t: self.mascot_t,
+                    busy,
+                    color: Color { a: alpha, ..color },
+                })
+                .width(Length::Fixed(dots::WIDTH))
+                .height(Length::Fixed(dots::HEIGHT))
+                .into(),
+            ])
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .into();
         }
-        row.push(text::body(format!(
-            "{}  {}",
-            date_pt_br(&self.now),
-            self.clock()
-        )))
-        .into()
+        text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
     }
 
     /// Pose do mascote; `None` sem logs do Claude Code.
@@ -881,12 +899,6 @@ impl Ilha {
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
         .into()
-    }
-
-    /// Mascote pequeno enquanto o Claude trabalha ou o limite acabou.
-    fn claude_badge(&self, alpha: f32) -> Option<Element<'static, Message>> {
-        self.badge_pose()
-            .map(|pose| self.mascot(pose, MASCOT_SMALL, alpha))
     }
 
     /// Consulta os limites do plano se a última consulta for mais velha que
