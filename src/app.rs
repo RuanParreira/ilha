@@ -824,6 +824,8 @@ impl Ilha {
                 claude::Doing::Thinking => Pose::Thinking,
                 claude::Doing::Tool(tool) => Pose::Working(tool),
             }
+        } else if stats.startled {
+            Pose::Startled
         } else if stats.celebrating {
             Pose::Celebrating
         } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
@@ -2067,6 +2069,7 @@ fn pose_label(pose: Pose) -> Option<&'static str> {
         Pose::Waiting => "esperando você",
         Pose::Celebrating => "pronto!",
         Pose::Oops => "ops, deu erro",
+        Pose::Startled => "interrompido",
         Pose::Idle | Pose::Sleeping => return None,
     })
 }
@@ -3024,7 +3027,7 @@ impl Application for Ilha {
             limits_fetching: false,
             mascot_t: 0.0,
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
-            // waiting|celebrating|oops|idle|sleeping` fixa a pose.
+            // waiting|celebrating|oops|startled|idle|sleeping` fixa a pose.
             debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
                 Ok("thinking") => Some(Pose::Thinking),
                 Ok("working") => Some(Pose::Working(claude::Tool::Build)),
@@ -3035,6 +3038,7 @@ impl Application for Ilha {
                 Ok("waiting") => Some(Pose::Waiting),
                 Ok("celebrating") => Some(Pose::Celebrating),
                 Ok("oops") => Some(Pose::Oops),
+                Ok("startled") => Some(Pose::Startled),
                 Ok("idle") => Some(Pose::Idle),
                 Ok("sleeping") => Some(Pose::Sleeping),
                 _ => None,

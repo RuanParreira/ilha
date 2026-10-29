@@ -35,6 +35,8 @@ const TURN_CAP: Duration = Duration::from_secs(10 * 60);
 const CELEBRATE: Duration = Duration::from_secs(4);
 /// Quanto dura o susto depois que uma ferramenta falha.
 const OOPS: Duration = Duration::from_secs(3);
+/// Quanto ele fica sentado depois que você interrompe.
+const STARTLED: Duration = Duration::from_secs(3);
 /// Marca de "esperando aprovação" mais velha que isso é lixo (Claude Code
 /// fechado com o pedido aberto).
 const WAITING_CAP: Duration = Duration::from_secs(30 * 60);
@@ -143,6 +145,8 @@ pub struct ClaudeStats {
     pub celebrating: bool,
     /// Uma ferramenta acabou de falhar (`"is_error":true` no resultado).
     pub oops: bool,
+    /// Você acabou de interromper o turno.
+    pub startled: bool,
     /// Quando algum log do Claude foi escrito por último.
     pub last_activity: Option<DateTime<Local>>,
 }
@@ -313,6 +317,8 @@ struct Tracker {
     turn_ended: Option<Instant>,
     /// Quando uma ferramenta falhou ao vivo por último.
     failed: Option<Instant>,
+    /// Quando você interrompeu um turno ao vivo por último.
+    interrupted: Option<Instant>,
     waiting_dir: Option<PathBuf>,
 }
 
@@ -347,6 +353,7 @@ impl Tracker {
         // A leitura inicial não conta como atividade.
         tracker.turn_ended = None;
         tracker.failed = None;
+        tracker.interrupted = None;
         for state in tracker.files.values_mut() {
             state.live_write = None;
         }
@@ -385,14 +392,22 @@ impl Tracker {
 
         let oldest = Local::now().date_naive() - chrono::Days::new(HISTORY_DAYS);
         for line in complete.lines() {
+            // Cópias do pedido à API repetem a conversa inteira (inclusive
+            // interrupções antigas): nada a aprender delas.
+            if line.contains("\"type\":\"api-request") {
+                continue;
+            }
             // Filtro barato antes do JSON: só interessam respostas e o cwd.
             let has_usage = line.contains("\"usage\"");
-            // Fim do turno (ou interrompido): parado de verdade.
-            if line.contains("\"subtype\":\"turn_duration\"")
-                || line.contains("\"text\":\"[Request interrupted by user")
-            {
+            // Fim do turno ou interrompido: parado de verdade.
+            if line.contains("\"subtype\":\"turn_duration\"") {
                 state.turn_open = false;
                 self.turn_ended = Some(Instant::now());
+                continue;
+            }
+            if line.contains("\"text\":\"[Request interrupted by user") {
+                state.turn_open = false;
+                self.interrupted = Some(Instant::now());
                 continue;
             }
             if (has_usage || line.contains("\"type\":\"user\"")) && !is_subagent(path) {
@@ -464,11 +479,13 @@ impl Tracker {
     fn idle_at(&self) -> Option<Instant> {
         let party = self.turn_ended.map(|at| at + CELEBRATE);
         let oops = self.failed.map(|at| at + OOPS);
+        let startled = self.interrupted.map(|at| at + STARTLED);
         self.files
             .iter()
             .filter_map(|(path, f)| f.active_until(path))
             .chain(party)
             .chain(oops)
+            .chain(startled)
             .max()
     }
 
@@ -528,6 +545,8 @@ impl Tracker {
             celebrating: self.turn_ended.is_some_and(|at| at.elapsed() < CELEBRATE)
                 && self.files.values().all(|f| !f.turn_open),
             oops: self.failed.is_some_and(|at| at.elapsed() < OOPS),
+            startled: self.interrupted.is_some_and(|at| at.elapsed() < STARTLED)
+                && self.files.values().all(|f| !f.turn_open),
             last_activity: self.last_activity,
         }
     }
@@ -912,6 +931,21 @@ mod tests {
         let stats = tracker.stats();
         assert!(!stats.active);
         assert!(stats.celebrating);
+
+        // Novo pedido; a cópia do pedido à API (com uma interrupção antiga no
+        // histórico) não fecha o turno.
+        let ask = r#"{"type":"user","message":{"content":"de novo"}}"#.to_owned() + "\n";
+        let blob = r#"{"type":"api-request-blob","messages":[{"content":[{"type":"text","text":"[Request interrupted by user]"}]}]}"#.to_owned() + "\n";
+        std::io::Write::write_all(&mut file, (ask + &blob).as_bytes()).unwrap();
+        tracker.read_new(&path);
+        assert!(tracker.stats().active);
+
+        // Você interrompeu: parado, sentado de susto.
+        let stop = r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#.to_owned() + "\n";
+        std::io::Write::write_all(&mut file, stop.as_bytes()).unwrap();
+        tracker.read_new(&path);
+        let stats = tracker.stats();
+        assert!(!stats.active && stats.startled);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
