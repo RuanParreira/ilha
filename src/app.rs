@@ -72,6 +72,9 @@ const MASCOT_SMALL: f32 = 2.0;
 const MASCOT_BIG: f32 = 4.0;
 /// Quanto dura o carinho depois de um clique no mascote.
 const PETTED: Duration = Duration::from_millis(1500);
+/// Parado há este tempo, o mascote senta e boceja; depois, cochila.
+const BORED_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
 /// Intervalo mínimo entre consultas de `claude /usage`, por situação.
 /// Mascote esperando aprovação.
 const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
@@ -327,6 +330,8 @@ struct Ilha {
     debug_pose: Option<Pose>,
     /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
     debug_tired: bool,
+    /// Debug: touquinha de noite (`ILHA_DEBUG_NIGHT`).
+    debug_night: bool,
     /// Mês exibido no calendário, relativo ao atual.
     month_offset: i32,
     /// Fila de notificações; a da frente é a exibida.
@@ -839,13 +844,22 @@ impl Ilha {
         } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
             Pose::Sleeping
         } else {
-            Pose::Idle
+            // Parado há quanto tempo (só muda a cada minuto, com `now`).
+            let quiet = stats.last_activity.map(|t| self.now - t);
+            if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
+                Pose::Napping
+            } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
+                Pose::Bored
+            } else {
+                Pose::Idle
+            }
         })
     }
 
     /// Na ilha fechada o mascote só aparece quando não está parado.
     fn badge_pose(&self) -> Option<Pose> {
-        self.mascot_pose().filter(|p| *p != Pose::Idle)
+        self.mascot_pose()
+            .filter(|p| !matches!(p, Pose::Idle | Pose::Bored | Pose::Napping))
     }
 
     fn mascot(&self, pose: Pose, scale: f32, alpha: f32) -> Element<'static, Message> {
@@ -860,6 +874,7 @@ impl Ilha {
             body: CLAUDE_ORANGE,
             alpha,
             tired: self.debug_tired || self.limits.as_ref().is_some_and(Limits::nearly_out),
+            night: self.debug_night || is_night(self.now),
         })
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
@@ -997,7 +1012,12 @@ impl Ilha {
                 );
             text::body(until).ellipsize(ONE_LINE).into()
         } else {
-            text::body("parado").into()
+            text::body(match pose {
+                Pose::Bored => "de bobeira",
+                Pose::Napping => "cochilando",
+                _ => "parado",
+            })
+            .into()
         };
         let mut about = vec![status];
         if let Some(session) = &stats.session {
@@ -2088,7 +2108,7 @@ fn pose_label(pose: Pose) -> Option<&'static str> {
         Pose::Oops => "ops, deu erro",
         Pose::Startled => "interrompido",
         Pose::Petted => "oi!",
-        Pose::Idle | Pose::Sleeping => return None,
+        Pose::Idle | Pose::Bored | Pose::Napping | Pose::Sleeping => return None,
     })
 }
 
@@ -2920,6 +2940,11 @@ fn icon_button_sized(
 
 /// Abre o app de uma notificação pelo nome do `.desktop`. O nome vem de
 /// outro processo, então só aceita caracteres de id de app.
+/// Horário da touquinha: das 22h às 6h.
+fn is_night(now: DateTime<Local>) -> bool {
+    !(6..22).contains(&now.hour())
+}
+
 /// A janela é de um terminal (ou editor com terminal), onde o Claude roda.
 fn is_terminal(app_id: &str) -> bool {
     let id = app_id.to_lowercase();
@@ -3046,7 +3071,7 @@ impl Application for Ilha {
             mascot_t: 0.0,
             petted: None,
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
-            // waiting|celebrating|oops|startled|petted|idle|sleeping` fixa a pose.
+            // waiting|celebrating|oops|startled|petted|idle|bored|napping|sleeping` fixa a pose.
             debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
                 Ok("thinking") => Some(Pose::Thinking),
                 Ok("working") => Some(Pose::Working(claude::Tool::Build)),
@@ -3060,10 +3085,13 @@ impl Application for Ilha {
                 Ok("startled") => Some(Pose::Startled),
                 Ok("petted") => Some(Pose::Petted),
                 Ok("idle") => Some(Pose::Idle),
+                Ok("bored") => Some(Pose::Bored),
+                Ok("napping") => Some(Pose::Napping),
                 Ok("sleeping") => Some(Pose::Sleeping),
                 _ => None,
             },
             debug_tired: std::env::var_os("ILHA_DEBUG_TIRED").is_some(),
+            debug_night: std::env::var_os("ILHA_DEBUG_NIGHT").is_some(),
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,
