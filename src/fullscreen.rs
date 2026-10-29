@@ -1,12 +1,19 @@
 //! Detecta janela em tela cheia na área de trabalho visível e qual janela
-//! está focada.
+//! está focada; também foca o terminal de uma sessão do Claude (`focus`).
 //!
 //! Abre uma conexão Wayland própria, numa thread, só para ouvir
 //! `zcosmic_toplevel_info` (estado das janelas) e `ext_workspace` (qual área
 //! de trabalho está ativa). O compositor avisa a cada mudança; não há polling.
 
 use cosmic::cctk::sctk::output::{OutputHandler, OutputState};
+use std::sync::OnceLock;
+
 use cosmic::cctk::sctk::reexports::calloop::EventLoop;
+use cosmic::cctk::sctk::reexports::calloop::channel::{self, Event as Command};
+use cosmic::cctk::sctk::seat::{Capability, SeatHandler, SeatState};
+use cosmic::cctk::toplevel_management::{ToplevelManagerHandler, ToplevelManagerState};
+use cosmic::cctk::wayland_client::WEnum;
+use cosmic::cctk::wayland_client::protocol::wl_seat::WlSeat;
 use cosmic::cctk::sctk::reexports::calloop_wayland_source::WaylandSource;
 use cosmic::cctk::sctk::reexports::protocols::ext::workspace::v1::client::ext_workspace_handle_v1;
 use cosmic::cctk::sctk::registry::{ProvidesRegistryState, RegistryState};
@@ -17,7 +24,8 @@ use cosmic::cctk::wayland_client::{Connection, QueueHandle};
 use cosmic::cctk::wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
 use cosmic::cctk::workspace::{WorkspaceHandler, WorkspaceState};
 use cosmic::cctk::cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1;
-use cosmic::cctk::{delegate_toplevel_info, delegate_workspace, sctk};
+use cosmic::cctk::cosmic_protocols::toplevel_management::v1::client::zcosmic_toplevel_manager_v1;
+use cosmic::cctk::{delegate_toplevel_info, delegate_toplevel_manager, delegate_workspace, sctk};
 use futures::SinkExt;
 use futures::channel::mpsc::Sender;
 use futures::executor::block_on;
@@ -29,6 +37,34 @@ pub struct Windows {
     /// `app_id` da janela focada, se houver. (O título não: terminais o
     /// animam, o que mandaria uma mensagem por quadro.)
     pub focused: Option<String>,
+}
+
+/// Pedidos para focar um terminal, atendidos pela thread das janelas.
+static FOCUS: OnceLock<channel::Sender<Option<String>>> = OnceLock::new();
+
+/// Foca a janela de terminal cujo título contém `title` (o Claude Code põe
+/// o título da sessão no terminal); sem ela, algum terminal.
+pub fn focus(title: Option<String>) {
+    if let Some(tx) = FOCUS.get() {
+        let _ = tx.send(title);
+    }
+}
+
+/// A janela é de um terminal (ou editor com terminal), onde o Claude roda.
+pub fn is_terminal(app_id: &str) -> bool {
+    let id = app_id.to_lowercase();
+    [
+        "term",
+        "kitty",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "ghostty",
+        "konsole",
+        "code",
+    ]
+    .iter()
+    .any(|k| id.contains(k))
 }
 
 /// Stream que emite o estado das janelas sempre que ele muda.
@@ -56,6 +92,17 @@ fn run(tx: Sender<Windows>) -> anyhow::Result<()> {
         .insert(event_loop.handle())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+    let (focus_tx, focus_rx) = channel::channel();
+    let _ = FOCUS.set(focus_tx);
+    event_loop
+        .handle()
+        .insert_source(focus_rx, |command, _, state: &mut State| {
+            if let Command::Msg(title) = command {
+                state.focus(title.as_deref());
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
     let registry_state = RegistryState::new(&globals);
     let toplevel_info_state = ToplevelInfoState::try_new(&registry_state, &qh)
         .ok_or_else(|| anyhow::anyhow!("compositor não expõe zcosmic_toplevel_info"))?;
@@ -64,6 +111,9 @@ fn run(tx: Sender<Windows>) -> anyhow::Result<()> {
         output_state: OutputState::new(&globals, &qh),
         workspace_state: WorkspaceState::new(&registry_state, &qh),
         toplevel_info_state,
+        // Sem ele, só não dá para focar o terminal.
+        toplevel_manager_state: ToplevelManagerState::try_new(&registry_state, &qh),
+        seat_state: SeatState::new(&globals, &qh),
         registry_state,
         tx,
         last: None,
@@ -80,6 +130,8 @@ struct State {
     output_state: OutputState,
     workspace_state: WorkspaceState,
     toplevel_info_state: ToplevelInfoState,
+    toplevel_manager_state: Option<ToplevelManagerState>,
+    seat_state: SeatState,
     tx: Sender<Windows>,
     last: Option<Windows>,
 }
@@ -103,6 +155,26 @@ impl State {
                     .contains(&zcosmic_toplevel_handle_v1::State::Minimized)
                 && t.workspace.iter().any(|w| active.contains(w))
         })
+    }
+
+    fn focus(&self, title: Option<&str>) {
+        let (Some(manager), Some(seat)) = (
+            self.toplevel_manager_state.as_ref(),
+            self.seat_state.seats().next(),
+        ) else {
+            return;
+        };
+        let terminals: Vec<_> = self
+            .toplevel_info_state
+            .toplevels()
+            .filter(|t| is_terminal(&t.app_id))
+            .collect();
+        let target = title
+            .and_then(|title| terminals.iter().find(|t| t.title.contains(title)))
+            .or(terminals.first());
+        if let Some(handle) = target.and_then(|t| t.cosmic_toplevel.as_ref()) {
+            manager.manager.activate(handle, &seat);
+        }
     }
 
     fn focused(&self) -> Option<String> {
@@ -175,6 +247,43 @@ impl WorkspaceHandler for State {
     }
 }
 
+impl ToplevelManagerHandler for State {
+    fn toplevel_manager_state(&mut self) -> &mut ToplevelManagerState {
+        self.toplevel_manager_state
+            .as_mut()
+            .expect("só recebe eventos se o gerenciador existir")
+    }
+
+    fn capabilities(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: Vec<WEnum<zcosmic_toplevel_manager_v1::ZcosmicToplelevelManagementCapabilitiesV1>>,
+    ) {
+    }
+}
+
+impl SeatHandler for State {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+
+    fn new_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat, _: Capability) {}
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: WlSeat,
+        _: Capability,
+    ) {
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlSeat) {}
+}
+
 impl OutputHandler for State {
     fn output_state(&mut self) -> &mut OutputState {
         &mut self.output_state
@@ -191,10 +300,12 @@ impl ProvidesRegistryState for State {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry_state
     }
-    sctk::registry_handlers![OutputState];
+    sctk::registry_handlers![OutputState, SeatState];
 }
 
 delegate_toplevel_info!(State);
+delegate_toplevel_manager!(State);
+sctk::delegate_seat!(State);
 delegate_workspace!(State);
 sctk::delegate_output!(State);
 sctk::delegate_registry!(State);

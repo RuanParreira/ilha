@@ -82,6 +82,9 @@ impl Usage {
 pub struct Session {
     /// Última pasta do diretório onde o Claude Code roda.
     pub project: String,
+    /// Título que o Claude Code deu à sessão (também vai no título do
+    /// terminal).
+    pub title: Option<String>,
     pub usage: Usage,
 }
 
@@ -91,6 +94,7 @@ pub struct LiveSession {
     /// Id da sessão (nome do log, o mesmo `session_id` dos hooks).
     pub id: String,
     pub project: String,
+    pub title: Option<String>,
     pub active: bool,
     pub doing: Doing,
     pub waiting: bool,
@@ -304,6 +308,8 @@ struct FileState {
     /// Linha incompleta no fim da última leitura.
     partial: String,
     project: Option<String>,
+    /// Título da sessão (linha `ai-title`).
+    title: Option<String>,
 }
 
 impl FileState {
@@ -367,12 +373,17 @@ impl Tracker {
         let mut tracker = Tracker::default();
         let now = SystemTime::now();
         let mut newest: Option<(SystemTime, PathBuf)> = None;
+        // Há quanto tempo cada arquivo lido foi escrito.
+        let mut ages = HashMap::new();
         for path in jsonl_files(root) {
             let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             let recent =
                 modified.is_some_and(|t| now.duration_since(t).unwrap_or_default() < HISTORY);
             if recent {
                 tracker.read_new(&path);
+                if let Some(t) = modified {
+                    ages.insert(path.clone(), now.duration_since(t).unwrap_or_default());
+                }
                 if let Some(t) = modified
                     && newest.as_ref().is_none_or(|(n, _)| t > *n)
                 {
@@ -390,15 +401,19 @@ impl Tracker {
                 );
             }
         }
-        // A leitura inicial não conta como atividade.
+        // A leitura inicial não conta como evento (comemorar, susto...). Mas
+        // um turno ainda aberto (a ilha reiniciou no meio dele) segue ativo,
+        // contando da última escrita de verdade.
         for pulse in tracker.pulses.values_mut() {
             *pulse = Pulse {
                 doing: pulse.doing,
                 ..Default::default()
             };
         }
-        for state in tracker.files.values_mut() {
-            state.live_write = None;
+        for (path, state) in &mut tracker.files {
+            state.live_write = ages
+                .get(path)
+                .and_then(|age| Instant::now().checked_sub(*age));
         }
         tracker.last_activity = newest.as_ref().map(|(t, _)| DateTime::<Local>::from(*t));
         tracker.current = newest.map(|(_, path)| path);
@@ -441,6 +456,12 @@ impl Tracker {
             if line.contains("\"type\":\"api-request") {
                 continue;
             }
+            if line.contains("\"type\":\"ai-title\"") {
+                if let Ok(t) = serde_json::from_str::<AiTitle>(line) {
+                    state.title = Some(t.ai_title);
+                }
+                continue;
+            }
             // Filtro barato antes do JSON: só interessam respostas e o cwd.
             let has_usage = line.contains("\"usage\"");
             // Fim do turno ou interrompido: parado de verdade.
@@ -454,7 +475,12 @@ impl Tracker {
                 pulse.interrupted = Some(Instant::now());
                 continue;
             }
-            if (has_usage || line.contains("\"type\":\"user\"")) && !is_subagent(path) {
+            // Comandos locais (`/compact`, `/model`...) gravam linhas "user"
+            // mas não são um turno: nenhum `turn_duration` viria fechá-lo.
+            let local = line.contains("\"content\":\"<command-name>")
+                || line.contains("\"content\":\"<local-command-");
+            let user = line.contains("\"type\":\"user\"") && !local;
+            if (has_usage || user) && !is_subagent(path) {
                 state.turn_open = true;
             }
             // Cada resposta vem numa linha por bloco; dentro de strings as
@@ -464,7 +490,7 @@ impl Tracker {
                     Some(name) => Doing::Tool(Tool::from_name(name)),
                     None => Doing::Thinking,
                 };
-            } else if line.contains("\"type\":\"user\"") {
+            } else if user {
                 pulse.doing = Doing::Thinking;
             }
             // Resultado de ferramenta com erro (inclui pedido negado). Só as
@@ -576,13 +602,12 @@ impl Tracker {
             .collect()
     }
 
-    /// Projeto de uma sessão, pelo log principal dela.
-    fn project_of(&self, id: &str) -> String {
+    /// Log principal de uma sessão.
+    fn main_file(&self, id: &str) -> Option<&FileState> {
         self.files
             .iter()
-            .find(|(path, f)| f.project.is_some() && !is_subagent(path) && session_id(path) == id)
-            .and_then(|(_, f)| f.project.clone())
-            .unwrap_or_else(|| "?".to_owned())
+            .find(|(path, _)| !is_subagent(path) && session_id(path) == id)
+            .map(|(_, f)| f)
     }
 
     fn sessions(
@@ -608,7 +633,11 @@ impl Tracker {
                 let idle = !open.contains(id);
                 LiveSession {
                     id: id.clone(),
-                    project: self.project_of(id),
+                    project: self
+                        .main_file(id)
+                        .and_then(|f| f.project.clone())
+                        .unwrap_or_else(|| "?".to_owned()),
+                    title: self.main_file(id).and_then(|f| f.title.clone()),
                     active: active.contains(id),
                     doing: pulse.map(|p| p.doing).unwrap_or_default(),
                     waiting: waiting.contains(id),
@@ -643,6 +672,9 @@ impl Tracker {
                     .get(path)
                     .and_then(|f| f.project.clone())
                     .unwrap_or_else(|| "?".to_owned()),
+                title: self
+                    .main_file(&session_id(path))
+                    .and_then(|f| f.title.clone()),
                 usage,
             }
         });
@@ -704,6 +736,12 @@ struct Line {
     request_id: Option<String>,
     cwd: Option<String>,
     message: Option<LineMessage>,
+}
+
+#[derive(Deserialize)]
+struct AiTitle {
+    #[serde(rename = "aiTitle")]
+    ai_title: String,
 }
 
 #[derive(Deserialize)]
@@ -1066,6 +1104,17 @@ mod tests {
         tracker.read_new(&path);
         assert!(tracker.stats().active);
 
+        // Comando local (ex.: `/compact`) não abre turno.
+        let compact = r#"{"type":"user","message":{"role":"user","content":"<command-name>/compact</command-name>"}}"#.to_owned()
+            + "\n"
+            + r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Compacted</local-command-stdout>"}}"#
+            + "\n";
+        let mut quiet = Tracker::default();
+        let other = dir.join("local.jsonl");
+        std::fs::write(&other, compact).unwrap();
+        quiet.read_new(&other);
+        assert!(!quiet.stats().active);
+
         // Você interrompeu: parado, sentado de susto.
         let stop = r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#.to_owned() + "\n";
         std::io::Write::write_all(&mut file, stop.as_bytes()).unwrap();
@@ -1112,6 +1161,24 @@ mod tests {
         let alfa = stats.sessions.iter().find(|s| s.project == "alfa").unwrap();
         assert!(beta.celebrating && !beta.active);
         assert!(alfa.active && !alfa.celebrating);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restart_mid_turn_stays_active() {
+        let dir = std::env::temp_dir().join(format!("ilha-restart-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ask = r#"{"type":"user","cwd":"/x/alfa","message":{"content":"oi"}}"#.to_owned() + "\n";
+        let end =
+            r#"{"type":"system","subtype":"turn_duration","durationMs":1000}"#.to_owned() + "\n";
+        std::fs::write(dir.join("aberto.jsonl"), &ask).unwrap();
+        std::fs::write(dir.join("fechado.jsonl"), ask + &end).unwrap();
+
+        let stats = Tracker::scan(&dir).stats();
+        let names: Vec<_> = stats.sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(names, ["aberto"]);
+        assert!(stats.active && !stats.celebrating);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

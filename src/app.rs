@@ -83,6 +83,8 @@ const SLIME_TINTS: [Color; MAX_SLIMES] = [
 const MASCOT_BIG: f32 = 4.0;
 /// Quanto dura o carinho depois de um clique no mascote.
 const PETTED: Duration = Duration::from_millis(1500);
+/// Quanto dura o achatado quando a pose muda (um quadro e pouco).
+const SQUASH: Duration = Duration::from_millis(200);
 /// Parado há este tempo, o mascote senta e boceja; depois, cochila.
 const BORED_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
@@ -198,8 +200,8 @@ impl Mode {
     fn size(self) -> (f32, f32) {
         match self {
             // Fechada, tem a altura do painel (32px) e cobre o relógio dele.
-            Mode::Compact => (212.0, 32.0),
-            Mode::Media => (320.0, 32.0),
+            // Fechada tem a largura do modo mídia: curta demais fica estranha.
+            Mode::Compact | Mode::Media => (320.0, 32.0),
             Mode::Event => (260.0, 32.0),
             Mode::Expanded => (544.0, 262.0),
             Mode::Calendar => (420.0, 308.0),
@@ -337,6 +339,10 @@ struct Ilha {
     mascot_t: f32,
     /// Quando o mascote foi clicado por último.
     petted: Option<Instant>,
+    /// Poses na tela no último quadro (uma por slime).
+    seen_poses: Vec<Pose>,
+    /// Poses que acabaram de entrar e quando (para o achatado da troca).
+    pose_changes: Vec<(Pose, Instant)>,
     /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
     debug_pose: Option<Pose>,
     /// Debug: sessões fingidas, uma por pose (`ILHA_DEBUG_SESSIONS`).
@@ -377,6 +383,8 @@ pub enum Message {
     WaveTick,
     MascotTick,
     PetMascot,
+    /// Foca o terminal da sessão com esse título.
+    FocusSession(Option<String>),
     LimitsFetched(Option<Limits>),
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
@@ -790,17 +798,29 @@ impl Ilha {
         } else {
             return None;
         };
-        if self.focused.as_deref().is_some_and(is_terminal) || notifications::do_not_disturb() {
+        if self.focused.as_deref().is_some_and(fullscreen::is_terminal)
+            || notifications::do_not_disturb()
+        {
             return None;
         }
+        // A sessão que pediu o aviso; sem ela, a escrita por último.
+        let live = stats.sessions.iter().find(|s| {
+            if pose == Pose::Waiting {
+                s.waiting
+            } else {
+                s.celebrating
+            }
+        });
+        let (project, title) = match (live, &stats.session) {
+            (Some(s), _) => (s.project.clone(), s.title.clone()),
+            (None, Some(s)) => (s.project.clone(), s.title.clone()),
+            (None, None) => (String::new(), None),
+        };
         Some(Notification {
             app: "Claude Code".to_owned(),
             summary: summary.to_owned(),
-            body: stats
-                .session
-                .as_ref()
-                .map(|s| s.project.clone())
-                .unwrap_or_default(),
+            body: project,
+            session_title: title,
             icon: notifications::Icon::Mascot(pose),
             desktop_entry: None,
         })
@@ -823,7 +843,7 @@ impl Ilha {
         let poses: Vec<Pose> = if slimes.is_empty() {
             self.badge_pose().into_iter().collect()
         } else {
-            slimes.iter().map(|s| s.0).collect()
+            slimes.iter().map(|s| s.pose).collect()
         };
         if !poses.is_empty() {
             let busy = poses.iter().any(|p| {
@@ -842,7 +862,7 @@ impl Ilha {
             } else {
                 slimes
                     .iter()
-                    .map(|(pose, _, tint)| self.tinted_mascot(*pose, MASCOT_SMALL, alpha, *tint))
+                    .map(|s| self.tinted_mascot(s.pose, MASCOT_SMALL, alpha, s.tint))
                     .collect()
             };
             items.extend([
@@ -907,18 +927,18 @@ impl Ilha {
 
     /// Com duas ou mais sessões em andamento, um slime para cada (pose,
     /// projeto, cor); senão, vazio e vale o mascote único.
-    fn slimes(&self) -> Vec<(Pose, String, Color)> {
-        let list: Vec<(Pose, String)> = if self.debug_sessions.is_empty() {
+    fn slimes(&self) -> Vec<Slime> {
+        let list: Vec<(Pose, String, Option<String>)> = if self.debug_sessions.is_empty() {
             self.claude
                 .iter()
                 .flat_map(|s| &s.sessions)
-                .map(|s| (session_pose(s), s.project.clone()))
+                .map(|s| (session_pose(s), s.project.clone(), s.title.clone()))
                 .collect()
         } else {
             self.debug_sessions
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (*p, format!("sessão {}", i + 1)))
+                .map(|(i, p)| (*p, format!("sessão {}", i + 1), None))
                 .collect()
         };
         if list.len() < 2 {
@@ -927,7 +947,12 @@ impl Ilha {
         list.into_iter()
             .take(MAX_SLIMES)
             .zip(SLIME_TINTS)
-            .map(|((pose, project), tint)| (pose, project, tint))
+            .map(|((pose, project, title), tint)| Slime {
+                pose,
+                project,
+                title,
+                tint,
+            })
             .collect()
     }
 
@@ -959,6 +984,10 @@ impl Ilha {
             body,
             alpha,
             tired: self.debug_tired || self.limits.as_ref().is_some_and(Limits::nearly_out),
+            squash: self
+                .pose_changes
+                .iter()
+                .any(|(p, at)| *p == pose && at.elapsed() < SQUASH),
             night: self.debug_night || is_night(self.now),
         })
         .width(Length::Fixed(w))
@@ -1113,10 +1142,10 @@ impl Ilha {
             .align_y(Alignment::Center);
         if !slimes.is_empty() {
             // Várias sessões: um slime por sessão, com o projeto embaixo
-            // (âmbar se ela espera você).
-            body = body.extend(slimes.into_iter().map(|(pose, project, tint)| {
-                let label = caption(project).ellipsize(ONE_LINE);
-                let label = if pose == Pose::Waiting {
+            // (âmbar se ela espera você). Clicar foca o terminal dela.
+            body = body.extend(slimes.into_iter().map(|slime| {
+                let label = caption(slime.project).ellipsize(ONE_LINE);
+                let label = if slime.pose == Pose::Waiting {
                     label.class(cosmic::theme::Text::Color(Color {
                         a: alpha,
                         ..WAITING_AMBER
@@ -1124,14 +1153,17 @@ impl Ilha {
                 } else {
                     label
                 };
-                widget::column::with_children(vec![
-                    self.tinted_mascot(pose, MASCOT_MULTI, alpha, tint),
+                let column = widget::column::with_children(vec![
+                    self.tinted_mascot(slime.pose, MASCOT_MULTI, alpha, slime.tint),
                     label.into(),
                 ])
                 .spacing(4)
                 .width(Length::Fixed(mascot::size(MASCOT_MULTI).0 + 4.0))
-                .align_x(Alignment::Center)
-                .into()
+                .align_x(Alignment::Center);
+                mouse_area(column)
+                    .on_press(Message::FocusSession(slime.title))
+                    .interaction(mouse::Interaction::Pointer)
+                    .into()
             }));
         } else if let Some(pose) = self.mascot_pose() {
             // Clique: carinho (pulinho com coração).
@@ -3047,6 +3079,15 @@ fn icon_button_sized(
 
 /// Abre o app de uma notificação pelo nome do `.desktop`. O nome vem de
 /// outro processo, então só aceita caracteres de id de app.
+/// Um slime de uma sessão, com várias rodando.
+struct Slime {
+    pose: Pose,
+    project: String,
+    /// Título da sessão, para focar o terminal dela.
+    title: Option<String>,
+    tint: Color,
+}
+
 /// Pose de uma sessão, na mesma ordem de prioridade do mascote único.
 fn session_pose(s: &claude::LiveSession) -> Pose {
     if s.waiting {
@@ -3095,23 +3136,6 @@ fn pose_named(name: &str) -> Option<Pose> {
 /// Horário da touquinha: das 22h às 6h.
 fn is_night(now: DateTime<Local>) -> bool {
     !(6..22).contains(&now.hour())
-}
-
-/// A janela é de um terminal (ou editor com terminal), onde o Claude roda.
-fn is_terminal(app_id: &str) -> bool {
-    let id = app_id.to_lowercase();
-    [
-        "term",
-        "kitty",
-        "alacritty",
-        "foot",
-        "wezterm",
-        "ghostty",
-        "konsole",
-        "code",
-    ]
-    .iter()
-    .any(|k| id.contains(k))
 }
 
 fn launch_app(desktop_entry: &str) {
@@ -3222,6 +3246,8 @@ impl Application for Ilha {
             limits_fetching: false,
             mascot_t: 0.0,
             petted: None,
+            seen_poses: Vec::new(),
+            pose_changes: Vec::new(),
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
             // waiting|compacting|celebrating|oops|startled|petted|idle|bored|
             // napping|sleeping` fixa a pose.
@@ -3333,12 +3359,31 @@ impl Application for Ilha {
                 self.wave_t = self.wave_start.elapsed().as_secs_f32();
                 Task::none()
             }
+            Message::FocusSession(title) => {
+                fullscreen::focus(title);
+                Task::none()
+            }
             Message::PetMascot => {
                 self.petted = Some(Instant::now());
                 Task::none()
             }
             Message::MascotTick => {
                 self.mascot_t = self.wave_start.elapsed().as_secs_f32();
+                // Pose nova em algum slime: achata um instante.
+                let slimes = self.slimes();
+                let poses: Vec<Pose> = if slimes.is_empty() {
+                    self.mascot_pose().into_iter().collect()
+                } else {
+                    slimes.iter().map(|s| s.pose).collect()
+                };
+                let now = Instant::now();
+                self.pose_changes.retain(|(_, at)| at.elapsed() < SQUASH);
+                for (i, pose) in poses.iter().enumerate() {
+                    if self.seen_poses.get(i) != Some(pose) {
+                        self.pose_changes.push((*pose, now));
+                    }
+                }
+                self.seen_poses = poses;
                 Task::none()
             }
             Message::LimitsFetched(limits) => {
@@ -3594,8 +3639,13 @@ impl Application for Ilha {
                 Task::none()
             }
             Message::NotificationClicked => {
-                if let Some(entry) = self.notifications.pop_front().and_then(|n| n.desktop_entry) {
-                    launch_app(&entry);
+                if let Some(n) = self.notifications.pop_front() {
+                    if matches!(n.icon, notifications::Icon::Mascot(_)) {
+                        // Aviso do Claude: volta para o terminal da sessão.
+                        fullscreen::focus(n.session_title);
+                    } else if let Some(entry) = n.desktop_entry {
+                        launch_app(&entry);
+                    }
                 }
                 if self.notifications.is_empty() {
                     Task::none()

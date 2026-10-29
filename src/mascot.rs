@@ -149,8 +149,9 @@ fn stamp(out: &mut Vec<(i32, i32, Ink)>, art: &[&str], x0: i32, y0: i32, ink: fn
 }
 
 /// Pixels (coluna, linha, tinta) da `pose` no quadro `frame`; `tired` com o
-/// limite do plano quase no fim; `night` de noite (touquinha).
-fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, Ink)> {
+/// limite do plano quase no fim; `night` de noite (touquinha); `squash` no
+/// quadro em que a pose acabou de mudar (achata, como quem toma impulso).
+fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec<(i32, i32, Ink)> {
     let mut out = Vec::with_capacity(128);
     // Cansado, tudo anda na metade da velocidade.
     let frame = if tired { frame / 2 } else { frame };
@@ -173,7 +174,7 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, In
     let first = out.len();
 
     // Sentado no chão: corpo e brotinho uma linha abaixo (os olhos ficam).
-    let sit = i32::from(matches!(pose, Pose::Startled | Pose::Bored | Pose::Napping));
+    let sit = i32::from(squash || matches!(pose, Pose::Startled | Pose::Bored | Pose::Napping));
     // Bocejo: uns 2 s a cada 6.
     let yawn = pose == Pose::Bored && frame % 40 >= 26;
     // A touquinha não divide a cabeça com o capacete nem com a antena.
@@ -184,9 +185,9 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, In
         Pose::Working(Tool::Web) => {
             let tip = if phase(2) { Ink::Alert } else { Ink::Metal };
             out.extend([
-                (ANTENNA_X, TOP - 1 + dy, tip),
-                (ANTENNA_X, TOP + dy, Ink::Metal),
-                (ANTENNA_X, TOP + 1 + dy, Ink::Metal),
+                (ANTENNA_X, TOP - 1 + sit + dy, tip),
+                (ANTENNA_X, TOP + sit + dy, Ink::Metal),
+                (ANTENNA_X, TOP + 1 + sit + dy, Ink::Metal),
             ]);
         }
         _ if cap => {}
@@ -195,11 +196,7 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, In
         }
         _ => stamp(&mut out, &SPROUT_UP, 0, TOP + sit + dy, |_| Ink::Sprout),
     }
-    let body: &[&str] = if pose == Pose::Startled {
-        &SQUASHED
-    } else {
-        &BODY
-    };
+    let body: &[&str] = if sit == 1 { &SQUASHED } else { &BODY };
     stamp(&mut out, body, 0, TOP + 2 + sit + dy, |c| match c {
         'h' => Ink::Shine,
         _ => Ink::Body,
@@ -211,7 +208,7 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, In
         });
     }
     if pose == Pose::Working(Tool::Build) {
-        stamp(&mut out, &HAT, 0, TOP - 1 + dy, |c| match c {
+        stamp(&mut out, &HAT, 0, TOP - 1 + sit + dy, |c| match c {
             'g' => Ink::Sprout,
             'Y' => Ink::HatShine,
             _ => Ink::Hat,
@@ -505,6 +502,8 @@ pub struct Mascot {
     pub tired: bool,
     /// De noite: touquinha.
     pub night: bool,
+    /// A pose acabou de mudar.
+    pub squash: bool,
 }
 
 impl Mascot {
@@ -550,7 +549,7 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
         // Pixel inteiro: pixel art borrada perde a graça.
         let scale = (bounds.width / COLS as f32).floor().max(1.0);
         let index = (self.t / FRAME.as_secs_f32()) as u32;
-        for (x, y, ink) in pixels(self.pose, index, self.tired, self.night) {
+        for (x, y, ink) in pixels(self.pose, index, self.tired, self.night, self.squash) {
             let px = Path::rectangle(
                 Point::new(x as f32 * scale, y as f32 * scale),
                 Size::new(scale, scale),
@@ -589,7 +588,7 @@ mod tests {
         for pose in POSES {
             for frame in 0..200 {
                 for (tired, night) in [(false, false), (true, false), (false, true), (true, true)] {
-                    for (x, y, _) in pixels(pose, frame, tired, night) {
+                    for (x, y, _) in pixels(pose, frame, tired, night, false) {
                         assert!((0..COLS).contains(&x) && (0..ROWS).contains(&y));
                     }
                 }
@@ -599,7 +598,7 @@ mod tests {
 
     #[test]
     fn resting_sprite_is_symmetric() {
-        let px = pixels(Pose::Idle, 0, false, false);
+        let px = pixels(Pose::Idle, 0, false, false, false);
         for &(x, y, ink) in &px {
             if ink == Ink::Shine {
                 continue;
@@ -616,7 +615,7 @@ mod tests {
 
     #[test]
     fn sleeping_has_closed_eyes_and_a_z() {
-        let px = pixels(Pose::Sleeping, 0, false, false);
+        let px = pixels(Pose::Sleeping, 0, false, false, false);
         let eyes: Vec<_> = px.iter().filter(|p| p.2 == Ink::Eye).collect();
         assert_eq!(eyes.len(), 4);
         assert!(eyes.iter().all(|p| p.1 == TOP + EYE_ROW + 1));
@@ -626,7 +625,7 @@ mod tests {
     #[test]
     fn thinking_lights_the_dots_one_by_one() {
         let lit = |frame| {
-            pixels(Pose::Thinking, frame, false, false)
+            pixels(Pose::Thinking, frame, false, false, false)
                 .iter()
                 .filter(|p| p.2 == Ink::Eye && p.1 == CLOUD_AT.1 + 2)
                 .count()
@@ -636,7 +635,10 @@ mod tests {
 
     #[test]
     fn every_pose_has_its_own_look() {
-        let frames: Vec<_> = POSES.iter().map(|p| pixels(*p, 4, false, false)).collect();
+        let frames: Vec<_> = POSES
+            .iter()
+            .map(|p| pixels(*p, 4, false, false, false))
+            .collect();
         for (i, a) in frames.iter().enumerate() {
             for b in &frames[i + 1..] {
                 assert_ne!(a, b);
@@ -646,8 +648,8 @@ mod tests {
 
     #[test]
     fn working_wears_the_hat_and_swings() {
-        let down = pixels(Pose::Working(Tool::Build), 0, false, false);
-        let up = pixels(Pose::Working(Tool::Build), 2, false, false);
+        let down = pixels(Pose::Working(Tool::Build), 0, false, false, false);
+        let up = pixels(Pose::Working(Tool::Build), 2, false, false, false);
         assert!(down.iter().any(|p| p.2 == Ink::Hat));
         // O brotinho só aparece por cima do capacete.
         let top = down.iter().filter(|p| p.2 == Ink::Hat).map(|p| p.1).min();
@@ -662,7 +664,7 @@ mod tests {
 
     #[test]
     fn tired_has_bags_and_heavy_eyes() {
-        let px = pixels(Pose::Thinking, 0, true, false);
+        let px = pixels(Pose::Thinking, 0, true, false, false);
         assert_eq!(px.iter().filter(|p| p.2 == Ink::Bags).count(), 2);
         assert!(px.iter().any(|p| p.2 == Ink::Sweat));
         let eyes: Vec<_> = px.iter().filter(|p| p.2 == Ink::Eye && p.0 < 10).collect();
@@ -670,7 +672,7 @@ mod tests {
         assert!(eyes.iter().all(|p| p.1 == TOP + EYE_ROW + 1));
         // Metade da velocidade: as bolinhas do balão acendem a cada 4 quadros.
         let lit = |frame| {
-            pixels(Pose::Thinking, frame, true, false)
+            pixels(Pose::Thinking, frame, true, false, false)
                 .iter()
                 .filter(|p| p.2 == Ink::Eye && p.1 == CLOUD_AT.1 + 2)
                 .count()
@@ -680,7 +682,7 @@ mod tests {
 
     #[test]
     fn oops_has_wide_eyes_and_sweat() {
-        let px = pixels(Pose::Oops, 0, false, false);
+        let px = pixels(Pose::Oops, 0, false, false, false);
         assert_eq!(px.iter().filter(|p| p.2 == Ink::Eye).count(), 8);
         assert!(px.iter().any(|p| p.2 == Ink::Sweat));
     }
@@ -689,8 +691,8 @@ mod tests {
     fn startled_sits_lower_with_an_open_mouth() {
         let top =
             |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).min();
-        let idle = pixels(Pose::Idle, 0, false, false);
-        let sat = pixels(Pose::Startled, 0, false, false);
+        let idle = pixels(Pose::Idle, 0, false, false, false);
+        let sat = pixels(Pose::Startled, 0, false, false, false);
         assert!(top(&sat) > top(&idle));
         assert_eq!(sat.iter().filter(|p| p.2 == Ink::Eye).count(), 5);
     }
@@ -698,7 +700,7 @@ mod tests {
     #[test]
     fn petted_heart_rises() {
         let heart_top = |frame| {
-            pixels(Pose::Petted, frame, false, false)
+            pixels(Pose::Petted, frame, false, false, false)
                 .iter()
                 .filter(|p| p.2 == Ink::Heart && p.0 > 10)
                 .map(|p| p.1)
@@ -710,7 +712,7 @@ mod tests {
     #[test]
     fn bored_sits_and_yawns_now_and_then() {
         let mouth = |frame| {
-            pixels(Pose::Bored, frame, false, false)
+            pixels(Pose::Bored, frame, false, false, false)
                 .iter()
                 .filter(|p| p.2 == Ink::Eye && p.1 >= TOP + EYE_ROW + 2)
                 .count()
@@ -720,29 +722,45 @@ mod tests {
         let top =
             |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).min();
         assert!(
-            top(&pixels(Pose::Bored, 0, false, false)) > top(&pixels(Pose::Idle, 0, false, false))
+            top(&pixels(Pose::Bored, 0, false, false, false))
+                > top(&pixels(Pose::Idle, 0, false, false, false))
         );
     }
 
     #[test]
     fn night_swaps_the_sprout_for_a_cap() {
-        let px = pixels(Pose::Idle, 0, false, true);
+        let px = pixels(Pose::Idle, 0, false, true, false);
         assert!(px.iter().any(|p| p.2 == Ink::Cap));
         assert!(px.iter().all(|p| p.2 != Ink::Sprout));
         // O capacete fica sem touquinha.
-        let hat = pixels(Pose::Working(Tool::Build), 0, false, true);
+        let hat = pixels(Pose::Working(Tool::Build), 0, false, true, false);
         assert!(hat.iter().all(|p| p.2 != Ink::Cap));
     }
 
     #[test]
     fn sweeping_moves_the_broom() {
         let bristles = |frame| {
-            pixels(Pose::Sweeping, frame, false, false)
+            pixels(Pose::Sweeping, frame, false, false, false)
                 .iter()
                 .filter(|p| p.2 == Ink::Hat)
                 .map(|p| p.0)
                 .min()
         };
         assert_ne!(bristles(0), bristles(2));
+    }
+
+    #[test]
+    fn squash_flattens_without_leaving_the_grid() {
+        let top =
+            |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).min();
+        let bottom =
+            |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).max();
+        for pose in POSES {
+            let normal = pixels(pose, 0, false, false, false);
+            let squashed = pixels(pose, 0, false, false, true);
+            assert!(top(&squashed) >= top(&normal));
+            // Sentado ou achatado, o corpo continua inteiro na grade.
+            assert_eq!(bottom(&squashed), Some(ROWS - 1));
+        }
     }
 }

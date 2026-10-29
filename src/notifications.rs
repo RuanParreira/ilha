@@ -31,6 +31,9 @@ pub struct Notification {
     pub icon: Icon,
     /// Id do `.desktop` do app (dica `desktop-entry`), para abrir ao clicar.
     pub desktop_entry: Option<String>,
+    /// Avisos do Claude: título da sessão, para focar o terminal dela ao
+    /// clicar.
+    pub session_title: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +141,7 @@ fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notifica
             .join(" "),
         icon,
         desktop_entry,
+        session_title: None,
     }
 }
 
