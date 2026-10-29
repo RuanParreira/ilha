@@ -680,6 +680,11 @@ impl Tracker {
     fn ended(&self) -> HashMap<String, SystemTime> {
         let mut ended = self.marks("ended", ENDED_KEEP);
         ended.retain(|id, at| {
+            // Só sessões que têm log: consultas e sessões em segundo plano
+            // (`claude -p` sem persistência) também rodam o hook.
+            if !self.files.keys().any(|p| session_id(p) == *id) {
+                return false;
+            }
             let age = at.elapsed().unwrap_or_default();
             let Some(after) = age.checked_sub(ENDING_GRACE) else {
                 return true;
@@ -965,10 +970,18 @@ pub async fn fetch_limits() -> Option<Limits> {
         "claude".into()
     };
     let mut cmd = tokio::process::Command::new(program);
-    cmd.args(["-p", "--no-session-persistence", "/usage"])
-        .current_dir(home)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true);
+    // Sem hooks: senão o `SessionEnd` do usuário marcava esta consulta como
+    // uma sessão encerrada (e aparecia um slime se despedindo).
+    cmd.args([
+        "-p",
+        "--no-session-persistence",
+        "--settings",
+        r#"{"disableAllHooks":true}"#,
+        "/usage",
+    ])
+    .current_dir(home)
+    .stdin(std::process::Stdio::null())
+    .kill_on_drop(true);
     let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => out,
         Ok(Ok(out)) => {
@@ -1384,6 +1397,10 @@ mod tests {
         };
         tracker.read_new(&path);
         assert!(tracker.stats().active);
+
+        // Sessão sem log (ex.: `claude -p` em segundo plano): não se despede.
+        std::fs::write(marks.join("fantasma.ended"), "other").unwrap();
+        assert!(tracker.stats().leaving.is_none());
 
         // `/exit` no meio do turno: o hook marca, nada fecha o turno no log.
         std::thread::sleep(Duration::from_millis(20));

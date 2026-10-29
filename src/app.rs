@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use cosmic::app::{Core, Settings, Task};
 use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::clipboard::dnd::DndAction;
 use cosmic::iced::platform_specific::shell::commands::layer_surface::{
     Anchor, KeyboardInteractivity, Layer, get_layer_surface, set_input_zone,
     set_keyboard_interactivity,
@@ -38,6 +39,7 @@ use crate::media::{self, Command, Media};
 use crate::meter::{self, Meter};
 use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
+use crate::tray::{self, DragFiles, DropZone, Tray};
 use crate::volume::{self, AppStream, AppVolume, Volume};
 use crate::wave::{self, Wave};
 
@@ -81,6 +83,13 @@ const SLIME_TINTS: [Color; MAX_SLIMES] = [
     Color::from_rgb(0.78, 0.36, 0.4),
 ];
 const MASCOT_BIG: f32 = 4.0;
+/// Arrasto que saiu da ilha aberta por ele: espera isso antes de fechar
+/// (abrir muda a região da superfície e pode gerar um sai/entra).
+const TRAY_LEAVE_GRACE: Duration = Duration::from_millis(350);
+/// Quantos arquivos aparecem na bandeja (o resto vira "+N").
+const TRAY_SHOWN: usize = 5;
+/// Largura de cada arquivo na bandeja.
+const TRAY_TILE: f32 = 72.0;
 /// Quanto dura o carinho depois de um clique no mascote.
 const PETTED: Duration = Duration::from_millis(1500);
 /// Quanto dura o achatado quando a pose muda (um quadro e pouco).
@@ -138,10 +147,10 @@ const MAX_QUEUED_NOTIFICATIONS: usize = 5;
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const LOW_BATTERY: u8 = 15;
 /// Com o mouse em cima, a ilha fechada cresce este tanto (largura, altura).
-/// O conteúdo sem texto (capa, ondinhas, mascote) acompanha uma mola
+/// O conteúdo (capa, ondinhas, mascote, bandeja) acompanha uma mola
 /// própria, quadro a quadro, em pixels inteiros: desliza para as bordas e a
 /// capa aumenta. Cresce metade da largura, então, com o padding, não vaza do
-/// fundo. Texto (relógio) fica parado: re-layout por quadro faz tremer.
+/// fundo. O relógio fica parado: re-layout de texto por quadro faz tremer.
 const HOVER_GROW: (f32, f32) = (40.0, 6.0);
 /// Quantos pixels o fundo pode ficar abaixo do tamanho do modo (balanço da
 /// mola) sem esconder o conteúdo.
@@ -178,6 +187,8 @@ enum Mode {
     Hardware,
     /// Configurações de áudio.
     AudioSettings,
+    /// Bandeja de arquivos.
+    Tray,
     /// Notificação do sistema (a primeira da fila).
     Notification,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
@@ -195,6 +206,7 @@ impl Mode {
                 | Mode::Mixer
                 | Mode::Hardware
                 | Mode::AudioSettings
+                | Mode::Tray
         )
     }
 
@@ -205,6 +217,7 @@ impl Mode {
             Mode::Calendar => Some(Page::Calendar),
             Mode::Claude => Some(Page::Claude),
             Mode::Mixer | Mode::Hardware | Mode::AudioSettings => Some(Page::Mixer),
+            Mode::Tray => Some(Page::Tray),
             _ => None,
         }
     }
@@ -218,6 +231,7 @@ impl Mode {
             Mode::Expanded => (544.0, 262.0),
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (480.0, 316.0),
+            Mode::Tray => (480.0, 200.0),
             Mode::Mixer => (544.0, 326.0),
             Mode::Hardware => (544.0, 292.0),
             Mode::AudioSettings => (544.0, 250.0),
@@ -249,6 +263,8 @@ pub enum Page {
     Hardware,
     /// Configurações de áudio: saída, microfone e volume dele.
     AudioSettings,
+    /// Bandeja de arquivos (arrastar para a ilha e dela para fora).
+    Tray,
 }
 
 /// Qual menu suspenso está aberto.
@@ -351,6 +367,16 @@ struct Ilha {
     mascot_t: f32,
     /// Quando o mascote foi clicado por último.
     petted: Option<Instant>,
+    /// Bandeja de arquivos.
+    tray: Tray,
+    /// Um arrasto de arquivos está sobre a ilha.
+    drag_over: bool,
+    /// A ilha abriu sozinha por um arrasto (fecha quando ele sai, ou quando
+    /// o mouse sai depois de soltar: sem clique, ela não tem o foco que a
+    /// fecharia ao clicar fora).
+    drag_opened: bool,
+    /// Série da checagem de "o arrasto saiu mesmo".
+    drag_seq: u64,
     /// Poses na tela no último quadro (uma por slime).
     seen_poses: Vec<Pose>,
     /// Poses que acabaram de entrar e quando (para o achatado da troca).
@@ -394,6 +420,14 @@ pub enum Message {
     PositionTick,
     WaveTick,
     MascotTick,
+    /// Arrasto de arquivos entrou na ilha / saiu / foi solto (dados em
+    /// `text/uri-list`).
+    TrayEnter,
+    TrayLeave,
+    TrayLeaveCheck(u64),
+    TrayDrop(Vec<u8>),
+    TrayRemove(PathBuf),
+    TrayClear,
     PetMascot,
     /// Foca o terminal da sessão com esse título.
     FocusSession(Option<String>),
@@ -471,6 +505,7 @@ impl Ilha {
                 Page::Mixer if self.volume.is_some() => Mode::Mixer,
                 Page::Hardware if self.volume.is_some() => Mode::Hardware,
                 Page::AudioSettings if self.volume.is_some() => Mode::AudioSettings,
+                Page::Tray => Mode::Tray,
                 _ => Mode::Calendar,
             }
         } else {
@@ -547,17 +582,21 @@ impl Ilha {
     /// Tamanho em que o conteúdo é montado (ver `HOVER_GROW`).
     fn content_size(&self, mode: Mode) -> (f32, f32) {
         let (w, h) = mode.size();
-        let textless = mode == Mode::Media
+        // Só o relógio fica parado (texto longo; re-layout por quadro treme).
+        // A contagem da bandeja é um número curto, sem reticências.
+        let follows = mode == Mode::Media
             || (mode == Mode::Compact
-                && (self.badge_pose().is_some() || !self.slimes().is_empty()));
-        if !textless {
+                && (self.badge_pose().is_some()
+                    || !self.slimes().is_empty()
+                    || !self.tray.items.is_empty()));
+        if !follows {
             return (w, h);
         }
+        // Pares: centralizado, o conteúdo (mascote de 22 px, capa) não cai em
+        // meio pixel, o que borrava a pixel art e piscava quadro a quadro.
         let p = self.anim.hover();
-        (
-            ((w + p * HOVER_GROW.0 / 2.0) / 2.0).round() * 2.0,
-            (h + p * HOVER_GROW.1).round(),
-        )
+        let even = |v: f32| (v / 2.0).round() * 2.0;
+        (even(w + p * HOVER_GROW.0 / 2.0), even(h + p * HOVER_GROW.1))
     }
 
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
@@ -697,6 +736,8 @@ impl Ilha {
         }
         self.open = false;
         self.output_menu = false;
+        self.drag_opened = false;
+        self.drag_over = false;
         // Na próxima abertura, volta ao player e ao mês atual.
         self.page = Page::Player;
         self.month_offset = 0;
@@ -759,6 +800,7 @@ impl Ilha {
             Mode::Expanded => self.view_expanded(alpha),
             Mode::Calendar => self.view_calendar(alpha),
             Mode::Claude => self.view_claude(alpha),
+            Mode::Tray => self.view_tray(alpha),
             Mode::Mixer => self.view_mixer(alpha),
             Mode::Hardware => self.view_hardware(alpha),
             Mode::AudioSettings => self.view_audio_settings(alpha),
@@ -920,6 +962,19 @@ impl Ilha {
                 .width(Length::Fill)
                 .align_y(Alignment::Center)
                 .into();
+        }
+        // Arquivos na bandeja: ícone dela à esquerda, quantos à direita.
+        if !self.tray.items.is_empty() {
+            return widget::row::with_children(vec![
+                faded_icon(tray::ICON, 14, alpha).into(),
+                widget::Space::new().width(Length::Fill).into(),
+                text::caption(self.tray.items.len().to_string()).into(),
+                faded_icon("text-x-generic-symbolic", 12, alpha).into(),
+            ])
+            .spacing(4)
+            .width(Length::Fill)
+            .align_y(Alignment::Center)
+            .into();
         }
         text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
     }
@@ -1407,7 +1462,8 @@ impl Ilha {
         let art: Element<'_, Message> = match &self.art {
             Some((_, art)) => {
                 let p = self.anim.hover().min(1.0);
-                let side = (MINI_ART.0 + p * (MINI_ART.1 - MINI_ART.0)).round();
+                // Lado par, pelo mesmo motivo do `content_size`.
+                let side = ((MINI_ART.0 + p * (MINI_ART.1 - MINI_ART.0)) / 2.0).round() * 2.0;
                 album_art(&art.handle, side, side / 4.0, alpha)
             }
             None => faded_icon("audio-x-generic-symbolic", 14, alpha).into(),
@@ -1535,6 +1591,105 @@ impl Ilha {
             header = header.push(text::caption(format!("{}%", b.percent)));
         }
         header.into()
+    }
+
+    /// Bandeja: arquivos soltos na ilha, para arrastar dela para outro lugar,
+    /// numa área tracejada (acesa com um arrasto em cima).
+    fn view_tray(&self, alpha: f32) -> Element<'_, Message> {
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let count = self.tray.items.len();
+        let mut title = vec![
+            faded_icon(tray::ICON, 14, alpha).into(),
+            text::heading("Bandeja").into(),
+        ];
+        if count > 0 {
+            title.push(
+                text::caption(count.to_string())
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            );
+        }
+        title.push(widget::Space::new().width(Length::Fill).into());
+        if count > 0 {
+            title.push(ghost_button(
+                text::caption("Limpar").into(),
+                Message::TrayClear,
+                alpha,
+            ));
+        }
+        let title = widget::row::with_children(title)
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        let zone_color = if self.drag_over {
+            Color {
+                a: alpha,
+                ..CLAUDE_ORANGE
+            }
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.25 * alpha)
+        };
+        // Com itens, um arrasto por cima só acende a borda: trocar os itens
+        // pelo aviso tirava da tela o item sendo arrastado para fora (o
+        // cursor começa sobre a ilha), e o fim do arrasto se perdia.
+        let inside: Element<'_, Message> = if count == 0 {
+            widget::column::with_children(vec![
+                faded_icon(tray::ICON, 28, alpha).into(),
+                text::caption(if self.drag_over {
+                    "Solte para guardar aqui"
+                } else {
+                    "Arraste arquivos até a ilha"
+                })
+                .class(cosmic::theme::Text::Color(dim))
+                .into(),
+            ])
+            .spacing(6)
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            let mut tiles: Vec<Element<'_, Message>> = self
+                .tray
+                .items
+                .iter()
+                // Os mais recentes primeiro.
+                .rev()
+                .take(TRAY_SHOWN)
+                .map(|path| tray_tile(path, alpha))
+                .collect();
+            if count > TRAY_SHOWN {
+                tiles.push(
+                    text::body(format!("+{}", count - TRAY_SHOWN))
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
+                );
+            }
+            widget::row::with_children(tiles)
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let zone = Stack::with_children(vec![
+            canvas(DropZone {
+                color: zone_color,
+                radius: 14.0,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            container(inside)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        widget::column::with_children(vec![self.header(alpha), title.into(), zone.into()])
+            .spacing(10)
+            .padding([12, 0])
+            .into()
     }
 
     fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
@@ -1826,11 +1981,14 @@ impl Ilha {
                 self.claude.is_some(),
             ),
         ]);
-        let right = side(vec![nav(
-            "audio-volume-high-symbolic",
-            Page::Mixer,
-            self.volume.is_some(),
-        )]);
+        let right = side(vec![
+            nav(
+                "audio-volume-high-symbolic",
+                Page::Mixer,
+                self.volume.is_some(),
+            ),
+            nav(tray::ICON, Page::Tray, true),
+        ]);
         let sides = widget::row::with_children(vec![
             left.into(),
             widget::Space::new()
@@ -2415,6 +2573,11 @@ fn tinted_bar(frac: f32, color: Color, alpha: f32, girth: u16) -> Element<'stati
 /// descarta a transparência dela; só o `opacity` do ícone funciona. Sem isso
 /// os ícones aparecem antes da ilha abrir (e ficam depois de ela fechar).
 fn faded_icon(name: &str, size: u16, alpha: f32) -> icon::Icon {
+    if name == tray::ICON {
+        let mut handle = icon::from_svg_bytes(tray::ICON_SVG);
+        handle.symbolic = true;
+        return handle.icon().size(size).opacity(alpha);
+    }
     icon::from_name(name).size(size).icon().opacity(alpha)
 }
 
@@ -2576,6 +2739,74 @@ fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
         })
         .apply(container)
         .max_width(OUTPUT_CHIP_MAX)
+        .into()
+}
+
+/// Um arquivo da bandeja: ícone e nome; arraste para fora (cópia ou
+/// movido, como o destino decidir) e ele sai da bandeja; o × também tira.
+fn tray_tile(path: &std::path::Path, alpha: f32) -> Element<'static, Message> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let icon_name = tray::icon_name(path);
+    let tile = widget::column::with_children(vec![
+        faded_icon(icon_name, 40, alpha).into(),
+        text::caption(name).size(11).ellipsize(ONE_LINE).into(),
+    ])
+    .spacing(4)
+    .width(Length::Fixed(TRAY_TILE))
+    .align_x(Alignment::Center);
+    let uris = tray::to_uri_list(&[path.to_owned()]);
+    let drag = widget::dnd_source::<Message, DragFiles>(tile)
+        .drag_content(move || DragFiles(uris.clone()))
+        .drag_icon(move |offset| {
+            (
+                icon::from_name(icon_name).size(40).icon().into(),
+                cosmic::iced::core::widget::tree::State::None,
+                offset,
+            )
+        })
+        // Solto num destino (copiado ou movido), sai da bandeja; cancelado,
+        // fica.
+        .on_finish(Some(Message::TrayRemove(path.to_owned())));
+    let remove = ghost_button(
+        faded_icon("window-close-symbolic", 10, alpha).into(),
+        Message::TrayRemove(path.to_owned()),
+        alpha,
+    );
+    Stack::with_children(vec![
+        drag.into(),
+        container(remove)
+            .width(Length::Fixed(TRAY_TILE))
+            .align_x(Alignment::End)
+            .into(),
+    ])
+    .into()
+}
+
+/// Botão discreto: só o conteúdo, com fundo leve no hover.
+fn ghost_button(
+    content: Element<'static, Message>,
+    on_press: Message,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let style = move |highlighted: bool| button::Style {
+        text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha)),
+        icon_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha)),
+        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into()),
+        border_radius: 6.0.into(),
+        ..Default::default()
+    };
+    button::custom(content)
+        .padding([3, 6])
+        .on_press(on_press)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
         .into()
 }
 
@@ -3310,13 +3541,14 @@ impl Application for Ilha {
             art: None,
             event: None,
             event_seq: 0,
-            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|mixer` abre já nessa página.
+            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|mixer|tray` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
                 Ok("calendar") => Page::Calendar,
                 Ok("claude") => Page::Claude,
                 Ok("mixer") => Page::Mixer,
                 Ok("hardware") => Page::Hardware,
                 Ok("settings") => Page::AudioSettings,
+                Ok("tray") => Page::Tray,
                 _ => Page::Player,
             },
             month_offset: 0,
@@ -3326,6 +3558,10 @@ impl Application for Ilha {
             limits_fetching: false,
             mascot_t: 0.0,
             petted: None,
+            tray: Tray::load(),
+            drag_over: false,
+            drag_opened: false,
+            drag_seq: 0,
             seen_poses: Vec::new(),
             pose_changes: Vec::new(),
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
@@ -3402,6 +3638,11 @@ impl Application for Ilha {
             // O cursor sobre a ilha só segura notificações; abrir é no clique.
             Message::Hover(hovered) => {
                 self.hovered = hovered;
+                // Aberta por um arrasto: depois de soltar, fecha quando o
+                // mouse sai (sem clique, não há foco para perder).
+                if !hovered && self.drag_opened && !self.drag_over {
+                    return Task::batch([self.close(), self.retarget()]);
+                }
                 self.anim
                     .set_target(self.target_size(self.shown), Motion::SNAPPY);
                 self.anim.set_hover(self.hover_grown(self.shown));
@@ -3422,12 +3663,14 @@ impl Application for Ilha {
                 }
                 self.open = true;
                 // Abre no que a ilha fechada mostrava: mídia → player,
-                // mascote → Claude, relógio → calendário.
+                // mascote → Claude, bandeja → bandeja, relógio → calendário.
                 if self.shown == Mode::Media {
                     self.page = Page::Player;
                 } else if self.shown == Mode::Compact {
                     self.page = if self.badge_pose().is_some() || !self.slimes().is_empty() {
                         Page::Claude
+                    } else if !self.tray.items.is_empty() {
+                        Page::Tray
                     } else {
                         Page::Calendar
                     };
@@ -3465,6 +3708,53 @@ impl Application for Ilha {
             }
             Message::FocusSession(title) => {
                 fullscreen::focus(title);
+                Task::none()
+            }
+            Message::TrayEnter => {
+                self.drag_over = true;
+                if !self.open && !self.fullscreen {
+                    self.open = true;
+                    self.drag_opened = true;
+                }
+                self.page = Page::Tray;
+                Task::none()
+            }
+            Message::TrayLeave => {
+                self.drag_over = false;
+                if !self.drag_opened {
+                    return Task::none();
+                }
+                // Abrir muda a região da superfície e pode gerar um sai/entra
+                // em seguida: só fecha se não voltou logo.
+                self.drag_seq += 1;
+                let seq = self.drag_seq;
+                cosmic::task::future(async move {
+                    tokio::time::sleep(TRAY_LEAVE_GRACE).await;
+                    Message::TrayLeaveCheck(seq)
+                })
+            }
+            Message::TrayLeaveCheck(seq) => {
+                if seq == self.drag_seq && !self.drag_over && self.drag_opened {
+                    self.close()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::TrayDrop(data) => {
+                self.drag_over = false;
+                if self.tray.add(tray::parse_uri_list(&data)) {
+                    self.tray.save();
+                }
+                Task::none()
+            }
+            Message::TrayRemove(path) => {
+                self.tray.items.retain(|p| *p != path);
+                self.tray.save();
+                Task::none()
+            }
+            Message::TrayClear => {
+                self.tray.items.clear();
+                self.tray.save();
                 Task::none()
             }
             Message::PetMascot => {
@@ -3840,14 +4130,23 @@ impl Application for Ilha {
             .height(Length::Fill);
         // Fechada: um clique em qualquer parte abre. (Notificações têm o
         // próprio clique, que abre o app.)
-        if self.open || self.shown == Mode::Notification {
+        let island: Element<'_, Message> = if self.open || self.shown == Mode::Notification {
             layers.into()
         } else {
             mouse_area(layers)
                 .on_press(Message::Open)
                 .interaction(mouse::Interaction::Pointer)
                 .into()
-        }
+        };
+        // Arrastar arquivos para a ilha abre a bandeja. Pede cópia: a ilha só
+        // guarda o caminho, e "mover" deixaria a origem apagar o arquivo.
+        widget::dnd_destination(island, vec![tray::URI_LIST.into()])
+            .action(DndAction::Copy)
+            .preferred_action(DndAction::Copy)
+            .on_enter(|_, _, _| Message::TrayEnter)
+            .on_leave(|| Message::TrayLeave)
+            .on_finish(|_, data, _, _, _| Message::TrayDrop(data))
+            .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {

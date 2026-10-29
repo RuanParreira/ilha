@@ -66,6 +66,11 @@ Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando ap
 - [x] **De noite** (22h às 6h): touquinha azul com pompom no lugar do brotinho (menos com capacete ou antena).
 - [ ] Limitação conhecida: não há hook de "aprovado"; aprovado um comando longo, ele segue acenando até o comando terminar.
 
+### Bandeja de arquivos
+- [x] Arrastar arquivos para a ilha (abre na bandeja) e dela para outra pasta ou app; lista persistida
+- [ ] Rolagem ou grade com mais de 5 itens (hoje o resto vira "+N")
+- [ ] Arrastar vários itens de uma vez para fora
+
 ### Comportamento
 - [ ] Suporte a múltiplos monitores (hoje `IcedOutput::Active`)
 
