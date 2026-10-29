@@ -1,4 +1,5 @@
-//! Detecta janela em tela cheia na área de trabalho visível.
+//! Detecta janela em tela cheia na área de trabalho visível e qual janela
+//! está focada.
 //!
 //! Abre uma conexão Wayland própria, numa thread, só para ouvir
 //! `zcosmic_toplevel_info` (estado das janelas) e `ext_workspace` (qual área
@@ -21,10 +22,18 @@ use futures::SinkExt;
 use futures::channel::mpsc::Sender;
 use futures::executor::block_on;
 
-/// Stream que emite `true`/`false` sempre que muda a existência de uma
-/// janela em tela cheia na área de trabalho ativa.
-pub fn watch() -> impl futures::Stream<Item = bool> {
-    cosmic::iced::stream::channel(4, |tx: Sender<bool>| async move {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Windows {
+    /// Há janela em tela cheia na área de trabalho ativa.
+    pub fullscreen: bool,
+    /// `app_id` da janela focada, se houver. (O título não: terminais o
+    /// animam, o que mandaria uma mensagem por quadro.)
+    pub focused: Option<String>,
+}
+
+/// Stream que emite o estado das janelas sempre que ele muda.
+pub fn watch() -> impl futures::Stream<Item = Windows> {
+    cosmic::iced::stream::channel(4, |tx: Sender<Windows>| async move {
         std::thread::Builder::new()
             .name("ilha-fullscreen".into())
             .spawn(move || {
@@ -38,7 +47,7 @@ pub fn watch() -> impl futures::Stream<Item = bool> {
     })
 }
 
-fn run(tx: Sender<bool>) -> anyhow::Result<()> {
+fn run(tx: Sender<Windows>) -> anyhow::Result<()> {
     let conn = Connection::connect_to_env()?;
     let (globals, event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
@@ -71,8 +80,8 @@ struct State {
     output_state: OutputState,
     workspace_state: WorkspaceState,
     toplevel_info_state: ToplevelInfoState,
-    tx: Sender<bool>,
-    last: Option<bool>,
+    tx: Sender<Windows>,
+    last: Option<Windows>,
 }
 
 impl State {
@@ -96,11 +105,24 @@ impl State {
         })
     }
 
+    fn focused(&self) -> Option<String> {
+        self.toplevel_info_state
+            .toplevels()
+            .find(|t| {
+                t.state
+                    .contains(&zcosmic_toplevel_handle_v1::State::Activated)
+            })
+            .map(|t| t.app_id.clone())
+    }
+
     fn publish(&mut self) {
-        let now = self.fullscreen();
-        if self.last != Some(now) {
-            self.last = Some(now);
-            tracing::debug!(fullscreen = now, "tela cheia mudou");
+        let now = Windows {
+            fullscreen: self.fullscreen(),
+            focused: self.focused(),
+        };
+        if self.last.as_ref() != Some(&now) {
+            tracing::debug!(?now, "janelas mudaram");
+            self.last = Some(now.clone());
             let _ = block_on(self.tx.send(now));
         }
     }

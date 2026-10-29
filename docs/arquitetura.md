@@ -21,7 +21,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/shape.rs` | `canvas::Program` que desenha a silhueta: topo reto, "orelhas" côncavas, cantos de baixo arredondados |
 | `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
-| `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? |
+| `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? Qual `app_id` está focado (avisos do Claude só fora do terminal)? |
 | `src/calendar.rs` | Grade do mês (6 semanas, domingo primeiro) e nomes em pt-BR; tem testes |
 | `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo; limites do plano via `claude -p --no-session-persistence /usage`; tem testes |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |

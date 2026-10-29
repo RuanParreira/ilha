@@ -39,6 +39,8 @@ pub enum Icon {
     Image(image::Handle),
     /// Nome de ícone do tema.
     Named(String),
+    /// Mascote do Claude (avisos da própria ilha).
+    Mascot(crate::mascot::Pose),
     None,
 }
 
@@ -139,7 +141,7 @@ fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notifica
     }
 }
 
-fn do_not_disturb() -> bool {
+pub fn do_not_disturb() -> bool {
     let Some(home) = std::env::var_os("HOME") else {
         return false;
     };

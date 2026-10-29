@@ -329,6 +329,8 @@ struct Ilha {
     notification_seq: u64,
     /// Há janela em tela cheia na área de trabalho ativa.
     fullscreen: bool,
+    /// `app_id` da janela focada.
+    focused: Option<String>,
     /// Aberta por um clique; fecha ao perder o foco (clique fora) ou com Esc.
     open: bool,
     /// Modo cujo conteúdo está sendo mostrado.
@@ -389,7 +391,7 @@ pub enum Message {
     NotificationClicked,
     NotificationReceived(Notification),
     NotificationExpired(u64),
-    Fullscreen(bool),
+    Fullscreen(fullscreen::Windows),
     VolumeChanged(Volume),
     EventExpired(u64),
     MediaLingerExpired(u64),
@@ -698,6 +700,7 @@ impl Ilha {
         let icon: Element<'_, Message> = match &n.icon {
             notifications::Icon::Image(handle) => album_art(handle, 36.0, 8.0, alpha),
             notifications::Icon::Named(name) => faded_icon(name.as_str(), 32, alpha).into(),
+            notifications::Icon::Mascot(pose) => self.mascot(*pose, MASCOT_SMALL, alpha),
             notifications::Icon::None => {
                 faded_icon("preferences-system-notifications-symbolic", 24, alpha).into()
             }
@@ -736,6 +739,46 @@ impl Ilha {
             .on_press(Message::NotificationClicked)
             .interaction(mouse::Interaction::Pointer)
             .into()
+    }
+
+    fn push_notification(&mut self, n: Notification) -> Task<Message> {
+        self.notifications.push_back(n);
+        // Fila longa demais: descarta as mais antigas ainda não vistas.
+        while self.notifications.len() > MAX_QUEUED_NOTIFICATIONS {
+            self.notifications.remove(1);
+        }
+        if self.notifications.len() == 1 {
+            self.arm_notification(NOTIFICATION_DURATION)
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Aviso quando o Claude termina o turno ou pede aprovação com você em
+    /// outra janela (no terminal você já está vendo).
+    fn claude_notice(&self, stats: &ClaudeStats) -> Option<Notification> {
+        let before = self.claude.as_ref()?;
+        let (summary, pose) = if stats.waiting && !before.waiting {
+            ("Claude precisa de você", Pose::Waiting)
+        } else if stats.celebrating && !before.celebrating && !stats.waiting {
+            ("Claude terminou", Pose::Celebrating)
+        } else {
+            return None;
+        };
+        if self.focused.as_deref().is_some_and(is_terminal) || notifications::do_not_disturb() {
+            return None;
+        }
+        Some(Notification {
+            app: "Claude Code".to_owned(),
+            summary: summary.to_owned(),
+            body: stats
+                .session
+                .as_ref()
+                .map(|s| s.project.clone())
+                .unwrap_or_default(),
+            icon: notifications::Icon::Mascot(pose),
+            desktop_entry: None,
+        })
     }
 
     /// Agenda o fim da notificação da frente da fila.
@@ -2850,6 +2893,23 @@ fn icon_button_sized(
 
 /// Abre o app de uma notificação pelo nome do `.desktop`. O nome vem de
 /// outro processo, então só aceita caracteres de id de app.
+/// A janela é de um terminal (ou editor com terminal), onde o Claude roda.
+fn is_terminal(app_id: &str) -> bool {
+    let id = app_id.to_lowercase();
+    [
+        "term",
+        "kitty",
+        "alacritty",
+        "foot",
+        "wezterm",
+        "ghostty",
+        "konsole",
+        "code",
+    ]
+    .iter()
+    .any(|k| id.contains(k))
+}
+
 fn launch_app(desktop_entry: &str) {
     let valid = !desktop_entry.is_empty()
         && !desktop_entry.starts_with('-')
@@ -2975,6 +3035,7 @@ impl Application for Ilha {
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,
+            focused: None,
             latest_media: None,
             linger: None,
             linger_seq: 0,
@@ -3304,8 +3365,10 @@ impl Application for Ilha {
                 Task::none()
             }
             Message::ClaudeChanged(stats) => {
+                let notice = self.claude_notice(&stats);
                 self.claude = Some(stats);
-                self.refresh_limits(None)
+                let notify = notice.map_or_else(Task::none, |n| self.push_notification(n));
+                Task::batch([notify, self.refresh_limits(None)])
             }
             Message::ShowPage(page) => {
                 self.page = page;
@@ -3332,18 +3395,7 @@ impl Application for Ilha {
                     self.arm_notification(NOTIFICATION_DURATION)
                 }
             }
-            Message::NotificationReceived(n) => {
-                self.notifications.push_back(n);
-                // Fila longa demais: descarta as mais antigas ainda não vistas.
-                while self.notifications.len() > MAX_QUEUED_NOTIFICATIONS {
-                    self.notifications.remove(1);
-                }
-                if self.notifications.len() == 1 {
-                    self.arm_notification(NOTIFICATION_DURATION)
-                } else {
-                    Task::none()
-                }
-            }
+            Message::NotificationReceived(n) => self.push_notification(n),
             Message::NotificationExpired(seq) if seq == self.notification_seq => {
                 if self.hovered {
                     // Mouse em cima: a pessoa está lendo.
@@ -3358,7 +3410,9 @@ impl Application for Ilha {
                 }
             }
             Message::NotificationExpired(_) => Task::none(),
-            Message::Fullscreen(fullscreen) => {
+            Message::Fullscreen(windows) => {
+                self.focused = windows.focused;
+                let fullscreen = windows.fullscreen;
                 self.fullscreen = fullscreen;
                 self.hovered &= !fullscreen;
                 if fullscreen {
@@ -3470,6 +3524,10 @@ impl Application for Ilha {
         let mascot_shown = match self.shown {
             Mode::Claude => self.mascot_pose().is_some(),
             Mode::Compact => self.badge_pose().is_some(),
+            Mode::Notification => self
+                .notifications
+                .front()
+                .is_some_and(|n| matches!(n.icon, notifications::Icon::Mascot(_))),
             _ => false,
         };
         if mascot_shown {
