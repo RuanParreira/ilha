@@ -70,6 +70,8 @@ const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Tamanho do pixel de arte do mascote na ilha fechada e na página do Claude.
 const MASCOT_SMALL: f32 = 2.0;
 const MASCOT_BIG: f32 = 4.0;
+/// Quanto dura o carinho depois de um clique no mascote.
+const PETTED: Duration = Duration::from_millis(1500);
 /// Intervalo mínimo entre consultas de `claude /usage`, por situação.
 /// Mascote esperando aprovação.
 const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
@@ -319,6 +321,8 @@ struct Ilha {
     limits_fetching: bool,
     /// Tempo da animação do mascote (s).
     mascot_t: f32,
+    /// Quando o mascote foi clicado por último.
+    petted: Option<Instant>,
     /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
     debug_pose: Option<Pose>,
     /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
@@ -354,6 +358,7 @@ pub enum Message {
     PositionTick,
     WaveTick,
     MascotTick,
+    PetMascot,
     LimitsFetched(Option<Limits>),
     ArtLoaded(PathBuf, Option<Art>),
     SetVolume(u8),
@@ -814,6 +819,9 @@ impl Ilha {
         if self.debug_pose.is_some() {
             return self.debug_pose;
         }
+        if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
+            return Some(Pose::Petted);
+        }
         // Pedido de aprovação passa na frente: é o que precisa de você.
         Some(if stats.waiting {
             Pose::Waiting
@@ -844,7 +852,11 @@ impl Ilha {
         let (w, h) = mascot::size(scale);
         canvas(Mascot {
             pose,
-            t: self.mascot_t,
+            // O carinho conta do clique: o coração sempre sobe do começo.
+            t: match self.petted {
+                Some(at) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
+                _ => self.mascot_t,
+            },
             body: CLAUDE_ORANGE,
             alpha,
             tired: self.debug_tired || self.limits.as_ref().is_some_and(Limits::nearly_out),
@@ -1000,7 +1012,12 @@ impl Ilha {
             .spacing(12)
             .align_y(Alignment::Center);
         if let Some(pose) = self.mascot_pose() {
-            body = body.push(self.mascot(pose, MASCOT_BIG, alpha));
+            // Clique: carinho (pulinho com coração).
+            body = body.push(
+                mouse_area(self.mascot(pose, MASCOT_BIG, alpha))
+                    .on_press(Message::PetMascot)
+                    .interaction(mouse::Interaction::Pointer),
+            );
         }
         let body = body.push(
             widget::column::with_children(about)
@@ -2070,6 +2087,7 @@ fn pose_label(pose: Pose) -> Option<&'static str> {
         Pose::Celebrating => "pronto!",
         Pose::Oops => "ops, deu erro",
         Pose::Startled => "interrompido",
+        Pose::Petted => "oi!",
         Pose::Idle | Pose::Sleeping => return None,
     })
 }
@@ -3026,8 +3044,9 @@ impl Application for Ilha {
             limits_at: None,
             limits_fetching: false,
             mascot_t: 0.0,
+            petted: None,
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
-            // waiting|celebrating|oops|startled|idle|sleeping` fixa a pose.
+            // waiting|celebrating|oops|startled|petted|idle|sleeping` fixa a pose.
             debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
                 Ok("thinking") => Some(Pose::Thinking),
                 Ok("working") => Some(Pose::Working(claude::Tool::Build)),
@@ -3039,6 +3058,7 @@ impl Application for Ilha {
                 Ok("celebrating") => Some(Pose::Celebrating),
                 Ok("oops") => Some(Pose::Oops),
                 Ok("startled") => Some(Pose::Startled),
+                Ok("petted") => Some(Pose::Petted),
                 Ok("idle") => Some(Pose::Idle),
                 Ok("sleeping") => Some(Pose::Sleeping),
                 _ => None,
@@ -3139,6 +3159,10 @@ impl Application for Ilha {
             Message::PositionTick => self.refresh_player(),
             Message::WaveTick => {
                 self.wave_t = self.wave_start.elapsed().as_secs_f32();
+                Task::none()
+            }
+            Message::PetMascot => {
+                self.petted = Some(Instant::now());
                 Task::none()
             }
             Message::MascotTick => {

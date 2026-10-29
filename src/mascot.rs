@@ -6,7 +6,7 @@
 //! terminar um turno, pula com estrelinhas; quando uma ferramenta falha, toma
 //! um susto (olhos arregalados, tremendo, gota de suor); parado, pisca de vez
 //! em quando; dorme (olhos fechados, "z" subindo) quando o limite do plano
-//! acaba; interrompido, cai sentado (achatado, boca aberta, poeirinha). Com o
+//! acaba; clicado, pula corado com um coração subindo; interrompido, cai sentado (achatado, boca aberta, poeirinha). Com o
 //! limite quase no fim fica cansado em qualquer pose: olheiras,
 //! pálpebras pesadas, suando e tudo mais devagar.
 //!
@@ -52,6 +52,8 @@ const SQUASHED: [&str; 6] = [
     "ooooooooooo",
     ".ooooooooo.",
 ];
+/// Coração 5×4 do carinho.
+const HEART: [&str; 4] = ["hh.hh", "hhhhh", ".hhh.", "..h.."];
 /// Capacete de obra, das linhas -1 a 2 do sprite (cobre o topo do corpo). As
 /// folhas do brotinho escapam por cima. `y` amarelo, `Y` friso claro.
 const HAT: [&str; 4] = ["....g.g....", "....yYy....", "...yyYyy...", ".yyyyyyyyy."];
@@ -87,6 +89,8 @@ pub enum Pose {
     Oops,
     /// Você interrompeu o turno: cai sentado.
     Startled,
+    /// Clicaram nele.
+    Petted,
     Idle,
     /// Limite do plano esgotado.
     Sleeping,
@@ -115,6 +119,8 @@ enum Ink {
     Sweat,
     /// Olheiras.
     Bags,
+    /// Coração e bochechas coradas.
+    Heart,
 }
 
 /// Desenha `art` com o canto em (`x0`, `y0`); `.` é vazio.
@@ -142,6 +148,7 @@ fn pixels(pose: Pose, frame: u32, tired: bool) -> Vec<(i32, i32, Ink)> {
         Pose::Waiting if phase(4) => -1,
         // Pulos de alegria.
         Pose::Celebrating if phase(2) => -2,
+        Pose::Petted if phase(2) => -1,
         _ => 0,
     };
     // Tremendo de susto, em rajadas, de um lado para o outro.
@@ -197,7 +204,16 @@ fn pixels(pose: Pose, frame: u32, tired: bool) -> Vec<(i32, i32, Ink)> {
     for (i, col) in EYES.into_iter().enumerate() {
         let x = col + look;
         let y = TOP + EYE_ROW + dy;
-        if pose == Pose::Oops {
+        if pose == Pose::Petted {
+            // Felizes (^) e corados por fora.
+            let outer = if i == 0 { x - 1 } else { x + 1 };
+            out.extend([
+                (x - 1, y + 1, Ink::Eye),
+                (x, y, Ink::Eye),
+                (x + 1, y + 1, Ink::Eye),
+                (outer, y + 2, Ink::Heart),
+            ]);
+        } else if pose == Pose::Oops {
             // Arregalados: 2×2.
             let inner = if i == 0 { x + 1 } else { x - 1 };
             out.extend([
@@ -369,6 +385,11 @@ fn pixels(pose: Pose, frame: u32, tired: bool) -> Vec<(i32, i32, Ink)> {
             };
             out.extend(stars.map(|(x, y)| (x, y, Ink::Alert)));
         }
+        // Coração subindo devagar a partir do clique.
+        Pose::Petted => {
+            let y = 4 - (frame / 2).min(4) as i32;
+            stamp(&mut out, &HEART, 11, y, |_| Ink::Heart);
+        }
         // Boca aberta, "!" piscando e poeirinha do tombo.
         Pose::Startled => {
             out.push((5, TOP + EYE_ROW + 2, Ink::Eye));
@@ -447,6 +468,7 @@ impl Mascot {
             Ink::Buddy => Color::from_rgb(0.45, 0.56, 0.96),
             Ink::Sweat => Color::from_rgb(0.55, 0.8, 1.0),
             Ink::Bags => Color::from_rgb(0.5, 0.22, 0.2),
+            Ink::Heart => Color::from_rgb(1.0, 0.42, 0.55),
         };
         Color {
             a: self.alpha,
@@ -485,7 +507,7 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
 mod tests {
     use super::*;
 
-    const POSES: [Pose; 12] = [
+    const POSES: [Pose; 13] = [
         Pose::Thinking,
         Pose::Working(Tool::Build),
         Pose::Working(Tool::Write),
@@ -496,6 +518,7 @@ mod tests {
         Pose::Celebrating,
         Pose::Oops,
         Pose::Startled,
+        Pose::Petted,
         Pose::Idle,
         Pose::Sleeping,
     ];
@@ -609,5 +632,17 @@ mod tests {
         let sat = pixels(Pose::Startled, 0, false);
         assert!(top(&sat) > top(&idle));
         assert_eq!(sat.iter().filter(|p| p.2 == Ink::Eye).count(), 5);
+    }
+
+    #[test]
+    fn petted_heart_rises() {
+        let heart_top = |frame| {
+            pixels(Pose::Petted, frame, false)
+                .iter()
+                .filter(|p| p.2 == Ink::Heart && p.0 > 10)
+                .map(|p| p.1)
+                .min()
+        };
+        assert!(heart_top(8) < heart_top(0));
     }
 }

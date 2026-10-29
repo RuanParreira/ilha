@@ -51,14 +51,14 @@
 - [ ] Se o parser de texto do `/usage` quebrar numa atualização do Claude Code: migrar para o `get_usage` do protocolo de controle (JSON estruturado).
 
 ### Mascote do Claude
-Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando aprovação (hooks), comemorando, interrompido (sentado), erro (susto), cansado (≥90%), parado, dormindo (limite). Ideias, em ordem de prioridade:
+Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando aprovação (hooks), comemorando, carinho (clique), interrompido (sentado), erro (susto), cansado (≥90%), parado, dormindo (limite). Ideias, em ordem de prioridade:
 - [x] **Aviso de "pronto!"**: fim do turno ou pedido de aprovação com você fora do terminal (janela focada via `zcosmic_toplevel_info`, `is_terminal` pelo `app_id`) → notificação na ilha com o mascote. Clicar só dispensa.
 - [ ] Clicar no aviso foca o terminal do Claude (`zcosmic_toplevel_manager`; achar a janela certa entre vários terminais é o difícil: o título tem o nome da sessão, mas com spinner animado).
 - [x] **Erro de ferramenta**: `"is_error":true` no `tool_result` → gota de suor, olhos arregalados.
 - [x] **Limite quase no fim** (≥90% na sessão ou semana, via `/usage`) → cansado: olheira, suando, pula mais devagar.
 - [x] **Você interrompeu**: `"text":"[Request interrupted by user` → susto com "!" e cai sentado.
 - [ ] **Várias sessões**: mais de um turno aberto ao mesmo tempo → um slime por sessão, lado a lado.
-- [ ] **Clique no mascote**: pulinho ou coraçãozinho.
+- [x] **Clique no mascote** (página do Claude): pulinho corado com coração subindo.
 - [ ] **Compactando o contexto** (`/compact`): linha `compact_boundary` no log (conferir o formato) → varre com uma vassourinha.
 - [ ] **Parado há muito tempo**: senta, boceja; depois de horas cochila (sem o "z", que é do limite).
 - [ ] **De noite** (depois das 22h): touquinha de dormir.
