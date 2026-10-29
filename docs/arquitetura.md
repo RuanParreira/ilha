@@ -40,7 +40,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | Modo | Quando | Tamanho |
 |---|---|---|
 | `Compact` | padrão (relógio, ou o mascote como atividade ao vivo) | 320×32 (altura do painel; mesma largura do modo mídia) |
-| `Media` | (título + ondinhas na cor da capa no lugar do relógio) algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
+| `Media` | (capa à esquerda, ondinhas na cor da capa à direita, nada no meio; o título fica para a ilha aberta) algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
 | `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
 | `Expanded` | ilha aberta (clique), com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
 | `Calendar` | ilha aberta sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |

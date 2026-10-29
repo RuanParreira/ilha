@@ -8,6 +8,8 @@ const SUBSTEP: f32 = 1.0 / 240.0;
 /// disputar espaço com o novo.
 const FADE_IN_SECS: f32 = 0.32;
 const FADE_OUT_SECS: f32 = 0.18;
+/// Escala da mola do hover (ver `IslandAnim::hover`).
+const HOVER_SPAN: f32 = 100.0;
 
 /// Rigidez e amortecimento de uma mola.
 #[derive(Debug, Clone, Copy)]
@@ -80,6 +82,9 @@ impl Spring {
 pub struct IslandAnim {
     pub w: Spring,
     pub h: Spring,
+    /// Mouse sobre a ilha fechada: 0 a `HOVER_SPAN` (escala em "pixels"
+    /// para a mola parar no mesmo limiar das outras), com o mesmo balanço.
+    hover: Spring,
     /// Progresso linear do conteúdo novo: 0 = invisível, 1 = visível.
     fade_in: f32,
     /// Progresso linear do conteúdo antigo: 1 = visível, 0 = sumiu.
@@ -92,6 +97,7 @@ impl IslandAnim {
         Self {
             w: Spring::new(w),
             h: Spring::new(h),
+            hover: Spring::new(0.0),
             fade_in: 1.0,
             fade_out: 0.0,
             last_frame: None,
@@ -99,7 +105,22 @@ impl IslandAnim {
     }
 
     pub fn running(&self) -> bool {
-        !self.w.settled() || !self.h.settled() || self.fade_in < 1.0 || self.fade_out > 0.0
+        !self.w.settled()
+            || !self.h.settled()
+            || !self.hover.settled()
+            || self.fade_in < 1.0
+            || self.fade_out > 0.0
+    }
+
+    pub fn set_hover(&mut self, on: bool) {
+        self.hover
+            .set_target(if on { HOVER_SPAN } else { 0.0 }, Motion::SNAPPY);
+    }
+
+    /// Progresso do hover: 0 = normal, 1 = crescida (passa um pouco no
+    /// balanço da mola).
+    pub fn hover(&self) -> f32 {
+        (self.hover.value / HOVER_SPAN).max(0.0)
     }
 
     pub fn set_target(&mut self, (w, h): (f32, f32), motion: Motion) {
@@ -132,6 +153,7 @@ impl IslandAnim {
 
         self.w.step(dt);
         self.h.step(dt);
+        self.hover.step(dt);
         self.fade_in = (self.fade_in + dt / FADE_IN_SECS).min(1.0);
         self.fade_out = (self.fade_out - dt / FADE_OUT_SECS).max(0.0);
 

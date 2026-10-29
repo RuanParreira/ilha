@@ -137,6 +137,18 @@ const MAX_QUEUED_NOTIFICATIONS: usize = 5;
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const LOW_BATTERY: u8 = 15;
+/// Com o mouse em cima, a ilha fechada cresce este tanto (largura, altura).
+/// O conteúdo sem texto (capa, ondinhas, mascote) acompanha uma mola
+/// própria, quadro a quadro, em pixels inteiros: desliza para as bordas e a
+/// capa aumenta. Cresce metade da largura, então, com o padding, não vaza do
+/// fundo. Texto (relógio) fica parado: re-layout por quadro faz tremer.
+const HOVER_GROW: (f32, f32) = (40.0, 6.0);
+/// Quantos pixels o fundo pode ficar abaixo do tamanho do modo (balanço da
+/// mola) sem esconder o conteúdo.
+const COVERAGE_SLACK: f32 = 8.0;
+/// Lado da capa na ilha fechada (normal, com o mouse em cima).
+const MINI_ART: (f32, f32) = (20.0, 24.0);
+
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 
 pub fn run() -> cosmic::iced::Result {
@@ -496,6 +508,8 @@ impl Ilha {
         // "sair" da ilha só porque ela encolheu.
         let zone = if self.shown.is_panel() && mode.is_panel() {
             bounding_box(input_zone(self.shown).into_iter().chain(input_zone(mode)))
+        } else if self.hover_grown(mode) {
+            vec![island_rect(self.target_size(mode))]
         } else {
             input_zone(mode)
         };
@@ -508,9 +522,42 @@ impl Ilha {
             self.output_menu = true;
         }
         self.shown = mode;
-        self.anim.set_target(mode.size(), motion);
+        self.anim.set_target(self.target_size(mode), motion);
+        self.anim.set_hover(self.hover_grown(mode));
         self.anim.restart_fade();
         set_input_zone(self.surface, Some(zone))
+    }
+
+    /// O mouse está sobre a ilha fechada (relógio, mascote ou mídia).
+    fn hover_grown(&self, mode: Mode) -> bool {
+        self.hovered && matches!(mode, Mode::Compact | Mode::Media)
+    }
+
+    /// Tamanho para onde a ilha anima: o do modo, maior com o mouse sobre ela
+    /// fechada.
+    fn target_size(&self, mode: Mode) -> (f32, f32) {
+        let (w, h) = mode.size();
+        if self.hover_grown(mode) {
+            (w + HOVER_GROW.0, h + HOVER_GROW.1)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Tamanho em que o conteúdo é montado (ver `HOVER_GROW`).
+    fn content_size(&self, mode: Mode) -> (f32, f32) {
+        let (w, h) = mode.size();
+        let textless = mode == Mode::Media
+            || (mode == Mode::Compact
+                && (self.badge_pose().is_some() || !self.slimes().is_empty()));
+        if !textless {
+            return (w, h);
+        }
+        let p = self.anim.hover();
+        (
+            ((w + p * HOVER_GROW.0 / 2.0) / 2.0).round() * 2.0,
+            (h + p * HOVER_GROW.1).round(),
+        )
     }
 
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
@@ -1358,15 +1405,18 @@ impl Ilha {
             return self.view_compact(alpha);
         };
         let art: Element<'_, Message> = match &self.art {
-            Some((_, art)) => album_art(&art.handle, 20.0, 5.0, alpha),
+            Some((_, art)) => {
+                let p = self.anim.hover().min(1.0);
+                let side = (MINI_ART.0 + p * (MINI_ART.1 - MINI_ART.0)).round();
+                album_art(&art.handle, side, side / 4.0, alpha)
+            }
             None => faded_icon("audio-x-generic-symbolic", 14, alpha).into(),
         };
+        // Como o mascote: capa à esquerda, ondinhas à direita, nada no meio
+        // (o título aparece com a ilha aberta).
         widget::row::with_children(vec![
             art,
-            text::body(&media.title)
-                .width(Length::Fill)
-                .ellipsize(ONE_LINE)
-                .into(),
+            widget::Space::new().width(Length::Fill).into(),
             // Ondinhas na cor da capa no lugar do relógio.
             canvas(Wave {
                 t: self.wave_t,
@@ -2078,6 +2128,9 @@ impl Ilha {
         if mh <= 0.0 {
             return 0.0;
         }
+        // Folga para o balanço da mola: fechando o player (262 → 32 px), ela
+        // passa uns 5 px abaixo do alvo, e o conteúdo da ilha fechada piscava.
+        let (w, h) = (w + COVERAGE_SLACK, h + COVERAGE_SLACK);
         smoothstep(0.85, 1.0, (w / mw).min(h / mh))
     }
 
@@ -2108,7 +2161,7 @@ impl Ilha {
     }
 
     fn content_layer(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
-        let (mw, mh) = mode.size();
+        let (mw, mh) = self.content_size(mode);
         let fg = Color {
             a: alpha,
             ..Color::WHITE
@@ -3349,13 +3402,37 @@ impl Application for Ilha {
             // O cursor sobre a ilha só segura notificações; abrir é no clique.
             Message::Hover(hovered) => {
                 self.hovered = hovered;
-                Task::none()
+                self.anim
+                    .set_target(self.target_size(self.shown), Motion::SNAPPY);
+                self.anim.set_hover(self.hover_grown(self.shown));
+                // A região do mouse acompanha a ilha crescida: senão passar
+                // pela borda nova contaria como sair.
+                if matches!(self.shown, Mode::Compact | Mode::Media) {
+                    set_input_zone(
+                        self.surface,
+                        Some(vec![island_rect(self.target_size(self.shown))]),
+                    )
+                } else {
+                    Task::none()
+                }
             }
             Message::Open => {
                 if self.open || self.fullscreen {
                     return Task::none();
                 }
                 self.open = true;
+                // Abre no que a ilha fechada mostrava: mídia → player,
+                // mascote → Claude, relógio → calendário.
+                if self.shown == Mode::Media {
+                    self.page = Page::Player;
+                } else if self.shown == Mode::Compact {
+                    self.page = if self.badge_pose().is_some() || !self.slimes().is_empty() {
+                        Page::Claude
+                    } else {
+                        Page::Calendar
+                    };
+                    self.month_offset = 0;
+                }
                 let limits = if self.page == Page::Claude {
                     self.refresh_limits(Some(LIMITS_PAGE))
                 } else {
