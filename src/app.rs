@@ -791,36 +791,28 @@ impl Ilha {
     /// outra janela (no terminal você já está vendo).
     fn claude_notice(&self, stats: &ClaudeStats) -> Option<Notification> {
         let before = self.claude.as_ref()?;
-        let (summary, pose) = if stats.waiting && !before.waiting {
-            ("Claude precisa de você", Pose::Waiting)
-        } else if stats.celebrating && !before.celebrating && !stats.waiting {
-            ("Claude terminou", Pose::Celebrating)
-        } else {
-            return None;
-        };
+        // Por sessão: uma terminar enquanto outra trabalha também avisa.
+        let was = |id: &str| before.sessions.iter().find(|s| s.id == id);
+        let (summary, pose, session) = stats.sessions.iter().find_map(|s| {
+            let prev = was(&s.id);
+            if s.waiting && !prev.is_some_and(|p| p.waiting) {
+                Some(("Claude precisa de você", Pose::Waiting, s))
+            } else if s.celebrating && !s.waiting && !prev.is_some_and(|p| p.celebrating) {
+                Some(("Claude terminou", Pose::Celebrating, s))
+            } else {
+                None
+            }
+        })?;
         if self.focused.as_deref().is_some_and(fullscreen::is_terminal)
             || notifications::do_not_disturb()
         {
             return None;
         }
-        // A sessão que pediu o aviso; sem ela, a escrita por último.
-        let live = stats.sessions.iter().find(|s| {
-            if pose == Pose::Waiting {
-                s.waiting
-            } else {
-                s.celebrating
-            }
-        });
-        let (project, title) = match (live, &stats.session) {
-            (Some(s), _) => (s.project.clone(), s.title.clone()),
-            (None, Some(s)) => (s.project.clone(), s.title.clone()),
-            (None, None) => (String::new(), None),
-        };
         Some(Notification {
             app: "Claude Code".to_owned(),
             summary: summary.to_owned(),
-            body: project,
-            session_title: title,
+            body: session.project.clone(),
+            session_title: session.title.clone(),
             icon: notifications::Icon::Mascot(pose),
             desktop_entry: None,
         })
@@ -3161,6 +3153,13 @@ fn pose_named(name: &str) -> Option<Pose> {
     }
 }
 
+/// Tempo das animações (s), dando a volta a cada hora: em `f32`, segundos
+/// desde a partida perdem precisão com o serviço semanas no ar (depois de um
+/// mês, o passo passa de um quadro). A volta causa um soluço por hora.
+fn anim_clock(start: Instant) -> f32 {
+    (start.elapsed().as_secs_f64() % 3600.0) as f32
+}
+
 /// Horário da touquinha: das 22h às 6h.
 fn is_night(now: DateTime<Local>) -> bool {
     !(6..22).contains(&now.hour())
@@ -3384,7 +3383,7 @@ impl Application for Ilha {
             }
             Message::PositionTick => self.refresh_player(),
             Message::WaveTick => {
-                self.wave_t = self.wave_start.elapsed().as_secs_f32();
+                self.wave_t = anim_clock(self.wave_start);
                 Task::none()
             }
             Message::FocusSession(title) => {
@@ -3396,7 +3395,7 @@ impl Application for Ilha {
                 Task::none()
             }
             Message::MascotTick => {
-                self.mascot_t = self.wave_start.elapsed().as_secs_f32();
+                self.mascot_t = anim_clock(self.wave_start);
                 // Pose nova em algum slime: achata um instante.
                 let slimes = self.slimes();
                 let poses: Vec<Pose> = if slimes.is_empty() {

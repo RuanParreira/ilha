@@ -17,7 +17,8 @@ cargo install --path . --locked && systemctl --user restart ilha
 journalctl --user -u ilha -f                # logs do serviço
 
 # Hooks do Claude Code que a ilha usa (esperando aprovação, compactando,
-# sessão encerrada); idempotente, faz backup. Depois: /hooks no Claude Code.
+# sessão encerrada); idempotente, faz backup, precisa do jq. Depois: /hooks
+# no Claude Code.
 scripts/claude-hooks.py                     # --remove tira
 ```
 
@@ -35,6 +36,7 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
 - **Abrir/fechar**: abre com clique (`mouse_area` só com a ilha fechada). Fecha quando a superfície perde o foco do teclado (`event::wayland::LayerEvent::Unfocused` — layer surfaces não emitem `window::Event::Unfocused`; a superfície é `KeyboardInteractivity::OnDemand`, então clicar nela dá o foco e clicar em outra janela tira; cliques fora da superfície não chegam até ela) ou com Esc. `close()` desliga e religa a interatividade para devolver o foco. O hover (`CursorEntered`/`CursorLeft` da superfície, não `mouse_area`, que ignora a saída do cursor) só pausa notificações. A região de input (`set_input_zone`) é a ilha (aberta: ilha + botões laterais); muda em `retarget()`.
 - **Fade do conteúdo vem da cor do container** (`text_color` com alpha). Nada além de texto herda isso: imagens usam `Image::opacity`; **ícones usam `faded_icon(nome, tamanho, alpha)`** (o tiny-skia pinta SVG com a cor do tema mas descarta o alpha dela; só `Icon::opacity` funciona); botões de ícone usam `button::custom(faded_icon(..))`, nunca `button::icon`; barras/sliders/fundos recebem o alpha no estilo. Senão os elementos surgem antes da ilha abrir.
 - **Renderer é o tiny-skia (CPU), de propósito**: o feature `wgpu` do libcosmic sobe a RAM de ~29 MB para ~105 MB. No tiny-skia, sombras com desfoque estão desligadas no iced (um halo em camadas foi tentado e ficou feio; a capa usa só um contorno sutil, `framed_art`).
+- **Tempo das animações dá a volta a cada hora** (`anim_clock`): em `f32`, segundos desde a partida perdem precisão com o serviço semanas no ar e a animação passa a pular quadros.
 - **Processos disparados do `update`** (pactl, gtk-launch) usam `crate::spawn_detached` (std + thread que faz `wait`), não `tokio::process`.
 - D-Bus é orientado a sinais (PropertiesChanged/NameOwnerChanged) com poll lento de fallback. Não voltar a polling rápido; em repouso o processo deve ficar em ~0% CPU.
 - **Capa do álbum é recortada em quadrado no código** (`load_art`, `spawn_blocking`): o widget de imagem não recorta com `ContentFit::Cover` e miniaturas 16:9 vazavam da ilha. Só `file://`; URLs `http(s)` são ignoradas de propósito (a ilha não acessa a rede).

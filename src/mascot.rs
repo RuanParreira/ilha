@@ -169,7 +169,10 @@ fn stamp(out: &mut Vec<(i32, i32, Ink)>, art: &[&str], x0: i32, y0: i32, ink: fn
 fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec<(i32, i32, Ink)> {
     let mut out = Vec::with_capacity(128);
     // Cansado, tudo anda na metade da velocidade.
-    let frame = if tired { frame / 2 } else { frame };
+    // Menos as de duração fixa (despedida, limpeza, carinho), que a ilha
+    // tira da tela no tempo delas.
+    let slow = tired && !matches!(pose, Pose::Petted | Pose::Leaving | Pose::Cleared);
+    let frame = if slow { frame / 2 } else { frame };
     let phase = |every: u32| (frame / every) % 2 == 1;
     // Quanto o corpo sobe neste quadro.
     let dy = match pose {
@@ -869,5 +872,22 @@ mod tests {
                 .min()
         };
         assert!(top(CLEAR_SHINE) < top(CLEAR_SWEEP));
+    }
+
+    #[test]
+    fn timed_animations_keep_their_pace_when_tired() {
+        for pose in [Pose::Leaving, Pose::Cleared, Pose::Petted] {
+            for frame in [0, 3, 9, 12] {
+                let strip = |px: Vec<(i32, i32, Ink)>| -> Vec<_> {
+                    px.into_iter()
+                        .filter(|p| !matches!(p.2, Ink::Bags | Ink::Sweat | Ink::Eye))
+                        .collect()
+                };
+                assert_eq!(
+                    strip(pixels(pose, frame, true, false, false)),
+                    strip(pixels(pose, frame, false, false, false))
+                );
+            }
+        }
     }
 }

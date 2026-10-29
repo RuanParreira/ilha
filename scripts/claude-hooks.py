@@ -11,7 +11,8 @@ marca vazia em ~/.cache/ilha/claude/<session_id>.<tipo>:
 Os hooks da ilha são reconhecidos pelo caminho das marcas: rodar de novo
 troca os antigos pelos atuais, sem duplicar e sem mexer nos outros hooks.
 Faz backup em settings.json.bak-ilha antes de gravar. Depois, abra /hooks no
-Claude Code (ou reinicie) para valerem.
+Claude Code (ou reinicie) para valerem. Os hooks usam o `jq` (sem ele, falham
+em silêncio).
 
     scripts/claude-hooks.py            # instala/atualiza
     scripts/claude-hooks.py --remove   # tira os hooks da ilha
@@ -57,7 +58,12 @@ HOOKS = [
         ]
     ],
     ("PreCompact", touch("compacting"), True),
-    *[(event, remove("compacting"), True) for event in ["PostCompact", "Stop", "SessionEnd"]],
+    # O próximo prompt também apaga: compactação cancelada (Esc) não roda
+    # o PostCompact.
+    *[
+        (event, remove("compacting"), True)
+        for event in ["PostCompact", "Stop", "SessionEnd", "UserPromptSubmit"]
+    ],
     ("SessionEnd", ENDED, False),
 ]
 
@@ -101,6 +107,8 @@ def main():
         help="arquivo de configuração (padrão: ~/.claude/settings.json)",
     )
     args = parser.parse_args()
+    if not args.remove and shutil.which("jq") is None:
+        print("aviso: jq não encontrado; os hooks dependem dele (sudo apt install jq)")
 
     settings = {}
     if os.path.exists(args.settings):

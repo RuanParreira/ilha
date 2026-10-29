@@ -361,7 +361,8 @@ impl FileState {
 
 struct Message {
     day: NaiveDate,
-    file: PathBuf,
+    /// Sessão da resposta (os subagentes contam para a que os chamou).
+    session: String,
     usage: Usage,
 }
 
@@ -513,6 +514,9 @@ impl Tracker {
             if line.contains("\"text\":\"[Request interrupted by user") {
                 state.turn_open = false;
                 pulse.interrupted = Some(Instant::now());
+                // Interromper uma ferramenta grava antes um resultado com
+                // erro (a recusa): é você, não uma falha.
+                pulse.failed = None;
                 continue;
             }
             // Comandos locais (`/compact`, `/model`...) gravam linhas "user"
@@ -570,7 +574,7 @@ impl Tracker {
                 key,
                 Message {
                     day,
-                    file: path.to_owned(),
+                    session: session_id(path),
                     usage: Usage {
                         input: raw.input_tokens,
                         output: raw.output_tokens,
@@ -580,6 +584,8 @@ impl Tracker {
                 },
             );
         }
+        // O processo roda por semanas: esquece os dias que saíram da janela.
+        self.messages.retain(|_, m| m.day >= oldest);
         self.current = Some(path.to_owned());
         if let Some(state) = self.files.get_mut(path) {
             state.live_write = Some(Instant::now());
@@ -600,10 +606,16 @@ impl Tracker {
                 p.interrupted.map(|at| at + STARTLED),
             ]
         });
+        // Marcas velhas demais deixam de valer sozinhas.
+        let expiring = [("waiting", WAITING_CAP), ("compacting", COMPACTING_CAP)]
+            .into_iter()
+            .flat_map(|(ext, cap)| {
+                self.marks(ext, cap).into_values().filter_map(move |at| {
+                    Some(now + cap.checked_sub(at.elapsed().unwrap_or_default())?)
+                })
+            });
         let leaving = self.ended().into_iter().filter_map(|(id, at)| {
-            let left = self
-                .farewell(&id)
-                .checked_sub(at.elapsed().unwrap_or_default())?;
+            let left = self.farewell_left(&id, at)?;
             Some(now + left)
         });
         self.files
@@ -611,6 +623,7 @@ impl Tracker {
             .filter_map(|(path, f)| f.active_until(path))
             .chain(ends.flatten())
             .chain(leaving)
+            .chain(expiring)
             .filter(|at| *at > now)
             .min()
     }
@@ -686,9 +699,15 @@ impl Tracker {
             .is_some_and(|reason| reason.trim() == "clear")
     }
 
-    /// Quanto dura a despedida da sessão encerrada.
-    fn farewell(&self, id: &str) -> Duration {
-        if self.cleared(id) { CLEARING } else { LEAVING }
+    /// Quanto falta da despedida da sessão encerrada em `at`. Só lê o motivo
+    /// na marca (despedida ou limpeza) se ainda pode estar nela.
+    fn farewell_left(&self, id: &str, at: SystemTime) -> Option<Duration> {
+        let age = at.elapsed().unwrap_or_default();
+        if age >= CLEARING.max(LEAVING) {
+            return None;
+        }
+        let total = if self.cleared(id) { CLEARING } else { LEAVING };
+        total.checked_sub(age).filter(|left| !left.is_zero())
     }
 
     /// Log principal de uma sessão.
@@ -760,20 +779,20 @@ impl Tracker {
             by_day.entry(msg.day).or_default().add(&msg.usage);
         }
 
+        // A sessão inteira, mesmo com um subagente escrevendo por último.
         let session = self.current.as_ref().map(|path| {
+            let id = session_id(path);
             let mut usage = Usage::default();
-            for msg in self.messages.values().filter(|m| &m.file == path) {
+            for msg in self.messages.values().filter(|m| m.session == id) {
                 usage.add(&msg.usage);
             }
+            let main = self.main_file(&id);
             Session {
-                project: self
-                    .files
-                    .get(path)
+                project: main
                     .and_then(|f| f.project.clone())
+                    .or_else(|| self.files.get(path).and_then(|f| f.project.clone()))
                     .unwrap_or_else(|| "?".to_owned()),
-                title: self
-                    .main_file(&session_id(path))
-                    .and_then(|f| f.title.clone()),
+                title: main.and_then(|f| f.title.clone()),
                 usage,
             }
         });
@@ -793,7 +812,7 @@ impl Tracker {
         let leaving: HashMap<String, SystemTime> = ended
             .iter()
             .map(|(id, at)| (id.clone(), *at))
-            .filter(|(id, at)| at.elapsed().unwrap_or_default() < self.farewell(id))
+            .filter(|(id, at)| self.farewell_left(id, *at).is_some())
             .collect();
         let sessions = self.sessions(&active, &waiting, &compacting, &leaving);
         // Visão geral: o que faz a sessão escrita por último; os eventos
@@ -1232,12 +1251,17 @@ mod tests {
         quiet.read_new(&other);
         assert!(!quiet.stats().active);
 
+        // Você interrompeu uma ferramenta: a recusa grava um erro antes, mas
+        // é susto, não "ops".
+        let refused = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"The user doesn't want to proceed","is_error":true}]},"toolUseResult":"Error"}"#.to_owned() + "\n";
+        std::io::Write::write_all(&mut file, refused.as_bytes()).unwrap();
+
         // Você interrompeu: parado, sentado de susto.
         let stop = r#"{"type":"user","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#.to_owned() + "\n";
         std::io::Write::write_all(&mut file, stop.as_bytes()).unwrap();
         tracker.read_new(&path);
         let stats = tracker.stats();
-        assert!(!stats.active && stats.startled);
+        assert!(!stats.active && stats.startled && !stats.oops);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -1395,6 +1419,33 @@ mod tests {
         tracker.read_new(&path);
         let stats = tracker.stats();
         assert!(stats.active && stats.leaving.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn session_tokens_include_subagents() {
+        let dir = std::env::temp_dir().join(format!("ilha-subtokens-test-{}", std::process::id()));
+        let sub = dir.join("sss").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let now = chrono::Utc::now().to_rfc3339();
+        let reply = |id: &str, out: u64| {
+            format!(
+                r#"{{"type":"assistant","timestamp":"{now}","cwd":"/x/proj","message":{{"id":"{id}","usage":{{"output_tokens":{out}}}}}}}"#
+            ) + "\n"
+        };
+        let main = dir.join("sss.jsonl");
+        let helper = sub.join("agent-1.jsonl");
+        std::fs::write(&main, reply("a", 5)).unwrap();
+        std::fs::write(&helper, reply("b", 7)).unwrap();
+
+        let mut tracker = Tracker::default();
+        tracker.read_new(&main);
+        tracker.read_new(&helper);
+        // O subagente escreveu por último, mas o card mostra a sessão toda.
+        let session = tracker.stats().session.unwrap();
+        assert_eq!(session.usage.output, 12);
+        assert_eq!(session.project, "proj");
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
