@@ -11,7 +11,9 @@
 //! senta e boceja e, depois de horas, cochila sentado; dorme (olhos fechados,
 //! "z" subindo) quando o limite do plano acaba. Com o limite quase no fim fica
 //! cansado em qualquer pose: olheiras, pálpebras pesadas, suando e tudo mais
-//! devagar. De noite usa touquinha.
+//! devagar. De noite usa touquinha. Quando a sessão encerra (`/exit`), acena
+//! e afunda no chão numa nuvem de poeira; no `/clear`, uma vassoura passa
+//! por cima dele, ele brilha de limpo e dá pulinhos.
 //!
 //! A animação é por quadros (`FRAME`), como pixel art de verdade: só redesenha
 //! uns 7 quadros por segundo, e só enquanto o mascote está na tela.
@@ -58,6 +60,14 @@ const SQUASHED: [&str; 6] = [
 /// Touquinha de dormir no lugar do brotinho, a ponta caída para a direita
 /// com um pompom; a faixa `w` cobre o topo do corpo.
 const NIGHTCAP: [&str; 3] = ["....bbbb...", "...bbbbbbbw", "..wwwwwww.."];
+/// `/clear`, em quadros: a vassoura atravessa o slime, um brilho passa pelo
+/// corpo e ele dá pulinhos de alegria.
+const CLEAR_SWEEP: u32 = 8;
+const CLEAR_SHINE: u32 = 10;
+/// Altura de cada quadro dos pulinhos depois do brilho.
+const CLEAR_HOPS: [i32; 5] = [-2, -2, 0, -1, 0];
+/// Quadros acenando antes de afundar na despedida.
+const LEAVE_WAVE: u32 = 4;
 /// Coração 5×4 do carinho.
 const HEART: [&str; 4] = ["hh.hh", "hhhhh", ".hhh.", "..h.."];
 /// Capacete de obra, das linhas -1 a 2 do sprite (cobre o topo do corpo). As
@@ -99,6 +109,11 @@ pub enum Pose {
     Startled,
     /// Clicaram nele.
     Petted,
+    /// A sessão encerrou: acena e afunda (o quadro conta do encerramento).
+    Leaving,
+    /// `/clear`: uma vassoura passa por cima, ele brilha de limpo e dá
+    /// pulinhos (o quadro conta do encerramento).
+    Cleared,
     Idle,
     /// Parado há um tempo: sentado, bocejando de vez em quando.
     Bored,
@@ -164,6 +179,12 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
         // Pulos de alegria.
         Pose::Celebrating if phase(2) => -2,
         Pose::Petted if phase(2) => -1,
+        // Depois de acenar, afunda duas linhas por quadro.
+        Pose::Leaving if frame >= LEAVE_WAVE => 2 * (frame - LEAVE_WAVE + 1) as i32,
+        Pose::Cleared if frame >= CLEAR_SHINE => CLEAR_HOPS
+            .get((frame - CLEAR_SHINE) as usize)
+            .copied()
+            .unwrap_or(0),
         _ => 0,
     };
     // Tremendo de susto, em rajadas, de um lado para o outro.
@@ -228,7 +249,9 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
     for (i, col) in EYES.into_iter().enumerate() {
         let x = col + look;
         let y = TOP + EYE_ROW + dy;
-        if pose == Pose::Petted {
+        if matches!(pose, Pose::Petted | Pose::Leaving)
+            || (pose == Pose::Cleared && frame >= CLEAR_SWEEP)
+        {
             // Felizes (^) e corados por fora.
             let outer = if i == 0 { x - 1 } else { x + 1 };
             out.extend([
@@ -409,6 +432,51 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
             };
             out.extend(stars.map(|(x, y)| (x, y, Ink::Alert)));
         }
+        // Vassoura de pé atravessando da direita para a esquerda, poeira
+        // atrás; depois um brilho em diagonal cruza o corpo; nos pulinhos,
+        // estrelinhas como na comemoração.
+        Pose::Cleared => {
+            if frame < CLEAR_SWEEP {
+                let x = 13 - 2 * frame as i32;
+                out.extend((2..=7).map(|y| (x, y, Ink::Handle)));
+                out.extend((x - 1..=x + 1).map(|bx| (bx, 8, Ink::Hat)));
+                out.extend((x - 2..=x + 2).map(|bx| (bx, 9, Ink::Hat)));
+                out.extend([(x + 3, 9, Ink::Dot), (x + 4, 8, Ink::Dot)]);
+            } else if frame < CLEAR_SHINE {
+                let x0 = if frame == CLEAR_SWEEP { 2 } else { 6 };
+                out.extend((0..3).map(|i| (x0 + i, TOP + 6 - i, Ink::Cloud)));
+                out.extend([
+                    (12, 2, Ink::Cloud),
+                    (11, 3, Ink::Alert),
+                    (13, 3, Ink::Alert),
+                ]);
+            } else {
+                let stars: [(i32, i32); 3] = if phase(1) {
+                    [(12, 1), (15, 4), (11, 7)]
+                } else {
+                    [(14, 0), (12, 5), (16, 8)]
+                };
+                out.extend(stars.map(|(x, y)| (x, y, Ink::Alert)));
+            }
+        }
+        // Acena e, afundando, levanta poeira no chão.
+        Pose::Leaving => {
+            if frame < LEAVE_WAVE {
+                let hand = if phase(1) { (11, 5) } else { (12, 5) };
+                out.extend([
+                    (10, 7, Ink::Body),
+                    (11, 6, Ink::Body),
+                    (hand.0, hand.1, Ink::Body),
+                ]);
+            } else {
+                let puff = i32::from(phase(1));
+                out.extend([
+                    (11 + puff, ROWS - 1, Ink::Cloud),
+                    (13 - puff, ROWS - 2, Ink::Mark),
+                    (14, ROWS - 1, Ink::Dot),
+                ]);
+            }
+        }
         // Coração subindo devagar a partir do clique.
         Pose::Petted => {
             let y = 4 - (frame / 2).min(4) as i32;
@@ -564,7 +632,7 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
 mod tests {
     use super::*;
 
-    const POSES: [Pose; 16] = [
+    const POSES: [Pose; 18] = [
         Pose::Thinking,
         Pose::Working(Tool::Build),
         Pose::Working(Tool::Write),
@@ -577,6 +645,8 @@ mod tests {
         Pose::Oops,
         Pose::Startled,
         Pose::Petted,
+        Pose::Leaving,
+        Pose::Cleared,
         Pose::Idle,
         Pose::Bored,
         Pose::Napping,
@@ -762,5 +832,42 @@ mod tests {
             // Sentado ou achatado, o corpo continua inteiro na grade.
             assert_eq!(bottom(&squashed), Some(ROWS - 1));
         }
+    }
+
+    #[test]
+    fn leaving_waves_then_sinks_out_of_sight() {
+        let body = |frame| {
+            pixels(Pose::Leaving, frame, false, false, false)
+                .iter()
+                .filter(|p| p.2 == Ink::Body)
+                .count()
+        };
+        assert!(body(0) > 0);
+        assert!(body(LEAVE_WAVE + 2) < body(0));
+        assert_eq!(body(LEAVE_WAVE + 6), 0);
+    }
+
+    #[test]
+    fn clear_sweeps_the_broom_across() {
+        let broom = |frame| {
+            pixels(Pose::Cleared, frame, false, false, false)
+                .iter()
+                .filter(|p| p.2 == Ink::Handle)
+                .map(|p| p.0)
+                .min()
+        };
+        assert!(broom(6) < broom(0));
+        assert_eq!(broom(CLEAR_SWEEP), None);
+        // Brilho no corpo e, depois, um pulinho.
+        let shine = pixels(Pose::Cleared, CLEAR_SWEEP, false, false, false);
+        assert!(shine.iter().any(|p| p.2 == Ink::Cloud && p.0 < 10));
+        let top = |frame| {
+            pixels(Pose::Cleared, frame, false, false, false)
+                .iter()
+                .filter(|p| p.2 == Ink::Body)
+                .map(|p| p.1)
+                .min()
+        };
+        assert!(top(CLEAR_SHINE) < top(CLEAR_SWEEP));
     }
 }

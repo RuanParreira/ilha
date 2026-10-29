@@ -42,9 +42,20 @@ const STARTLED: Duration = Duration::from_secs(3);
 const WAITING_CAP: Duration = Duration::from_secs(30 * 60);
 /// Idem para "compactando" (uma compactação leva uns minutos no máximo).
 const COMPACTING_CAP: Duration = Duration::from_secs(10 * 60);
+/// Quanto dura a despedida de uma sessão encerrada (`<sessão>.ended`).
+pub const LEAVING: Duration = Duration::from_millis(1500);
+/// Quanto dura a limpeza do `/clear` (vassoura, brilho e pulinhos).
+pub const CLEARING: Duration = Duration::from_millis(2300);
+/// Escrita até este tempo depois do encerramento ainda é o próprio
+/// encerramento (o Claude Code grava umas linhas depois do hook; a ilha lê
+/// com debounce), não a sessão retomada.
+const ENDING_GRACE: Duration = Duration::from_secs(5);
+/// Marcas de sessão encerrada mais velhas que isso são apagadas na partida.
+const ENDED_KEEP: Duration = Duration::from_secs(24 * 3600);
 /// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
-/// (`<sessão>.waiting`) e compactações em curso (`<sessão>.compacting`),
-/// relativo ao HOME. Ver docs/arquitetura.md.
+/// (`<sessão>.waiting`), compactações em curso (`<sessão>.compacting`) e
+/// sessões encerradas (`<sessão>.ended`), relativo ao HOME. Ver
+/// docs/arquitetura.md.
 const WAITING_DIR: &str = ".cache/ilha/claude";
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -102,6 +113,10 @@ pub struct LiveSession {
     pub celebrating: bool,
     pub oops: bool,
     pub startled: bool,
+    /// Encerrou há pouco (`LEAVING`, ou `CLEARING` no `/clear`): se despede.
+    pub ended: Option<SystemTime>,
+    /// Encerrou por `/clear` (o terminal continua): é limpo, não some.
+    pub cleared: bool,
 }
 
 /// O que o Claude está fazendo, pela última linha escrita nos logs.
@@ -175,6 +190,10 @@ pub struct ClaudeStats {
     pub last_activity: Option<DateTime<Local>>,
     /// Sessões com algo acontecendo, em ordem estável (projeto, id).
     pub sessions: Vec<LiveSession>,
+    /// Alguma sessão encerrou há pouco (`LEAVING`/`CLEARING`): quando.
+    pub leaving: Option<SystemTime>,
+    /// A última a encerrar foi por `/clear`.
+    pub cleared: bool,
 }
 
 impl ClaudeStats {
@@ -213,10 +232,9 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
                 && (event.kind.is_modify() || event.kind.is_create() || event.kind.is_remove())
             {
                 for path in event.paths {
-                    if path
-                        .extension()
-                        .is_some_and(|e| e == "jsonl" || e == "waiting" || e == "compacting")
-                    {
+                    if path.extension().is_some_and(|e| {
+                        e == "jsonl" || e == "waiting" || e == "compacting" || e == "ended"
+                    }) {
                         let _ = events_tx.send(path);
                     }
                 }
@@ -235,6 +253,7 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         }
         // Pasta dos hooks: criada já para o inotify poder observá-la.
         let waiting_dir = root.join("../../").join(WAITING_DIR);
+        forget_old_ends(&waiting_dir);
         if std::fs::create_dir_all(&waiting_dir).is_ok()
             && let Err(err) = watcher.watch(&waiting_dir, RecursiveMode::NonRecursive)
         {
@@ -291,6 +310,21 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             }
         }
     })
+}
+
+/// Apaga marcas de sessão encerrada antigas (uma por sessão, se acumulariam).
+fn forget_old_ends(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let old = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().unwrap_or_default() > ENDED_KEEP);
+        if old && path.extension().is_some_and(|e| e == "ended") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 fn is_subagent(path: &Path) -> bool {
@@ -566,21 +600,30 @@ impl Tracker {
                 p.interrupted.map(|at| at + STARTLED),
             ]
         });
+        let leaving = self.ended().into_iter().filter_map(|(id, at)| {
+            let left = self
+                .farewell(&id)
+                .checked_sub(at.elapsed().unwrap_or_default())?;
+            Some(now + left)
+        });
         self.files
             .iter()
             .filter_map(|(path, f)| f.active_until(path))
             .chain(ends.flatten())
+            .chain(leaving)
             .filter(|at| *at > now)
             .min()
     }
 
-    /// Sessões com algum arquivo com turno aberto (ou subagente escrevendo).
-    fn active(&self) -> HashSet<String> {
+    /// Sessões com algum arquivo com turno aberto (ou subagente escrevendo),
+    /// fora as encerradas (sair no meio do turno não grava o fim dele).
+    fn active(&self, ended: &HashMap<String, SystemTime>) -> HashSet<String> {
         let now = Instant::now();
         self.files
             .iter()
             .filter(|(path, f)| f.active_until(path).is_some_and(|at| at > now))
             .map(|(path, _)| session_id(path))
+            .filter(|id| !ended.contains_key(id))
             .collect()
     }
 
@@ -593,26 +636,59 @@ impl Tracker {
             .collect()
     }
 
-    /// Sessões com marca `.<ext>` mais nova que `cap` na pasta dos hooks.
-    fn marked(&self, ext: &str, cap: Duration) -> HashSet<String> {
+    /// Sessões com marca `.<ext>` mais nova que `cap` na pasta dos hooks, e
+    /// quando cada marca foi feita.
+    fn marks(&self, ext: &str, cap: Duration) -> HashMap<String, SystemTime> {
         let Some(entries) = self
             .waiting_dir
             .as_ref()
             .and_then(|d| std::fs::read_dir(d).ok())
         else {
-            return HashSet::new();
+            return HashMap::new();
         };
         entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| {
-                p.extension().is_some_and(|x| x == ext)
-                    && std::fs::metadata(p)
-                        .and_then(|m| m.modified())
-                        .is_ok_and(|t| t.elapsed().unwrap_or_default() < cap)
+            .filter(|p| p.extension().is_some_and(|x| x == ext))
+            .filter_map(|p| {
+                let at = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+                let id = p.file_stem()?.to_string_lossy().into_owned();
+                (at.elapsed().unwrap_or_default() < cap).then_some((id, at))
             })
-            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .collect()
+    }
+
+    fn marked(&self, ext: &str, cap: Duration) -> HashSet<String> {
+        self.marks(ext, cap).into_keys().collect()
+    }
+
+    /// Sessões encerradas (hook `SessionEnd`) e quando; não vale se a sessão
+    /// escreveu depois (foi retomada).
+    fn ended(&self) -> HashMap<String, SystemTime> {
+        let mut ended = self.marks("ended", ENDED_KEEP);
+        ended.retain(|id, at| {
+            let age = at.elapsed().unwrap_or_default();
+            let Some(after) = age.checked_sub(ENDING_GRACE) else {
+                return true;
+            };
+            !self.files.iter().any(|(path, f)| {
+                f.live_write.is_some_and(|w| w.elapsed() < after) && session_id(path) == *id
+            })
+        });
+        ended
+    }
+
+    /// A sessão encerrou por `/clear`: o hook grava o motivo na marca.
+    fn cleared(&self, id: &str) -> bool {
+        self.waiting_dir
+            .as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join(format!("{id}.ended"))).ok())
+            .is_some_and(|reason| reason.trim() == "clear")
+    }
+
+    /// Quanto dura a despedida da sessão encerrada.
+    fn farewell(&self, id: &str) -> Duration {
+        if self.cleared(id) { CLEARING } else { LEAVING }
     }
 
     /// Log principal de uma sessão.
@@ -628,6 +704,7 @@ impl Tracker {
         active: &HashSet<String>,
         waiting: &HashSet<String>,
         compacting: &HashSet<String>,
+        leaving: &HashMap<String, SystemTime>,
     ) -> Vec<LiveSession> {
         let open = self.open();
         let recent = |at: Option<Instant>, d: Duration| at.is_some_and(|at| at.elapsed() < d);
@@ -635,6 +712,7 @@ impl Tracker {
             .iter()
             .chain(waiting)
             .chain(compacting)
+            .chain(leaving.keys())
             .chain(self.pulses.keys())
             .collect();
         let mut out: Vec<LiveSession> = ids
@@ -658,10 +736,18 @@ impl Tracker {
                     celebrating: idle && recent(at(|p| p.turn_ended), CELEBRATE),
                     oops: recent(at(|p| p.failed), OOPS),
                     startled: idle && recent(at(|p| p.interrupted), STARTLED),
+                    ended: leaving.get(id).copied(),
+                    cleared: leaving.contains_key(id) && self.cleared(id),
                 }
             })
             .filter(|s| {
-                s.active || s.waiting || s.compacting || s.celebrating || s.oops || s.startled
+                s.active
+                    || s.waiting
+                    || s.compacting
+                    || s.celebrating
+                    || s.oops
+                    || s.startled
+                    || s.ended.is_some()
             })
             .collect();
         out.sort_by(|a, b| (&a.project, &a.id).cmp(&(&b.project, &b.id)));
@@ -692,13 +778,26 @@ impl Tracker {
             }
         });
 
-        let active = self.active();
-        let waiting = self.marked("waiting", WAITING_CAP);
-        let compacting = self.marked("compacting", COMPACTING_CAP);
-        let sessions = self.sessions(&active, &waiting, &compacting);
+        let ended = self.ended();
+        let active = self.active(&ended);
+        let mut waiting = self.marked("waiting", WAITING_CAP);
+        let mut compacting = self.marked("compacting", COMPACTING_CAP);
+        waiting.retain(|id| !ended.contains_key(id));
+        compacting.retain(|id| !ended.contains_key(id));
+        let gone: HashSet<&String> = ended.keys().collect();
+        // Turno aberto de sessão encerrada não segura a comemoração das outras.
+        let any_open = self
+            .files
+            .iter()
+            .any(|(path, f)| f.turn_open && !gone.contains(&session_id(path)));
+        let leaving: HashMap<String, SystemTime> = ended
+            .iter()
+            .map(|(id, at)| (id.clone(), *at))
+            .filter(|(id, at)| at.elapsed().unwrap_or_default() < self.farewell(id))
+            .collect();
+        let sessions = self.sessions(&active, &waiting, &compacting, &leaving);
         // Visão geral: o que faz a sessão escrita por último; os eventos
         // valem de qualquer sessão.
-        let any_open = self.files.values().any(|f| f.turn_open);
         let latest = |f: fn(&Pulse) -> Option<Instant>| self.pulses.values().filter_map(f).max();
         let recent = |at: Option<Instant>, d: Duration| at.is_some_and(|at| at.elapsed() < d);
         ClaudeStats {
@@ -719,6 +818,11 @@ impl Tracker {
             startled: !any_open && recent(latest(|p| p.interrupted), STARTLED),
             last_activity: self.last_activity,
             sessions,
+            cleared: leaving
+                .iter()
+                .max_by_key(|(_, at)| **at)
+                .is_some_and(|(id, _)| self.cleared(id)),
+            leaving: leaving.into_values().max(),
         }
     }
 }
@@ -1237,5 +1341,61 @@ mod tests {
         );
         let wake = tracker.idle_at().unwrap();
         assert!(wake <= Instant::now() + CELEBRATE);
+    }
+
+    #[test]
+    fn ended_session_says_goodbye_and_stops() {
+        let dir = std::env::temp_dir().join(format!("ilha-ended-test-{}", std::process::id()));
+        let marks = dir.join("marcas");
+        std::fs::create_dir_all(&marks).unwrap();
+        let path = dir.join("fim.jsonl");
+        std::fs::write(
+            &path,
+            r#"{"type":"user","message":{"content":"oi"}}"#.to_owned() + "\n",
+        )
+        .unwrap();
+        let mut tracker = Tracker {
+            waiting_dir: Some(marks.clone()),
+            ..Default::default()
+        };
+        tracker.read_new(&path);
+        assert!(tracker.stats().active);
+
+        // `/exit` no meio do turno: o hook marca, nada fecha o turno no log.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(marks.join("fim.ended"), "").unwrap();
+        let stats = tracker.stats();
+        assert!(!stats.active);
+        assert!(stats.leaving.is_some());
+        assert!(stats.sessions[0].ended.is_some());
+
+        assert!(!stats.cleared);
+        std::fs::write(marks.join("fim.ended"), "clear").unwrap();
+        assert!(tracker.stats().cleared);
+
+        // As linhas que o Claude Code grava logo depois do hook não contam.
+        tracker.read_new(&path);
+        assert!(tracker.stats().leaving.is_some());
+
+        // Retomada: escreveu bem depois da marca, vale de novo.
+        let back = std::fs::File::options()
+            .write(true)
+            .open(marks.join("fim.ended"))
+            .unwrap();
+        back.set_modified(SystemTime::now() - ENDING_GRACE * 2)
+            .unwrap();
+        std::fs::write(
+            &path,
+            r#"{"type":"user","message":{"content":"oi"}}"#.to_owned()
+                + "\n"
+                + r#"{"type":"user","message":{"content":"de novo"}}"#
+                + "\n",
+        )
+        .unwrap();
+        tracker.read_new(&path);
+        let stats = tracker.stats();
+        assert!(stats.active && stats.leaving.is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

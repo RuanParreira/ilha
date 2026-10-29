@@ -55,6 +55,7 @@ Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando ap
 - [x] **Aviso de "pronto!"**: fim do turno ou pedido de aprovação com você fora do terminal (janela focada via `zcosmic_toplevel_info`, `is_terminal` pelo `app_id`) → notificação na ilha com o mascote. Clicar só dispensa.
 - [x] Clicar no aviso (ou num slime, com várias sessões) foca o terminal da sessão: `zcosmic_toplevel_manager.activate` na janela de terminal cujo título contém o `aiTitle` da sessão (o Claude Code põe esse título no terminal); sem ela, algum terminal.
 - [x] Troca de pose achata o mascote por um instante (squash).
+- [x] **Sessão encerrada** (`/exit`, `/clear`): hook `SessionEnd` marca `<sessão>.ended` → para de contar como ativa e o slime acena e afunda no chão; no `/clear` (motivo gravado na marca), uma vassoura passa por cima, ele brilha de limpo e dá pulinhos.
 - [x] **Erro de ferramenta**: `"is_error":true` no `tool_result` → gota de suor, olhos arregalados.
 - [x] **Limite quase no fim** (≥90% na sessão ou semana, via `/usage`) → cansado: olheira, suando, pula mais devagar.
 - [x] **Você interrompeu**: `"text":"[Request interrupted by user` → susto com "!" e cai sentado.

@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
 use cosmic::app::{Core, Settings, Task};
@@ -862,7 +862,7 @@ impl Ilha {
             } else {
                 slimes
                     .iter()
-                    .map(|s| self.tinted_mascot(s.pose, MASCOT_SMALL, alpha, s.tint))
+                    .map(|s| self.tinted_mascot(s.pose, MASCOT_SMALL, alpha, s.tint, s.ended))
                     .collect()
             };
             items.extend([
@@ -893,6 +893,14 @@ impl Ilha {
         }
         if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
             return Some(Pose::Petted);
+        }
+        // Sessão encerrada: a despedida passa na frente (dura 1,5 s).
+        if stats.leaving.is_some() {
+            return Some(if stats.cleared {
+                Pose::Cleared
+            } else {
+                Pose::Leaving
+            });
         }
         // Pedido de aprovação passa na frente: é o que precisa de você.
         Some(if stats.waiting {
@@ -928,17 +936,18 @@ impl Ilha {
     /// Com duas ou mais sessões em andamento, um slime para cada (pose,
     /// projeto, cor); senão, vazio e vale o mascote único.
     fn slimes(&self) -> Vec<Slime> {
-        let list: Vec<(Pose, String, Option<String>)> = if self.debug_sessions.is_empty() {
+        type Entry = (Pose, String, Option<String>, Option<SystemTime>);
+        let list: Vec<Entry> = if self.debug_sessions.is_empty() {
             self.claude
                 .iter()
                 .flat_map(|s| &s.sessions)
-                .map(|s| (session_pose(s), s.project.clone(), s.title.clone()))
+                .map(|s| (session_pose(s), s.project.clone(), s.title.clone(), s.ended))
                 .collect()
         } else {
             self.debug_sessions
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (*p, format!("sessão {}", i + 1), None))
+                .map(|(i, p)| (*p, format!("sessão {}", i + 1), None, None))
                 .collect()
         };
         if list.len() < 2 {
@@ -947,10 +956,11 @@ impl Ilha {
         list.into_iter()
             .take(MAX_SLIMES)
             .zip(SLIME_TINTS)
-            .map(|((pose, project, title), tint)| Slime {
+            .map(|((pose, project, title, ended), tint)| Slime {
                 pose,
                 project,
                 title,
+                ended,
                 tint,
             })
             .collect()
@@ -963,22 +973,28 @@ impl Ilha {
     }
 
     fn mascot(&self, pose: Pose, scale: f32, alpha: f32) -> Element<'static, Message> {
-        self.tinted_mascot(pose, scale, alpha, CLAUDE_ORANGE)
+        let ended = self.claude.as_ref().and_then(|s| s.leaving);
+        self.tinted_mascot(pose, scale, alpha, CLAUDE_ORANGE, ended)
     }
 
+    /// `ended`: quando a sessão encerrou, para a despedida contar dali.
     fn tinted_mascot(
         &self,
         pose: Pose,
         scale: f32,
         alpha: f32,
         body: Color,
+        ended: Option<SystemTime>,
     ) -> Element<'static, Message> {
         let (w, h) = mascot::size(scale);
         canvas(Mascot {
             pose,
             // O carinho conta do clique: o coração sempre sobe do começo.
-            t: match self.petted {
-                Some(at) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
+            t: match (self.petted, ended) {
+                (Some(at), _) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
+                (_, Some(at)) if matches!(pose, Pose::Leaving | Pose::Cleared) => {
+                    at.elapsed().unwrap_or_default().as_secs_f32()
+                }
                 _ => self.mascot_t,
             },
             body,
@@ -1154,7 +1170,7 @@ impl Ilha {
                     label
                 };
                 let column = widget::column::with_children(vec![
-                    self.tinted_mascot(slime.pose, MASCOT_MULTI, alpha, slime.tint),
+                    self.tinted_mascot(slime.pose, MASCOT_MULTI, alpha, slime.tint, slime.ended),
                     label.into(),
                 ])
                 .spacing(4)
@@ -2247,6 +2263,8 @@ fn pose_label(pose: Pose) -> Option<&'static str> {
         Pose::Oops => "ops, deu erro",
         Pose::Startled => "interrompido",
         Pose::Petted => "oi!",
+        Pose::Leaving => "tchau!",
+        Pose::Cleared => "limpinho",
         Pose::Idle | Pose::Bored | Pose::Napping | Pose::Sleeping => return None,
     })
 }
@@ -3085,12 +3103,20 @@ struct Slime {
     project: String,
     /// Título da sessão, para focar o terminal dela.
     title: Option<String>,
+    /// Quando encerrou (despedida).
+    ended: Option<SystemTime>,
     tint: Color,
 }
 
 /// Pose de uma sessão, na mesma ordem de prioridade do mascote único.
 fn session_pose(s: &claude::LiveSession) -> Pose {
-    if s.waiting {
+    if s.ended.is_some() {
+        if s.cleared {
+            Pose::Cleared
+        } else {
+            Pose::Leaving
+        }
+    } else if s.waiting {
         Pose::Waiting
     } else if s.compacting {
         Pose::Sweeping
@@ -3125,6 +3151,8 @@ fn pose_named(name: &str) -> Option<Pose> {
         "oops" => Some(Pose::Oops),
         "startled" => Some(Pose::Startled),
         "petted" => Some(Pose::Petted),
+        "leaving" => Some(Pose::Leaving),
+        "cleared" => Some(Pose::Cleared),
         "idle" => Some(Pose::Idle),
         "bored" => Some(Pose::Bored),
         "napping" => Some(Pose::Napping),
