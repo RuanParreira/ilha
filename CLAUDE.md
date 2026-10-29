@@ -15,6 +15,10 @@ RUST_LOG=warn,ilha=debug ./target/release/ilha   # com logs de debug
 # Instalar a versão que sobe no login (serviço systemd de usuário)
 cargo install --path . --locked && systemctl --user restart ilha
 journalctl --user -u ilha -f                # logs do serviço
+
+# Hooks do Claude Code que a ilha usa (esperando aprovação, compactando,
+# sessão encerrada); idempotente, faz backup. Depois: /hooks no Claude Code.
+scripts/claude-hooks.py                     # --remove tira
 ```
 
 Não há testes automatizados. Para validar visual: `cosmic-screenshot --interactive=false --notify=false -s <dir>` e ler a imagem (a ilha fica no topo central). Hover não dá para simular: rode com `ILHA_DEBUG_EXPANDED=1` para a ilha abrir já aberta, ou `ILHA_DEBUG_EXPANDED=calendar|claude|mixer|hardware|settings` para abrir nessa página (`ILHA_DEBUG_MENU=1` abre junto o menu de saídas; `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|waiting|compacting|celebrating|oops|startled|petted|leaving|cleared|idle|bored|napping|sleeping` fixa a pose do mascote; `ILHA_DEBUG_TIRED=1` deixa ele cansado; `ILHA_DEBUG_NIGHT=1` põe a touquinha; `ILHA_DEBUG_SESSIONS=thinking,waiting,working` finge uma sessão por pose) (um clique fora ou Esc fecha). Recorte só o topo do screenshot antes de olhar (a tela do usuário pode ter conversas privadas): ver o snippet com GdkPixbuf no histórico ou usar `new_subpixbuf`.
