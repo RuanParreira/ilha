@@ -40,8 +40,11 @@ const STARTLED: Duration = Duration::from_secs(3);
 /// Marca de "esperando aprovação" mais velha que isso é lixo (Claude Code
 /// fechado com o pedido aberto).
 const WAITING_CAP: Duration = Duration::from_secs(30 * 60);
+/// Idem para "compactando" (uma compactação leva uns minutos no máximo).
+const COMPACTING_CAP: Duration = Duration::from_secs(10 * 60);
 /// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
-/// (`<sessão>.waiting`), relativo ao HOME. Ver docs/arquitetura.md.
+/// (`<sessão>.waiting`) e compactações em curso (`<sessão>.compacting`),
+/// relativo ao HOME. Ver docs/arquitetura.md.
 const WAITING_DIR: &str = ".cache/ilha/claude";
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -141,6 +144,8 @@ pub struct ClaudeStats {
     pub doing: Doing,
     /// Algum pedido de aprovação aberto (marcado pelos hooks).
     pub waiting: bool,
+    /// Alguma sessão compactando o contexto (marcado pelos hooks).
+    pub compacting: bool,
     /// Um turno acabou de terminar.
     pub celebrating: bool,
     /// Uma ferramenta acabou de falhar (`"is_error":true` no resultado).
@@ -189,7 +194,7 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
                 for path in event.paths {
                     if path
                         .extension()
-                        .is_some_and(|e| e == "jsonl" || e == "waiting")
+                        .is_some_and(|e| e == "jsonl" || e == "waiting" || e == "compacting")
                     {
                         let _ = events_tx.send(path);
                     }
@@ -497,8 +502,8 @@ impl Tracker {
             .any(|(path, f)| f.active_until(path).is_some_and(|at| at > now))
     }
 
-    /// Há marca de aprovação pendente recente na pasta dos hooks.
-    fn waiting(&self) -> bool {
+    /// Há marca `.<ext>` mais nova que `cap` na pasta dos hooks.
+    fn marked(&self, ext: &str, cap: Duration) -> bool {
         let Some(entries) = self
             .waiting_dir
             .as_ref()
@@ -507,10 +512,10 @@ impl Tracker {
             return false;
         };
         entries.flatten().any(|e| {
-            e.path().extension().is_some_and(|x| x == "waiting")
+            e.path().extension().is_some_and(|x| x == ext)
                 && e.metadata()
                     .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().unwrap_or_default() < WAITING_CAP)
+                    .is_ok_and(|t| t.elapsed().unwrap_or_default() < cap)
         })
     }
 
@@ -540,7 +545,8 @@ impl Tracker {
             session,
             active: self.active(),
             doing: self.doing,
-            waiting: self.waiting(),
+            waiting: self.marked("waiting", WAITING_CAP),
+            compacting: self.marked("compacting", COMPACTING_CAP),
             // Comemora só se nada recomeçou depois do fim do turno.
             celebrating: self.turn_ended.is_some_and(|at| at.elapsed() < CELEBRATE)
                 && self.files.values().all(|f| !f.turn_open),

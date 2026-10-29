@@ -2,7 +2,8 @@
 //! cabeça (desenho próprio). Pensando, olha para um balão com bolinhas que
 //! acendem; usando ferramentas, cada família tem um adereço (capacete e
 //! martelo nos comandos, lápis ao editar, lupa ao ler/buscar, antena na web,
-//! ajudantes nos subagentes); esperando aprovação, acena com um "!"; ao
+//! ajudantes nos subagentes); esperando aprovação, acena com um "!";
+//! compactando o contexto, varre com uma vassourinha levantando poeira; ao
 //! terminar um turno, pula com estrelinhas; quando uma ferramenta falha, toma
 //! um susto (olhos arregalados, tremendo, gota de suor); interrompido, cai
 //! sentado (achatado, boca aberta, poeirinha); clicado, pula corado com um
@@ -88,6 +89,8 @@ pub enum Pose {
     Working(Tool),
     /// Esperando você aprovar algo.
     Waiting,
+    /// Compactando o contexto (`/compact`): varrendo.
+    Sweeping,
     /// Acabou um turno.
     Celebrating,
     /// Uma ferramenta acabou de falhar.
@@ -222,7 +225,7 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, In
     // Olha para o adereço à direita (o martelo, só de vez em quando).
     let look = match pose {
         Pose::Working(Tool::Build) => i32::from(phase(8)),
-        Pose::Thinking | Pose::Working(_) => 1,
+        Pose::Thinking | Pose::Working(_) | Pose::Sweeping => 1,
         _ => 0,
     };
     for (i, col) in EYES.into_iter().enumerate() {
@@ -414,6 +417,24 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool) -> Vec<(i32, i32, In
             let y = 4 - (frame / 2).min(4) as i32;
             stamp(&mut out, &HEART, 11, y, |_| Ink::Heart);
         }
+        // Vassoura indo e voltando rente ao chão, poeira do lado oposto.
+        Pose::Sweeping => {
+            let s = if phase(2) { 2 } else { 0 };
+            out.extend([
+                (11 + s, 5, Ink::Handle),
+                (11 + s, 6, Ink::Handle),
+                (12 + s, 7, Ink::Handle),
+                (12 + s, 8, Ink::Handle),
+            ]);
+            out.extend((11 + s..=13 + s).map(|x| (x, 9, Ink::Hat)));
+            out.extend((10 + s..=14 + s).map(|x| (x, 10, Ink::Hat)));
+            let dust: [(i32, i32); 2] = if s == 0 {
+                [(16, 9), (15, 7)]
+            } else {
+                [(10, 8), (11, 7)]
+            };
+            out.extend(dust.map(|(x, y)| (x, y, Ink::Dot)));
+        }
         // Bocejo: boca bem aberta.
         Pose::Bored if yawn => {
             out.extend([
@@ -544,7 +565,7 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
 mod tests {
     use super::*;
 
-    const POSES: [Pose; 15] = [
+    const POSES: [Pose; 16] = [
         Pose::Thinking,
         Pose::Working(Tool::Build),
         Pose::Working(Tool::Write),
@@ -552,6 +573,7 @@ mod tests {
         Pose::Working(Tool::Web),
         Pose::Working(Tool::Team),
         Pose::Waiting,
+        Pose::Sweeping,
         Pose::Celebrating,
         Pose::Oops,
         Pose::Startled,
@@ -710,5 +732,17 @@ mod tests {
         // O capacete fica sem touquinha.
         let hat = pixels(Pose::Working(Tool::Build), 0, false, true);
         assert!(hat.iter().all(|p| p.2 != Ink::Cap));
+    }
+
+    #[test]
+    fn sweeping_moves_the_broom() {
+        let bristles = |frame| {
+            pixels(Pose::Sweeping, frame, false, false)
+                .iter()
+                .filter(|p| p.2 == Ink::Hat)
+                .map(|p| p.0)
+                .min()
+        };
+        assert_ne!(bristles(0), bristles(2));
     }
 }

@@ -830,6 +830,8 @@ impl Ilha {
         // Pedido de aprovação passa na frente: é o que precisa de você.
         Some(if stats.waiting {
             Pose::Waiting
+        } else if stats.compacting {
+            Pose::Sweeping
         } else if stats.oops {
             Pose::Oops
         } else if stats.active {
@@ -2104,6 +2106,7 @@ fn pose_label(pose: Pose) -> Option<&'static str> {
         Pose::Working(claude::Tool::Web) => "na internet",
         Pose::Working(claude::Tool::Team) => "com ajudantes",
         Pose::Waiting => "esperando você",
+        Pose::Sweeping => "compactando",
         Pose::Celebrating => "pronto!",
         Pose::Oops => "ops, deu erro",
         Pose::Startled => "interrompido",
@@ -3071,7 +3074,8 @@ impl Application for Ilha {
             mascot_t: 0.0,
             petted: None,
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
-            // waiting|celebrating|oops|startled|petted|idle|bored|napping|sleeping` fixa a pose.
+            // waiting|compacting|celebrating|oops|startled|petted|idle|bored|
+            // napping|sleeping` fixa a pose.
             debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
                 Ok("thinking") => Some(Pose::Thinking),
                 Ok("working") => Some(Pose::Working(claude::Tool::Build)),
@@ -3080,6 +3084,7 @@ impl Application for Ilha {
                 Ok("web") => Some(Pose::Working(claude::Tool::Web)),
                 Ok("team") => Some(Pose::Working(claude::Tool::Team)),
                 Ok("waiting") => Some(Pose::Waiting),
+                Ok("compacting") => Some(Pose::Sweeping),
                 Ok("celebrating") => Some(Pose::Celebrating),
                 Ok("oops") => Some(Pose::Oops),
                 Ok("startled") => Some(Pose::Startled),
