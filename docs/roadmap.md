@@ -57,7 +57,7 @@ Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando ap
 - [x] **Erro de ferramenta**: `"is_error":true` no `tool_result` → gota de suor, olhos arregalados.
 - [x] **Limite quase no fim** (≥90% na sessão ou semana, via `/usage`) → cansado: olheira, suando, pula mais devagar.
 - [x] **Você interrompeu**: `"text":"[Request interrupted by user` → susto com "!" e cai sentado.
-- [ ] **Várias sessões**: mais de um turno aberto ao mesmo tempo → um slime por sessão, lado a lado.
+- [x] **Várias sessões**: duas ou mais sessões com algo acontecendo → um slime por sessão (até 3, tons de laranja diferentes), na ilha fechada e no card "Agora" com o projeto embaixo.
 - [x] **Clique no mascote** (página do Claude): pulinho corado com coração subindo.
 - [x] **Compactando o contexto** (`/compact`): hooks `PreCompact`/`PostCompact` marcam `<sessão>.compacting` (o log só ganha `compact_boundary` no fim) → varre com uma vassourinha, "compactando".
 - [x] **Parado há muito tempo**: 30 min → senta e boceja ("de bobeira"); 2 h → cochila sentado ("cochilando"), sem o "z", que é do limite.

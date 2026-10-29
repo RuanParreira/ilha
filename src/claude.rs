@@ -9,7 +9,7 @@
 //! com o mesmo `usage`), então deduplicamos por `message.id` + `requestId`.
 //! Os logs não trazem a porcentagem do limite do plano; só tokens.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -85,6 +85,21 @@ pub struct Session {
     pub usage: Usage,
 }
 
+/// Uma sessão do Claude Code com algo acontecendo agora (um slime na ilha).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LiveSession {
+    /// Id da sessão (nome do log, o mesmo `session_id` dos hooks).
+    pub id: String,
+    pub project: String,
+    pub active: bool,
+    pub doing: Doing,
+    pub waiting: bool,
+    pub compacting: bool,
+    pub celebrating: bool,
+    pub oops: bool,
+    pub startled: bool,
+}
+
 /// O que o Claude está fazendo, pela última linha escrita nos logs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Doing {
@@ -154,6 +169,8 @@ pub struct ClaudeStats {
     pub startled: bool,
     /// Quando algum log do Claude foi escrito por último.
     pub last_activity: Option<DateTime<Local>>,
+    /// Sessões com algo acontecendo, em ordem estável (projeto, id).
+    pub sessions: Vec<LiveSession>,
 }
 
 impl ClaudeStats {
@@ -317,6 +334,14 @@ struct Tracker {
     current: Option<PathBuf>,
     /// Hora da última escrita (ao vivo ou, na partida, data do arquivo).
     last_activity: Option<DateTime<Local>>,
+    /// Eventos ao vivo de cada sessão, pelo id.
+    pulses: HashMap<String, Pulse>,
+    waiting_dir: Option<PathBuf>,
+}
+
+/// O que aconteceu por último numa sessão.
+#[derive(Default)]
+struct Pulse {
     doing: Doing,
     /// Quando um turno terminou ao vivo por último.
     turn_ended: Option<Instant>,
@@ -324,7 +349,17 @@ struct Tracker {
     failed: Option<Instant>,
     /// Quando você interrompeu um turno ao vivo por último.
     interrupted: Option<Instant>,
-    waiting_dir: Option<PathBuf>,
+}
+
+/// Id da sessão de um log: o nome do arquivo, ou, nos subagentes
+/// (`<sessão>/subagents/*.jsonl`), o da pasta da sessão.
+fn session_id(path: &Path) -> String {
+    let dir = path.parent().filter(|_| is_subagent(path));
+    dir.and_then(Path::parent)
+        .and_then(Path::file_name)
+        .or_else(|| path.file_stem())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl Tracker {
@@ -356,9 +391,12 @@ impl Tracker {
             }
         }
         // A leitura inicial não conta como atividade.
-        tracker.turn_ended = None;
-        tracker.failed = None;
-        tracker.interrupted = None;
+        for pulse in tracker.pulses.values_mut() {
+            *pulse = Pulse {
+                doing: pulse.doing,
+                ..Default::default()
+            };
+        }
         for state in tracker.files.values_mut() {
             state.live_write = None;
         }
@@ -396,6 +434,7 @@ impl Tracker {
         state.partial = rest.to_owned();
 
         let oldest = Local::now().date_naive() - chrono::Days::new(HISTORY_DAYS);
+        let pulse = self.pulses.entry(session_id(path)).or_default();
         for line in complete.lines() {
             // Cópias do pedido à API repetem a conversa inteira (inclusive
             // interrupções antigas): nada a aprender delas.
@@ -407,12 +446,12 @@ impl Tracker {
             // Fim do turno ou interrompido: parado de verdade.
             if line.contains("\"subtype\":\"turn_duration\"") {
                 state.turn_open = false;
-                self.turn_ended = Some(Instant::now());
+                pulse.turn_ended = Some(Instant::now());
                 continue;
             }
             if line.contains("\"text\":\"[Request interrupted by user") {
                 state.turn_open = false;
-                self.interrupted = Some(Instant::now());
+                pulse.interrupted = Some(Instant::now());
                 continue;
             }
             if (has_usage || line.contains("\"type\":\"user\"")) && !is_subagent(path) {
@@ -421,17 +460,17 @@ impl Tracker {
             // Cada resposta vem numa linha por bloco; dentro de strings as
             // aspas vêm escapadas, então a substring só casa com o campo.
             if has_usage {
-                self.doing = match tool_name(line) {
+                pulse.doing = match tool_name(line) {
                     Some(name) => Doing::Tool(Tool::from_name(name)),
                     None => Doing::Thinking,
                 };
             } else if line.contains("\"type\":\"user\"") {
-                self.doing = Doing::Thinking;
+                pulse.doing = Doing::Thinking;
             }
             // Resultado de ferramenta com erro (inclui pedido negado). Só as
             // linhas com `toolUseResult`: há cópias do pedido à API no log.
             if line.contains("\"is_error\":true") && line.contains("\"toolUseResult\"") {
-                self.failed = Some(Instant::now());
+                pulse.failed = Some(Instant::now());
             }
             if !has_usage && (state.project.is_some() || !line.contains("\"cwd\"")) {
                 continue;
@@ -482,41 +521,109 @@ impl Tracker {
     /// Quando o Claude passa a contar como parado: escrita recente ou turno
     /// aberto (com teto).
     fn idle_at(&self) -> Option<Instant> {
-        let party = self.turn_ended.map(|at| at + CELEBRATE);
-        let oops = self.failed.map(|at| at + OOPS);
-        let startled = self.interrupted.map(|at| at + STARTLED);
+        let ends = self.pulses.values().flat_map(|p| {
+            [
+                p.turn_ended.map(|at| at + CELEBRATE),
+                p.failed.map(|at| at + OOPS),
+                p.interrupted.map(|at| at + STARTLED),
+            ]
+        });
         self.files
             .iter()
             .filter_map(|(path, f)| f.active_until(path))
-            .chain(party)
-            .chain(oops)
-            .chain(startled)
+            .chain(ends.flatten())
             .max()
     }
 
-    /// Algum arquivo com turno aberto (ou subagente escrevendo).
-    fn active(&self) -> bool {
+    /// Sessões com algum arquivo com turno aberto (ou subagente escrevendo).
+    fn active(&self) -> HashSet<String> {
         let now = Instant::now();
         self.files
             .iter()
-            .any(|(path, f)| f.active_until(path).is_some_and(|at| at > now))
+            .filter(|(path, f)| f.active_until(path).is_some_and(|at| at > now))
+            .map(|(path, _)| session_id(path))
+            .collect()
     }
 
-    /// Há marca `.<ext>` mais nova que `cap` na pasta dos hooks.
-    fn marked(&self, ext: &str, cap: Duration) -> bool {
+    /// Sessões com turno aberto.
+    fn open(&self) -> HashSet<String> {
+        self.files
+            .iter()
+            .filter(|(_, f)| f.turn_open)
+            .map(|(path, _)| session_id(path))
+            .collect()
+    }
+
+    /// Sessões com marca `.<ext>` mais nova que `cap` na pasta dos hooks.
+    fn marked(&self, ext: &str, cap: Duration) -> HashSet<String> {
         let Some(entries) = self
             .waiting_dir
             .as_ref()
             .and_then(|d| std::fs::read_dir(d).ok())
         else {
-            return false;
+            return HashSet::new();
         };
-        entries.flatten().any(|e| {
-            e.path().extension().is_some_and(|x| x == ext)
-                && e.metadata()
-                    .and_then(|m| m.modified())
-                    .is_ok_and(|t| t.elapsed().unwrap_or_default() < cap)
-        })
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension().is_some_and(|x| x == ext)
+                    && std::fs::metadata(p)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().unwrap_or_default() < cap)
+            })
+            .filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    /// Projeto de uma sessão, pelo log principal dela.
+    fn project_of(&self, id: &str) -> String {
+        self.files
+            .iter()
+            .find(|(path, f)| f.project.is_some() && !is_subagent(path) && session_id(path) == id)
+            .and_then(|(_, f)| f.project.clone())
+            .unwrap_or_else(|| "?".to_owned())
+    }
+
+    fn sessions(
+        &self,
+        active: &HashSet<String>,
+        waiting: &HashSet<String>,
+        compacting: &HashSet<String>,
+    ) -> Vec<LiveSession> {
+        let open = self.open();
+        let recent = |at: Option<Instant>, d: Duration| at.is_some_and(|at| at.elapsed() < d);
+        let ids: HashSet<&String> = active
+            .iter()
+            .chain(waiting)
+            .chain(compacting)
+            .chain(self.pulses.keys())
+            .collect();
+        let mut out: Vec<LiveSession> = ids
+            .into_iter()
+            .map(|id| {
+                let pulse = self.pulses.get(id);
+                let at = |f: fn(&Pulse) -> Option<Instant>| pulse.and_then(f);
+                // Comemora/assusta só se nada recomeçou depois.
+                let idle = !open.contains(id);
+                LiveSession {
+                    id: id.clone(),
+                    project: self.project_of(id),
+                    active: active.contains(id),
+                    doing: pulse.map(|p| p.doing).unwrap_or_default(),
+                    waiting: waiting.contains(id),
+                    compacting: compacting.contains(id),
+                    celebrating: idle && recent(at(|p| p.turn_ended), CELEBRATE),
+                    oops: recent(at(|p| p.failed), OOPS),
+                    startled: idle && recent(at(|p| p.interrupted), STARTLED),
+                }
+            })
+            .filter(|s| {
+                s.active || s.waiting || s.compacting || s.celebrating || s.oops || s.startled
+            })
+            .collect();
+        out.sort_by(|a, b| (&a.project, &a.id).cmp(&(&b.project, &b.id)));
+        out
     }
 
     fn stats(&self) -> ClaudeStats {
@@ -540,20 +647,33 @@ impl Tracker {
             }
         });
 
+        let active = self.active();
+        let waiting = self.marked("waiting", WAITING_CAP);
+        let compacting = self.marked("compacting", COMPACTING_CAP);
+        let sessions = self.sessions(&active, &waiting, &compacting);
+        // Visão geral: o que faz a sessão escrita por último; os eventos
+        // valem de qualquer sessão.
+        let any_open = self.files.values().any(|f| f.turn_open);
+        let latest = |f: fn(&Pulse) -> Option<Instant>| self.pulses.values().filter_map(f).max();
+        let recent = |at: Option<Instant>, d: Duration| at.is_some_and(|at| at.elapsed() < d);
         ClaudeStats {
             by_day,
             session,
-            active: self.active(),
-            doing: self.doing,
-            waiting: self.marked("waiting", WAITING_CAP),
-            compacting: self.marked("compacting", COMPACTING_CAP),
+            active: !active.is_empty(),
+            doing: self
+                .current
+                .as_ref()
+                .and_then(|path| self.pulses.get(&session_id(path)))
+                .map(|p| p.doing)
+                .unwrap_or_default(),
+            waiting: !waiting.is_empty(),
+            compacting: !compacting.is_empty(),
             // Comemora só se nada recomeçou depois do fim do turno.
-            celebrating: self.turn_ended.is_some_and(|at| at.elapsed() < CELEBRATE)
-                && self.files.values().all(|f| !f.turn_open),
-            oops: self.failed.is_some_and(|at| at.elapsed() < OOPS),
-            startled: self.interrupted.is_some_and(|at| at.elapsed() < STARTLED)
-                && self.files.values().all(|f| !f.turn_open),
+            celebrating: !any_open && recent(latest(|p| p.turn_ended), CELEBRATE),
+            oops: recent(latest(|p| p.failed), OOPS),
+            startled: !any_open && recent(latest(|p| p.interrupted), STARTLED),
             last_activity: self.last_activity,
+            sessions,
         }
     }
 }
@@ -952,6 +1072,46 @@ mod tests {
         tracker.read_new(&path);
         let stats = tracker.stats();
         assert!(!stats.active && stats.startled);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tracks_each_session_apart() {
+        let dir = std::env::temp_dir().join(format!("ilha-sessions-test-{}", std::process::id()));
+        let sub = dir.join("aaa").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let ask = |cwd: &str| {
+            format!(r#"{{"type":"user","cwd":"{cwd}","message":{{"content":"oi"}}}}"#) + "\n"
+        };
+        let a = dir.join("aaa.jsonl");
+        let b = dir.join("bbb.jsonl");
+        std::fs::write(&a, ask("/x/alfa")).unwrap();
+        std::fs::write(&b, ask("/x/beta")).unwrap();
+        // Subagente conta para a sessão que o chamou.
+        let helper = sub.join("agent-1.jsonl");
+        std::fs::write(&helper, ask("/x/alfa")).unwrap();
+        assert_eq!(session_id(&helper), "aaa");
+
+        let mut tracker = Tracker::default();
+        for path in [&a, &b, &helper] {
+            tracker.read_new(path);
+        }
+        let stats = tracker.stats();
+        let names: Vec<_> = stats.sessions.iter().map(|s| s.project.as_str()).collect();
+        assert_eq!(names, ["alfa", "beta"]);
+        assert!(stats.sessions.iter().all(|s| s.active));
+
+        // Só a sessão "beta" termina: só ela comemora.
+        let end =
+            r#"{"type":"system","subtype":"turn_duration","durationMs":1000}"#.to_owned() + "\n";
+        std::fs::write(&b, ask("/x/beta") + &end).unwrap();
+        tracker.read_new(&b);
+        let stats = tracker.stats();
+        let beta = stats.sessions.iter().find(|s| s.project == "beta").unwrap();
+        let alfa = stats.sessions.iter().find(|s| s.project == "alfa").unwrap();
+        assert!(beta.celebrating && !beta.active);
+        assert!(alfa.active && !alfa.celebrating);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

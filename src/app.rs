@@ -70,6 +70,16 @@ const WAVE_DEFAULT: Color = Color::from_rgb(0.35, 0.7, 1.0);
 const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
 /// Tamanho do pixel de arte do mascote na ilha fechada e na página do Claude.
 const MASCOT_SMALL: f32 = 2.0;
+/// Com várias sessões, cada slime no card "Agora".
+const MASCOT_MULTI: f32 = 3.0;
+/// Quantos slimes cabem lado a lado.
+const MAX_SLIMES: usize = 3;
+/// Tons de laranja para distinguir as sessões, pela ordem delas.
+const SLIME_TINTS: [Color; MAX_SLIMES] = [
+    CLAUDE_ORANGE,
+    Color::from_rgb(0.93, 0.62, 0.3),
+    Color::from_rgb(0.78, 0.36, 0.4),
+];
 const MASCOT_BIG: f32 = 4.0;
 /// Quanto dura o carinho depois de um clique no mascote.
 const PETTED: Duration = Duration::from_millis(1500);
@@ -329,6 +339,8 @@ struct Ilha {
     petted: Option<Instant>,
     /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
     debug_pose: Option<Pose>,
+    /// Debug: sessões fingidas, uma por pose (`ILHA_DEBUG_SESSIONS`).
+    debug_sessions: Vec<Pose>,
     /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
     debug_tired: bool,
     /// Debug: touquinha de noite (`ILHA_DEBUG_NIGHT`).
@@ -807,18 +819,33 @@ impl Ilha {
     fn view_compact(&self, alpha: f32) -> Element<'_, Message> {
         // Com o mascote na tela vira uma atividade ao vivo: ele à esquerda,
         // pontinhos à direita, nada no meio (sem relógio).
-        if let Some(pose) = self.badge_pose() {
-            let busy = matches!(
-                pose,
-                Pose::Thinking | Pose::Working(_) | Pose::Sweeping | Pose::Waiting
-            );
-            let color = if pose == Pose::Waiting {
+        let slimes = self.slimes();
+        let poses: Vec<Pose> = if slimes.is_empty() {
+            self.badge_pose().into_iter().collect()
+        } else {
+            slimes.iter().map(|s| s.0).collect()
+        };
+        if !poses.is_empty() {
+            let busy = poses.iter().any(|p| {
+                matches!(
+                    p,
+                    Pose::Thinking | Pose::Working(_) | Pose::Sweeping | Pose::Waiting
+                )
+            });
+            let color = if poses.contains(&Pose::Waiting) {
                 WAITING_AMBER
             } else {
                 CLAUDE_ORANGE
             };
-            return widget::row::with_children(vec![
-                self.mascot(pose, MASCOT_SMALL, alpha),
+            let mut items: Vec<Element<'_, Message>> = if slimes.is_empty() {
+                vec![self.mascot(poses[0], MASCOT_SMALL, alpha)]
+            } else {
+                slimes
+                    .iter()
+                    .map(|(pose, _, tint)| self.tinted_mascot(*pose, MASCOT_SMALL, alpha, *tint))
+                    .collect()
+            };
+            items.extend([
                 widget::Space::new().width(Length::Fill).into(),
                 canvas(Dots {
                     t: self.mascot_t,
@@ -828,10 +855,12 @@ impl Ilha {
                 .width(Length::Fixed(dots::WIDTH))
                 .height(Length::Fixed(dots::HEIGHT))
                 .into(),
-            ])
-            .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .into();
+            ]);
+            return widget::row::with_children(items)
+                .spacing(4)
+                .width(Length::Fill)
+                .align_y(Alignment::Center)
+                .into();
         }
         text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
     }
@@ -876,6 +905,32 @@ impl Ilha {
         })
     }
 
+    /// Com duas ou mais sessões em andamento, um slime para cada (pose,
+    /// projeto, cor); senão, vazio e vale o mascote único.
+    fn slimes(&self) -> Vec<(Pose, String, Color)> {
+        let list: Vec<(Pose, String)> = if self.debug_sessions.is_empty() {
+            self.claude
+                .iter()
+                .flat_map(|s| &s.sessions)
+                .map(|s| (session_pose(s), s.project.clone()))
+                .collect()
+        } else {
+            self.debug_sessions
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (*p, format!("sessão {}", i + 1)))
+                .collect()
+        };
+        if list.len() < 2 {
+            return Vec::new();
+        }
+        list.into_iter()
+            .take(MAX_SLIMES)
+            .zip(SLIME_TINTS)
+            .map(|((pose, project), tint)| (pose, project, tint))
+            .collect()
+    }
+
     /// Na ilha fechada o mascote só aparece quando não está parado.
     fn badge_pose(&self) -> Option<Pose> {
         self.mascot_pose()
@@ -883,6 +938,16 @@ impl Ilha {
     }
 
     fn mascot(&self, pose: Pose, scale: f32, alpha: f32) -> Element<'static, Message> {
+        self.tinted_mascot(pose, scale, alpha, CLAUDE_ORANGE)
+    }
+
+    fn tinted_mascot(
+        &self,
+        pose: Pose,
+        scale: f32,
+        alpha: f32,
+        body: Color,
+    ) -> Element<'static, Message> {
         let (w, h) = mascot::size(scale);
         canvas(Mascot {
             pose,
@@ -891,7 +956,7 @@ impl Ilha {
                 Some(at) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
                 _ => self.mascot_t,
             },
-            body: CLAUDE_ORANGE,
+            body,
             alpha,
             tired: self.debug_tired || self.limits.as_ref().is_some_and(Limits::nearly_out),
             night: self.debug_night || is_night(self.now),
@@ -1042,10 +1107,33 @@ impl Ilha {
                     .into(),
             );
         }
+        let slimes = self.slimes();
         let mut body = widget::row::with_capacity(2)
             .spacing(12)
             .align_y(Alignment::Center);
-        if let Some(pose) = self.mascot_pose() {
+        if !slimes.is_empty() {
+            // Várias sessões: um slime por sessão, com o projeto embaixo
+            // (âmbar se ela espera você).
+            body = body.extend(slimes.into_iter().map(|(pose, project, tint)| {
+                let label = caption(project).ellipsize(ONE_LINE);
+                let label = if pose == Pose::Waiting {
+                    label.class(cosmic::theme::Text::Color(Color {
+                        a: alpha,
+                        ..WAITING_AMBER
+                    }))
+                } else {
+                    label
+                };
+                widget::column::with_children(vec![
+                    self.tinted_mascot(pose, MASCOT_MULTI, alpha, tint),
+                    label.into(),
+                ])
+                .spacing(4)
+                .width(Length::Fixed(mascot::size(MASCOT_MULTI).0 + 4.0))
+                .align_x(Alignment::Center)
+                .into()
+            }));
+        } else if let Some(pose) = self.mascot_pose() {
             // Clique: carinho (pulinho com coração).
             body = body.push(
                 mouse_area(self.mascot(pose, MASCOT_BIG, alpha))
@@ -1053,11 +1141,15 @@ impl Ilha {
                     .interaction(mouse::Interaction::Pointer),
             );
         }
-        let body = body.push(
-            widget::column::with_children(about)
-                .spacing(2)
-                .width(Length::Fill),
-        );
+        let body = if self.slimes().is_empty() {
+            body.push(
+                widget::column::with_children(about)
+                    .spacing(2)
+                    .width(Length::Fill),
+            )
+        } else {
+            body
+        };
         let now_card = card_spaced(
             vec![
                 title_row(
@@ -2955,6 +3047,51 @@ fn icon_button_sized(
 
 /// Abre o app de uma notificação pelo nome do `.desktop`. O nome vem de
 /// outro processo, então só aceita caracteres de id de app.
+/// Pose de uma sessão, na mesma ordem de prioridade do mascote único.
+fn session_pose(s: &claude::LiveSession) -> Pose {
+    if s.waiting {
+        Pose::Waiting
+    } else if s.compacting {
+        Pose::Sweeping
+    } else if s.oops {
+        Pose::Oops
+    } else if s.active {
+        match s.doing {
+            claude::Doing::Thinking => Pose::Thinking,
+            claude::Doing::Tool(tool) => Pose::Working(tool),
+        }
+    } else if s.startled {
+        Pose::Startled
+    } else if s.celebrating {
+        Pose::Celebrating
+    } else {
+        Pose::Idle
+    }
+}
+
+/// Pose pelo nome usado nas variáveis de debug.
+fn pose_named(name: &str) -> Option<Pose> {
+    match name {
+        "thinking" => Some(Pose::Thinking),
+        "working" => Some(Pose::Working(claude::Tool::Build)),
+        "writing" => Some(Pose::Working(claude::Tool::Write)),
+        "searching" => Some(Pose::Working(claude::Tool::Search)),
+        "web" => Some(Pose::Working(claude::Tool::Web)),
+        "team" => Some(Pose::Working(claude::Tool::Team)),
+        "waiting" => Some(Pose::Waiting),
+        "compacting" => Some(Pose::Sweeping),
+        "celebrating" => Some(Pose::Celebrating),
+        "oops" => Some(Pose::Oops),
+        "startled" => Some(Pose::Startled),
+        "petted" => Some(Pose::Petted),
+        "idle" => Some(Pose::Idle),
+        "bored" => Some(Pose::Bored),
+        "napping" => Some(Pose::Napping),
+        "sleeping" => Some(Pose::Sleeping),
+        _ => None,
+    }
+}
+
 /// Horário da touquinha: das 22h às 6h.
 fn is_night(now: DateTime<Local>) -> bool {
     !(6..22).contains(&now.hour())
@@ -3088,25 +3225,15 @@ impl Application for Ilha {
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
             // waiting|compacting|celebrating|oops|startled|petted|idle|bored|
             // napping|sleeping` fixa a pose.
-            debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
-                Ok("thinking") => Some(Pose::Thinking),
-                Ok("working") => Some(Pose::Working(claude::Tool::Build)),
-                Ok("writing") => Some(Pose::Working(claude::Tool::Write)),
-                Ok("searching") => Some(Pose::Working(claude::Tool::Search)),
-                Ok("web") => Some(Pose::Working(claude::Tool::Web)),
-                Ok("team") => Some(Pose::Working(claude::Tool::Team)),
-                Ok("waiting") => Some(Pose::Waiting),
-                Ok("compacting") => Some(Pose::Sweeping),
-                Ok("celebrating") => Some(Pose::Celebrating),
-                Ok("oops") => Some(Pose::Oops),
-                Ok("startled") => Some(Pose::Startled),
-                Ok("petted") => Some(Pose::Petted),
-                Ok("idle") => Some(Pose::Idle),
-                Ok("bored") => Some(Pose::Bored),
-                Ok("napping") => Some(Pose::Napping),
-                Ok("sleeping") => Some(Pose::Sleeping),
-                _ => None,
-            },
+            debug_pose: std::env::var("ILHA_DEBUG_MASCOT")
+                .ok()
+                .and_then(|name| pose_named(&name)),
+            // Debug: `ILHA_DEBUG_SESSIONS=thinking,waiting,...` finge uma
+            // sessão por pose (vários slimes).
+            debug_sessions: std::env::var("ILHA_DEBUG_SESSIONS")
+                .ok()
+                .map(|v| v.split(',').filter_map(pose_named).collect())
+                .unwrap_or_default(),
             debug_tired: std::env::var_os("ILHA_DEBUG_TIRED").is_some(),
             debug_night: std::env::var_os("ILHA_DEBUG_NIGHT").is_some(),
             notifications: VecDeque::new(),
@@ -3604,7 +3731,7 @@ impl Application for Ilha {
         // Mascote: só anima enquanto aparece.
         let mascot_shown = match self.shown {
             Mode::Claude => self.mascot_pose().is_some(),
-            Mode::Compact => self.badge_pose().is_some(),
+            Mode::Compact => self.badge_pose().is_some() || !self.slimes().is_empty(),
             Mode::Notification => self
                 .notifications
                 .front()
