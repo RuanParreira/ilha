@@ -321,6 +321,8 @@ struct Ilha {
     mascot_t: f32,
     /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
     debug_pose: Option<Pose>,
+    /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
+    debug_tired: bool,
     /// Mês exibido no calendário, relativo ao atual.
     month_offset: i32,
     /// Fila de notificações; a da frente é a exibida.
@@ -815,6 +817,8 @@ impl Ilha {
         // Pedido de aprovação passa na frente: é o que precisa de você.
         Some(if stats.waiting {
             Pose::Waiting
+        } else if stats.oops {
+            Pose::Oops
         } else if stats.active {
             match stats.doing {
                 claude::Doing::Thinking => Pose::Thinking,
@@ -841,6 +845,7 @@ impl Ilha {
             t: self.mascot_t,
             body: CLAUDE_ORANGE,
             alpha,
+            tired: self.debug_tired || self.limits.as_ref().is_some_and(Limits::nearly_out),
         })
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
@@ -2061,6 +2066,7 @@ fn pose_label(pose: Pose) -> Option<&'static str> {
         Pose::Working(claude::Tool::Team) => "com ajudantes",
         Pose::Waiting => "esperando você",
         Pose::Celebrating => "pronto!",
+        Pose::Oops => "ops, deu erro",
         Pose::Idle | Pose::Sleeping => return None,
     })
 }
@@ -3018,7 +3024,7 @@ impl Application for Ilha {
             limits_fetching: false,
             mascot_t: 0.0,
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
-            // waiting|celebrating|idle|sleeping` fixa a pose.
+            // waiting|celebrating|oops|idle|sleeping` fixa a pose.
             debug_pose: match std::env::var("ILHA_DEBUG_MASCOT").as_deref() {
                 Ok("thinking") => Some(Pose::Thinking),
                 Ok("working") => Some(Pose::Working(claude::Tool::Build)),
@@ -3028,10 +3034,12 @@ impl Application for Ilha {
                 Ok("team") => Some(Pose::Working(claude::Tool::Team)),
                 Ok("waiting") => Some(Pose::Waiting),
                 Ok("celebrating") => Some(Pose::Celebrating),
+                Ok("oops") => Some(Pose::Oops),
                 Ok("idle") => Some(Pose::Idle),
                 Ok("sleeping") => Some(Pose::Sleeping),
                 _ => None,
             },
+            debug_tired: std::env::var_os("ILHA_DEBUG_TIRED").is_some(),
             notifications: VecDeque::new(),
             notification_seq: 0,
             fullscreen: false,

@@ -33,6 +33,8 @@ const ACTIVE_WINDOW: Duration = Duration::from_secs(20);
 const TURN_CAP: Duration = Duration::from_secs(10 * 60);
 /// Quanto dura a comemoração depois que um turno termina.
 const CELEBRATE: Duration = Duration::from_secs(4);
+/// Quanto dura o susto depois que uma ferramenta falha.
+const OOPS: Duration = Duration::from_secs(3);
 /// Marca de "esperando aprovação" mais velha que isso é lixo (Claude Code
 /// fechado com o pedido aberto).
 const WAITING_CAP: Duration = Duration::from_secs(30 * 60);
@@ -139,6 +141,8 @@ pub struct ClaudeStats {
     pub waiting: bool,
     /// Um turno acabou de terminar.
     pub celebrating: bool,
+    /// Uma ferramenta acabou de falhar (`"is_error":true` no resultado).
+    pub oops: bool,
     /// Quando algum log do Claude foi escrito por último.
     pub last_activity: Option<DateTime<Local>>,
 }
@@ -307,6 +311,8 @@ struct Tracker {
     doing: Doing,
     /// Quando um turno terminou ao vivo por último.
     turn_ended: Option<Instant>,
+    /// Quando uma ferramenta falhou ao vivo por último.
+    failed: Option<Instant>,
     waiting_dir: Option<PathBuf>,
 }
 
@@ -340,6 +346,7 @@ impl Tracker {
         }
         // A leitura inicial não conta como atividade.
         tracker.turn_ended = None;
+        tracker.failed = None;
         for state in tracker.files.values_mut() {
             state.live_write = None;
         }
@@ -401,6 +408,11 @@ impl Tracker {
             } else if line.contains("\"type\":\"user\"") {
                 self.doing = Doing::Thinking;
             }
+            // Resultado de ferramenta com erro (inclui pedido negado). Só as
+            // linhas com `toolUseResult`: há cópias do pedido à API no log.
+            if line.contains("\"is_error\":true") && line.contains("\"toolUseResult\"") {
+                self.failed = Some(Instant::now());
+            }
             if !has_usage && (state.project.is_some() || !line.contains("\"cwd\"")) {
                 continue;
             }
@@ -451,10 +463,12 @@ impl Tracker {
     /// aberto (com teto).
     fn idle_at(&self) -> Option<Instant> {
         let party = self.turn_ended.map(|at| at + CELEBRATE);
+        let oops = self.failed.map(|at| at + OOPS);
         self.files
             .iter()
             .filter_map(|(path, f)| f.active_until(path))
             .chain(party)
+            .chain(oops)
             .max()
     }
 
@@ -513,6 +527,7 @@ impl Tracker {
             // Comemora só se nada recomeçou depois do fim do turno.
             celebrating: self.turn_ended.is_some_and(|at| at.elapsed() < CELEBRATE)
                 && self.files.values().all(|f| !f.turn_open),
+            oops: self.failed.is_some_and(|at| at.elapsed() < OOPS),
             last_activity: self.last_activity,
         }
     }
@@ -600,6 +615,14 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Alguma janela passou de 90% sem ter acabado: o Claude fica cansado.
+    pub fn nearly_out(&self) -> bool {
+        !self.exhausted()
+            && [&self.session, &self.week]
+                .iter()
+                .any(|w| w.as_ref().is_some_and(|w| w.percent >= 90))
+    }
+
     /// Alguma janela chegou a 100%: o Claude não responde até zerar.
     pub fn exhausted(&self) -> bool {
         [&self.session, &self.week]
@@ -873,6 +896,13 @@ mod tests {
             state.live_write = Some(Instant::now() - Duration::from_secs(30));
         }
         assert!(tracker.stats().active);
+
+        // Ferramenta falhou: susto, ainda trabalhando.
+        let fail = r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"Exit code 1","is_error":true}]},"toolUseResult":"Error"}"#.to_owned() + "\n";
+        std::io::Write::write_all(&mut file, fail.as_bytes()).unwrap();
+        tracker.read_new(&path);
+        let stats = tracker.stats();
+        assert!(stats.oops && stats.active);
 
         // Fim do turno: parado na hora, comemorando.
         let end =
