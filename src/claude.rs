@@ -470,6 +470,12 @@ impl Tracker {
                 pulse.turn_ended = Some(Instant::now());
                 continue;
             }
+            // Compactar não é turno (nem motivo para comemorar): o `/compact`
+            // digitado abre um, que fecha aqui.
+            if line.contains("\"subtype\":\"compact_boundary\"") {
+                state.turn_open = false;
+                continue;
+            }
             if line.contains("\"text\":\"[Request interrupted by user") {
                 state.turn_open = false;
                 pulse.interrupted = Some(Instant::now());
@@ -477,8 +483,11 @@ impl Tracker {
             }
             // Comandos locais (`/compact`, `/model`...) gravam linhas "user"
             // mas não são um turno: nenhum `turn_duration` viria fechá-lo.
+            // O resumo da compactação e linhas "meta" também não são prompt.
             let local = line.contains("\"content\":\"<command-name>")
-                || line.contains("\"content\":\"<local-command-");
+                || line.contains("\"content\":\"<local-command-")
+                || line.contains("\"isCompactSummary\":true")
+                || line.contains("\"isMeta\":true");
             let user = line.contains("\"type\":\"user\"") && !local;
             if (has_usage || user) && !is_subagent(path) {
                 state.turn_open = true;
@@ -544,9 +553,12 @@ impl Tracker {
         self.last_activity = Some(Local::now());
     }
 
-    /// Quando o Claude passa a contar como parado: escrita recente ou turno
-    /// aberto (com teto).
+    /// Próximo prazo em que a pose muda sozinha: fim de um turno sem escrita
+    /// (teto), de uma comemoração, de um susto... O mais próximo, não o mais
+    /// distante: com outra sessão de turno aberto, o fim da comemoração de
+    /// uma passaria despercebido por até 10 min.
     fn idle_at(&self) -> Option<Instant> {
+        let now = Instant::now();
         let ends = self.pulses.values().flat_map(|p| {
             [
                 p.turn_ended.map(|at| at + CELEBRATE),
@@ -558,7 +570,8 @@ impl Tracker {
             .iter()
             .filter_map(|(path, f)| f.active_until(path))
             .chain(ends.flatten())
-            .max()
+            .filter(|at| *at > now)
+            .min()
     }
 
     /// Sessões com algum arquivo com turno aberto (ou subagente escrevendo).
@@ -1181,5 +1194,48 @@ mod tests {
         assert!(stats.active && !stats.celebrating);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn compaction_closes_the_turn_it_opened() {
+        let dir = std::env::temp_dir().join(format!("ilha-compact-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let lines = [
+            r#"{"type":"user","message":{"role":"user","content":"/compact"}}"#,
+            r#"{"type":"system","subtype":"compact_boundary"}"#,
+            r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued"}}"#,
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>x"}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let mut tracker = Tracker::default();
+        tracker.read_new(&path);
+        let stats = tracker.stats();
+        assert!(!stats.active && !stats.celebrating);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wakes_at_the_nearest_deadline() {
+        let mut tracker = Tracker::default();
+        // Outra sessão com turno aberto (prazo longe) e uma comemorando.
+        tracker.files.insert(
+            PathBuf::from("a.jsonl"),
+            FileState {
+                turn_open: true,
+                live_write: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        tracker.pulses.insert(
+            "b".to_owned(),
+            Pulse {
+                turn_ended: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        let wake = tracker.idle_at().unwrap();
+        assert!(wake <= Instant::now() + CELEBRATE);
     }
 }
