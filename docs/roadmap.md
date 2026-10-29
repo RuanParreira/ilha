@@ -31,6 +31,14 @@
 
 ## Próximas features
 
+### Próximos passos (em ordem)
+1. [ ] **Avisos no padrão da ilha fechada** (algo à esquerda, indicador à direita, nada no meio), na largura dela (320, hoje 260) e acompanhando o hover:
+   - volume: ícone do alto-falante + barrinha fina com o nível, mexendo enquanto ajusta;
+   - bateria: ícone + porcentagem (verde carregando, vermelha fraca);
+   - troca de saída de áudio: ícone do dispositivo + nome curto.
+2. [ ] **Microfone/câmera em uso**: pontinho laranja (mic) / verde (câmera) na ilha fechada, como no iPhone (ver "Sistema").
+3. [ ] **Timer/pomodoro** com a contagem na ilha fechada (ver "Sistema").
+
 ### Mídia
 - [ ] Capa via `http(s)://` (Spotify) — exige acesso à rede; decidir antes
 - [ ] Escolher entre vários players
