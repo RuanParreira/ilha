@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn formats_rounding_up() {
-        assert_eq!(fmt(Duration::from_millis(1453_400)), "24:14");
+        assert_eq!(fmt(Duration::from_millis(1_453_400)), "24:14");
         assert_eq!(fmt(Duration::from_secs(25 * 60)), "25:00");
         assert_eq!(fmt(Duration::from_millis(200)), "0:01");
         assert_eq!(fmt(Duration::ZERO), "0:00");

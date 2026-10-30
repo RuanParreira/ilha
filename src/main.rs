@@ -5,7 +5,6 @@ mod battery;
 mod calendar;
 mod camera;
 mod claude;
-mod dots;
 mod fullscreen;
 mod mascot;
 mod media;

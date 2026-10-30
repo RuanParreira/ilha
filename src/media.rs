@@ -17,8 +17,6 @@ const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const IGNORED_PLAYERS: &[&str] = &["org.mpris.MediaPlayer2.playerctld"];
 const DEBOUNCE: Duration = Duration::from_millis(60);
 const FALLBACK_POLL: Duration = Duration::from_secs(10);
-/// Espera antes de ler de volta o volume, para o player aplicar.
-const VOLUME_CHECK_DELAY: Duration = Duration::from_millis(150);
 
 #[zbus::proxy(
     interface = "org.mpris.MediaPlayer2",
@@ -44,12 +42,6 @@ trait Player {
     #[zbus(property)]
     fn can_seek(&self) -> zbus::Result<bool>;
 
-    /// 0.0–1.0. Alguns players (Chrome) aceitam a escrita e a ignoram.
-    #[zbus(property)]
-    fn volume(&self) -> zbus::Result<f64>;
-    #[zbus(property)]
-    fn set_volume(&self, value: f64) -> zbus::Result<()>;
-
     #[zbus(property)]
     fn playback_status(&self) -> zbus::Result<String>;
 
@@ -69,6 +61,7 @@ pub struct Media {
     pub identity: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub playing: bool,
     /// Capa do álbum, só quando é arquivo local (`file://`). URLs `http(s)`
     /// são ignoradas: a ilha não acessa a rede.
@@ -76,8 +69,6 @@ pub struct Media {
     pub length: Option<Duration>,
     /// `mpris:trackid`, exigido pelo `SetPosition`; só com `can_seek`.
     pub seek_id: Option<String>,
-    /// Processo dono do player no D-Bus, para achar o áudio dele no mixer.
-    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -186,50 +177,6 @@ pub async fn seek(bus_name: String, track_id: String, position: Duration) {
     }
 }
 
-/// Volume do próprio player, 0–100.
-pub async fn volume(bus_name: String) -> Option<u8> {
-    let conn = Connection::session().await.ok()?;
-    let player = player_proxy(&conn, &bus_name).await.ok()?;
-    let v = player.volume().await.ok()?;
-    Some((v * 100.0).round().clamp(0.0, 100.0) as u8)
-}
-
-/// Muda o volume do próprio player, sem conferir.
-pub async fn set_volume(bus_name: String, percent: u8) {
-    let result = async {
-        let conn = Connection::session().await?;
-        let player = player_proxy(&conn, &bus_name).await?;
-        player.set_volume(f64::from(percent) / 100.0).await
-    }
-    .await;
-    if let Err(err) = result {
-        tracing::debug!(?err, %bus_name, "volume do player indisponível");
-    }
-}
-
-/// Muda o volume do player e lê de volta para saber se ele obedeceu (o
-/// Chrome aceita a escrita sem erro e a ignora). `None` = não dá para saber:
-/// o valor pedido já era o atual.
-pub async fn probe_volume(bus_name: String, percent: u8) -> Option<bool> {
-    let result = async {
-        let conn = Connection::session().await?;
-        let player = player_proxy(&conn, &bus_name).await?;
-        let wanted = f64::from(percent) / 100.0;
-        let before = player.volume().await?;
-        if (before - wanted).abs() < 0.02 {
-            return Ok(None);
-        }
-        player.set_volume(wanted).await?;
-        tokio::time::sleep(VOLUME_CHECK_DELAY).await;
-        Ok::<_, zbus::Error>(Some((player.volume().await? - wanted).abs() < 0.02))
-    }
-    .await;
-    result.unwrap_or_else(|err| {
-        tracing::debug!(?err, %bus_name, "volume do player indisponível");
-        Some(false)
-    })
-}
-
 /// Posição atual da faixa, ou `None` se o player não informar.
 pub async fn position(bus_name: String) -> Option<Duration> {
     let conn = Connection::session().await.ok()?;
@@ -308,13 +255,10 @@ async fn players(conn: &Connection) -> zbus::Result<Vec<Media>> {
             bus_name: name.to_owned(),
             title: string_field(&metadata, "xesam:title").unwrap_or_default(),
             artist: artist_field(&metadata).unwrap_or_default(),
+            album: string_field(&metadata, "xesam:album").unwrap_or_default(),
             playing: status == "Playing",
             art: art_field(&metadata),
             length: length_field(&metadata),
-            pid: match zbus::names::BusName::try_from(name) {
-                Ok(bus) => dbus.get_connection_unix_process_id(bus).await.ok(),
-                Err(_) => None,
-            },
             seek_id: if player.can_seek().await.unwrap_or(false) {
                 track_id_field(&metadata)
             } else {
@@ -393,11 +337,11 @@ mod tests {
             identity: bus_name.to_owned(),
             title: String::new(),
             artist: String::new(),
+            album: String::new(),
             playing,
             art: None,
             length: None,
             seek_id: None,
-            pid: None,
         }
     }
 

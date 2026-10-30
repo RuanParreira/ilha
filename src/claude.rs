@@ -73,14 +73,6 @@ impl Usage {
         self.input + self.output + self.cache_write + self.cache_read
     }
 
-    /// Fração dos tokens que veio do cache (lido), 0–1.
-    pub fn cache_share(&self) -> f32 {
-        match self.total() {
-            0 => 0.0,
-            total => self.cache_read as f32 / total as f32,
-        }
-    }
-
     fn add(&mut self, other: &Usage) {
         self.input += other.input;
         self.output += other.output;
@@ -107,6 +99,10 @@ pub struct LiveSession {
     pub project: String,
     pub title: Option<String>,
     pub active: bool,
+    /// Início do turno em andamento.
+    pub since: Option<SystemTime>,
+    /// Tokens de saída do turno em andamento (subagentes inclusos).
+    pub turn_output: u64,
     pub doing: Doing,
     pub waiting: bool,
     pub compacting: bool,
@@ -199,16 +195,6 @@ pub struct ClaudeStats {
 impl ClaudeStats {
     pub fn day(&self, day: NaiveDate) -> Usage {
         self.by_day.get(&day).copied().unwrap_or_default()
-    }
-
-    /// Soma de `days` dias terminando em `today` (inclusive).
-    pub fn last_days(&self, today: NaiveDate, days: u64) -> Usage {
-        let from = today - chrono::Days::new(days.saturating_sub(1));
-        let mut sum = Usage::default();
-        for usage in self.by_day.range(from..=today).map(|(_, u)| u) {
-            sum.add(usage);
-        }
-        sum
     }
 }
 
@@ -335,6 +321,8 @@ fn is_subagent(path: &Path) -> bool {
 struct FileState {
     /// Turno em andamento: prompt ou resposta vista, sem o fim do turno.
     turn_open: bool,
+    /// Quando o turno aberto começou (do log: a ilha pode reiniciar no meio).
+    turn_started: Option<SystemTime>,
     /// Última escrita vista ao vivo neste arquivo.
     live_write: Option<Instant>,
     /// Bytes já lidos.
@@ -361,6 +349,7 @@ impl FileState {
 
 struct Message {
     day: NaiveDate,
+    at: SystemTime,
     /// Sessão da resposta (os subagentes contam para a que os chamou).
     session: String,
     usage: Usage,
@@ -528,6 +517,9 @@ impl Tracker {
                 || line.contains("\"isMeta\":true");
             let user = line.contains("\"type\":\"user\"") && !local;
             if (has_usage || user) && !is_subagent(path) {
+                if !state.turn_open {
+                    state.turn_started = Some(line_time(line).unwrap_or_else(SystemTime::now));
+                }
                 state.turn_open = true;
             }
             // Cada resposta vem numa linha por bloco; dentro de strings as
@@ -574,6 +566,7 @@ impl Tracker {
                 key,
                 Message {
                     day,
+                    at: ts.into(),
                     session: session_id(path),
                     usage: Usage {
                         input: raw.input_tokens,
@@ -716,6 +709,15 @@ impl Tracker {
     }
 
     /// Log principal de uma sessão.
+    /// Tokens de saída da sessão `id` desde `since`.
+    fn turn_output(&self, id: &str, since: SystemTime) -> u64 {
+        self.messages
+            .values()
+            .filter(|m| m.session == id && m.at >= since)
+            .map(|m| m.usage.output)
+            .sum()
+    }
+
     fn main_file(&self, id: &str) -> Option<&FileState> {
         self.files
             .iter()
@@ -746,6 +748,10 @@ impl Tracker {
                 let at = |f: fn(&Pulse) -> Option<Instant>| pulse.and_then(f);
                 // Comemora/assusta só se nada recomeçou depois.
                 let idle = !open.contains(id);
+                let since = self
+                    .main_file(id)
+                    .filter(|f| f.turn_open)
+                    .and_then(|f| f.turn_started);
                 LiveSession {
                     id: id.clone(),
                     project: self
@@ -754,6 +760,8 @@ impl Tracker {
                         .unwrap_or_else(|| "?".to_owned()),
                     title: self.main_file(id).and_then(|f| f.title.clone()),
                     active: active.contains(id),
+                    since,
+                    turn_output: since.map_or(0, |since| self.turn_output(id, since)),
                     doing: pulse.map(|p| p.doing).unwrap_or_default(),
                     waiting: waiting.contains(id),
                     compacting: compacting.contains(id),
@@ -868,6 +876,13 @@ fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Hora gravada numa linha do log.
+fn line_time(line: &str) -> Option<SystemTime> {
+    let entry = serde_json::from_str::<Line>(line).ok()?;
+    let at = DateTime::parse_from_rfc3339(&entry.timestamp?).ok()?;
+    Some(at.into())
 }
 
 #[derive(Deserialize)]
@@ -1054,7 +1069,8 @@ fn parse_reset(text: &str, now: DateTime<Local>) -> Option<DateTime<Local>> {
         Some(t) => (t, true),
         None => (time.strip_suffix("am")?, false),
     };
-    let (h, m) = time.split_once(':')?;
+    // Hora cheia vem sem os minutos: "2pm".
+    let (h, m) = time.split_once(':').unwrap_or((time, "0"));
     let hour = h.trim().parse::<u32>().ok()? % 12 + if pm { 12 } else { 0 };
     let time = NaiveTime::from_hms_opt(hour, m.trim().parse().ok()?, 0)?;
     let today = now.date_naive();
@@ -1096,20 +1112,33 @@ pub fn fmt_when(at: DateTime<Local>, now: DateTime<Local>) -> String {
     }
 }
 
-/// "834", "12,3 mil", "1,2 mi", "3,4 bi".
+/// "834", "12.3k", "1.2M", "3.4B".
 pub fn fmt_tokens(n: u64) -> String {
     let (value, unit) = match n {
         0..1_000 => return n.to_string(),
-        1_000..1_000_000 => (n as f64 / 1e3, "mil"),
-        1_000_000..1_000_000_000 => (n as f64 / 1e6, "mi"),
-        _ => (n as f64 / 1e9, "bi"),
+        1_000..1_000_000 => (n as f64 / 1e3, "k"),
+        1_000_000..1_000_000_000 => (n as f64 / 1e6, "M"),
+        _ => (n as f64 / 1e9, "B"),
     };
     let text = if value < 100.0 {
         format!("{value:.1}")
     } else {
         format!("{value:.0}")
     };
-    format!("{} {unit}", text.replace('.', ",").trim_end_matches(",0"))
+    format!("{}{unit}", text.trim_end_matches(".0"))
+}
+
+/// Tempo de trabalho do mascote: "10s", "1m 9s", "1h 2m".
+pub fn fmt_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
 }
 
 #[cfg(test)]
@@ -1117,13 +1146,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_tokens_in_portuguese() {
+    fn formats_tokens_and_elapsed_time() {
         assert_eq!(fmt_tokens(834), "834");
-        assert_eq!(fmt_tokens(12_345), "12,3 mil");
-        assert_eq!(fmt_tokens(5_000), "5 mil");
-        assert_eq!(fmt_tokens(250_400), "250 mil");
-        assert_eq!(fmt_tokens(1_234_567), "1,2 mi");
-        assert_eq!(fmt_tokens(3_400_000_000), "3,4 bi");
+        assert_eq!(fmt_tokens(12_345), "12.3k");
+        assert_eq!(fmt_tokens(5_000), "5k");
+        assert_eq!(fmt_tokens(250_400), "250k");
+        assert_eq!(fmt_tokens(1_234_567), "1.2M");
+        assert_eq!(fmt_tokens(3_400_000_000), "3.4B");
+        assert_eq!(fmt_elapsed(Duration::from_secs(10)), "10s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(69)), "1m 9s");
+        assert_eq!(fmt_elapsed(Duration::from_secs(3720)), "1h 2m");
     }
 
     #[test]
@@ -1165,6 +1197,10 @@ mod tests {
         // 5 h de janela, faltam 2h19: passou pouco mais da metade.
         let pace = session.pace(now).unwrap();
         assert!((0.53..0.54).contains(&pace), "{pace}");
+        assert_eq!(
+            parse_reset("Nov 2, 2pm", now),
+            Some(Local.with_ymd_and_hms(2026, 11, 2, 14, 0, 0).unwrap())
+        );
         assert_eq!(
             parse_reset("12:05am", now),
             Some(Local.with_ymd_and_hms(2026, 10, 29, 0, 5, 0).unwrap())
@@ -1333,6 +1369,50 @@ mod tests {
         let names: Vec<_> = stats.sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(names, ["aberto"]);
         assert!(stats.active && !stats.celebrating);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_turn_counts_from_its_prompt_until_it_ends() {
+        let dir = std::env::temp_dir().join(format!("ilha-since-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let lines = [
+            r#"{"type":"user","timestamp":"2026-10-30T10:00:00Z","message":{"role":"user","content":"oi"}}"#,
+            r#"{"type":"user","timestamp":"2026-10-30T10:05:00Z","toolUseResult":{},"message":{"role":"user","content":"x"}}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let mut tracker = Tracker::default();
+        tracker.read_new(&path);
+        let start = DateTime::parse_from_rfc3339("2026-10-30T10:00:00Z").unwrap();
+        let usage = |output, at: &str| Message {
+            day: Local::now().date_naive(),
+            at: DateTime::parse_from_rfc3339(at).unwrap().into(),
+            session: "s".to_owned(),
+            usage: Usage {
+                output,
+                ..Usage::default()
+            },
+        };
+        tracker
+            .messages
+            .insert("antes".to_owned(), usage(5, "2026-10-30T09:59:00Z"));
+        tracker
+            .messages
+            .insert("depois".to_owned(), usage(7, "2026-10-30T10:01:00Z"));
+        assert_eq!(tracker.turn_output("s", start.into()), 7);
+        let state = tracker.files.get(&path).unwrap();
+        assert_eq!(state.turn_started, Some(start.into()));
+
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text += "{\"type\":\"system\",\"subtype\":\"turn_duration\"}\n";
+        text += "{\"type\":\"user\",\"timestamp\":\"2026-10-30T11:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"de novo\"}}\n";
+        std::fs::write(&path, text).unwrap();
+        tracker.read_new(&path);
+        let next = DateTime::parse_from_rfc3339("2026-10-30T11:00:00Z").unwrap();
+        let state = tracker.files.get(&path).unwrap();
+        assert_eq!(state.turn_started, Some(next.into()));
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

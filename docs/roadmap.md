@@ -22,8 +22,7 @@
 - [x] Configurações de áudio no mixer: saída, microfone e volume do microfone
 - [ ] "Sons do sistema" em outra saída (não há equivalente simples no PipeWire)
 - [x] Ajustes de hardware da placa (alsamixer) e sincronização automática de PCM/PCM 1 (desbalanço do fone)
-- [x] Mixer de volume (geral + por app) e navegação por botões laterais, como no Vorssaint
-- [x] Slider do player muda o volume do próprio player (MPRIS) ou, se ele ignorar, só do fluxo do app no mixer
+- [x] Mixer de volume (geral + por app) e navegação por abas no topo da ilha
 - [ ] Volume da aba do YouTube em si: só com extensão de navegador (Chrome ignora `Volume` do MPRIS e mistura todas as abas num fluxo)
 - [x] Arrastar a linha do tempo pula o vídeo/música (`SetPosition`, só se o player tiver `CanSeek`)
 - [x] Player redesenhado: capa grande com contorno sutil, play em círculo branco, tempo restante; volume embaixo da capa e menu suspenso para trocar a saída de áudio

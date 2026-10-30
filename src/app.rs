@@ -21,7 +21,8 @@ use cosmic::iced::widget::slider;
 use cosmic::iced::widget::{Stack, canvas, image};
 use cosmic::iced::window::Id as SurfaceId;
 use cosmic::iced::{
-    self, Alignment, Border, Color, Length, Rectangle, Subscription, event, keyboard, mouse,
+    self, Alignment, Border, Color, Length, Padding, Rectangle, Subscription, event, keyboard,
+    mouse,
 };
 use cosmic::widget::{self, button, container, icon, mouse_area, text};
 use cosmic::{Application, Apply, Element};
@@ -33,7 +34,6 @@ use crate::battery::{self, Battery};
 use crate::calendar;
 use crate::camera;
 use crate::claude::{self, ClaudeStats, Limits, fmt_tokens};
-use crate::dots::{self, Dots};
 use crate::fullscreen;
 use crate::mascot::{self, Mascot, Pose};
 use crate::media::{self, Command, Media};
@@ -42,7 +42,7 @@ use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
 use crate::timer::{self, Ring};
 use crate::tray::{self, DragFiles, DropZone, Tray};
-use crate::volume::{self, AppStream, AppVolume, Volume};
+use crate::volume::{self, AppStream, Volume};
 use crate::wave::{self, Wave};
 
 /// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
@@ -50,18 +50,41 @@ use crate::wave::{self, Wave};
 /// superfície a cada quadro fazia o conteúdo tremer.
 const SURFACE_W: u32 = 700;
 const SURFACE_H: u32 = 430;
-/// Botões redondos de navegação fora da ilha: lado, vão até a ilha e a
-/// distância do topo.
-const NAV_BUTTON: f32 = 44.0;
-const NAV_GAP: f32 = 18.0;
-const NAV_TOP: u16 = 28;
-/// Mixer: largura e altura das barras verticais, largura de cada coluna,
-/// quantos apps cabem e o máximo (o pactl permite passar de 100%).
-const MIXER_RAIL: f32 = 28.0;
-const MIXER_SLIDER: f32 = 150.0;
-const MIXER_COLUMN: f32 = 84.0;
-const MIXER_MAX_APPS: usize = 4;
+/// Ícone da aba dos agentes (estrela maior e estrelinha).
+const AGENTS_ICON: &str = "ilha-agents-symbolic";
+const AGENTS_ICON_SVG: &[u8] = include_bytes!("../data/icons/ilha-agents-symbolic.svg");
+/// Largura da ilha aberta, igual em todas as páginas: trocando de aba, só a
+/// altura anima e as abas não saem do lugar.
+const PANEL_W: f32 = 672.0;
+/// Altura da barra de abas no topo da ilha aberta e largura máxima do botão
+/// que troca de player, ao lado dela.
+const TAB_BAR: f32 = 40.0;
+const PLAYER_SWITCH_MAX: f32 = 118.0;
+/// Agents: largura da coluna do mascote e da dos tokens.
+const AGENTS_NOW: f32 = 150.0;
+const AGENTS_USAGE: f32 = 230.0;
+/// Mixer: largura da coluna do volume geral.
+const MIXER_GENERAL: f32 = 190.0;
+/// Calendário: largura da grade e altura da divisória.
+const MONTH_GRID: f32 = 330.0;
+const MONTH_DIVIDER: f32 = 220.0;
+/// Tela inicial: largura do player, altura das divisórias e lado do círculo.
+const HOME_PLAYER: f32 = 280.0;
+const HOME_DIVIDER: f32 = 96.0;
+const HOME_CORNER: f32 = 96.0;
+/// Quantos dias a faixa do calendário mostra de cada lado de hoje.
+const HOME_DAYS_AROUND: i64 = 3;
+/// Mixer: largura do nome do app, altura de cada linha, quantos apps cabem
+/// sem rolar e o máximo do slider (o pactl permite passar de 100%).
+const MIXER_APP_NAME: f32 = 110.0;
+const MIXER_APP_ROW: f32 = 32.0;
+const MIXER_APPS_SHOWN: usize = 4;
 const MIXER_MAX_PERCENT: u8 = 100;
+/// Ajustes do dispositivo: largura do nome de cada controle.
+const HARDWARE_LABEL: f32 = 90.0;
+/// Ajustes do dispositivo: controles que cabem sem rolar e a altura da lista.
+const HARDWARE_SHOWN: usize = 2;
+const HARDWARE_LIST: f32 = 92.0;
 /// Quantos controles de hardware cabem na página de ajustes.
 const ALSA_MAX_CONTROLS: usize = 3;
 /// Altura máxima das barras do gráfico de tendência.
@@ -102,10 +125,6 @@ const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
 /// Intervalo mínimo entre consultas de `claude /usage`, por situação.
 /// Mascote esperando aprovação.
 const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
-/// Tokens novos (não vindos do cache), na barra de hoje.
-const TOKENS_FRESH: Color = Color::from_rgb(0.45, 0.56, 0.96);
-/// Altura de cada linha de cards da página do Claude.
-const CLAUDE_ROW_HEIGHT: f32 = 120.0;
 const LIMITS_WORKING: Duration = Duration::from_secs(3 * 60);
 const LIMITS_EXHAUSTED: Duration = Duration::from_secs(10 * 60);
 const LIMITS_PAGE: Duration = Duration::from_secs(60);
@@ -115,27 +134,22 @@ const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 /// Lado do círculo de cada dia no calendário.
 const DAY_CELL: f32 = 26.0;
 /// Capa no player expandido e o raio dos cantos dela.
-const PLAYER_ART: f32 = 148.0;
-const PLAYER_ART_RADIUS: f32 = 28.0;
+const PLAYER_ART: f32 = 112.0;
+const PLAYER_ART_RADIUS: f32 = 22.0;
 /// Largura do menu de saídas de áudio.
 const OUTPUT_MENU_WIDTH: f32 = 260.0;
 /// Recuo do conteúdo das páginas até a borda da ilha (16 + 4).
 const PAGE_INSET: f32 = 20.0;
-/// No player, o menu começa este tanto acima da borda de baixo da ilha
-/// (logo abaixo do botão do dispositivo).
-const PLAYER_MENU_LIFT: f32 = 6.0;
 /// Configurações: altura de cada linha e topo dos menus da linha "Saída" e
 /// "Microfone" (logo abaixo do seletor).
 const SETTINGS_ROW: f32 = 32.0;
 const SETTINGS_ICON_SLOT: f32 = 18.0;
 /// Máximo de caracteres no seletor antes de cortar com "…".
 const SELECT_CHIP_CHARS: usize = 38;
-const SETTINGS_OUTPUT_MENU_TOP: f32 = 88.0;
-const SETTINGS_INPUT_MENU_TOP: f32 = 122.0;
+const SETTINGS_OUTPUT_MENU_TOP: f32 = 74.0;
+const SETTINGS_INPUT_MENU_TOP: f32 = 106.0;
 /// No mixer, topo do menu (logo abaixo do botão do dispositivo).
-const MIXER_MENU_TOP: f32 = 50.0;
-/// Largura máxima do botão da saída de áudio (o nome é cortado com "…").
-const OUTPUT_CHIP_MAX: f32 = 220.0;
+const MIXER_MENU_TOP: f32 = 140.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
 const ART_PIXELS: u32 = 296;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
@@ -147,6 +161,8 @@ const MAX_QUEUED_NOTIFICATIONS: usize = 5;
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const LOW_BATTERY: u8 = 15;
+/// Hoje, no calendário.
+const TODAY_BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
 const BATTERY_GREEN: Color = Color::from_rgb(0.42, 0.85, 0.48);
 const BATTERY_RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
 /// Indicador de privacidade, nas cores do iPhone: microfone e câmera em uso.
@@ -157,13 +173,10 @@ const PRIVACY_DOT: f32 = 6.0;
 const TIMER_ORANGE: Color = Color::from_rgb(1.0, 0.58, 0.0);
 /// Som do fim do timer.
 const TIMER_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga";
-/// Tempos prontos da página do timer (rótulo, segundos).
-const TIMER_PRESETS: [(&str, u64); 4] = [
-    ("1 min", 60),
-    ("5 min", 300),
-    ("15 min", 900),
-    ("25 min", 1500),
-];
+/// Tempos prontos da página do timer, em minutos, e a altura dos botões.
+const TIMER_PRESETS: [u64; 4] = [1, 5, 15, 25];
+const TIMER_TILE: f32 = 64.0;
+const TIMER_POMODORO: f32 = 40.0;
 /// Distância dos pontinhos até a borda direita da ilha fechada.
 const PRIVACY_INSET: f32 = 12.0;
 /// Largura máxima do nome da saída no aviso (cortado com "…").
@@ -227,7 +240,7 @@ enum Mode {
 }
 
 impl Mode {
-    /// Ilha aberta com o mouse (uma das páginas), com os botões laterais.
+    /// Ilha aberta com o mouse (uma das páginas), com as abas no topo.
     fn is_panel(self) -> bool {
         matches!(
             self,
@@ -250,7 +263,7 @@ impl Mode {
         )
     }
 
-    /// Página correspondente, para destacar o botão lateral dela.
+    /// Página correspondente, para destacar a aba dela.
     fn page(self) -> Option<Page> {
         match self {
             Mode::Expanded => Some(Page::Player),
@@ -269,30 +282,19 @@ impl Mode {
             Mode::Idle => (160.0, 32.0),
             Mode::Compact | Mode::Media => (320.0, 32.0),
             Mode::Event => (320.0, 32.0),
-            Mode::Expanded => (544.0, 224.0),
-            Mode::Calendar => (420.0, 276.0),
-            Mode::Claude => (480.0, 280.0),
-            Mode::Tray => (480.0, 200.0),
-            Mode::Timer => (420.0, 200.0),
+            Mode::Expanded => (PANEL_W, 176.0),
+            Mode::Calendar => (PANEL_W, 296.0),
+            Mode::Claude => (PANEL_W, 176.0),
+            Mode::Tray => (PANEL_W, 176.0),
+            Mode::Timer => (PANEL_W, 176.0),
             Mode::Countdown => (320.0, 32.0),
-            Mode::Mixer => (544.0, 288.0),
-            Mode::Hardware => (544.0, 256.0),
-            Mode::AudioSettings => (544.0, 220.0),
+            Mode::Mixer => (PANEL_W, 176.0),
+            Mode::Hardware => (PANEL_W, 176.0),
+            Mode::AudioSettings => (PANEL_W, 176.0),
             Mode::Notification => (380.0, 56.0),
             Mode::Hidden => (190.0, 0.0),
         }
     }
-}
-
-/// Como o slider do player muda o volume.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum VolumeControl {
-    /// Testando se o player obedece ao volume pelo MPRIS.
-    Probing,
-    /// O próprio player (VLC, Spotify...).
-    Player,
-    /// O fluxo de áudio do app no mixer (Chrome ignora o MPRIS).
-    Stream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -349,14 +351,6 @@ struct Ilha {
     media: Option<Media>,
     battery: Option<Battery>,
     volume: Option<Volume>,
-    /// Valor do slider enquanto é arrastado (o `pactl` responde depois).
-    volume_drag: Option<u8>,
-    /// Volume do app que está tocando (fluxos dele no mixer), se achado.
-    app_volume: Option<AppVolume>,
-    /// Volume do próprio player (MPRIS), quando ele obedece.
-    player_volume: Option<u8>,
-    /// Para qual player (nome no barramento) e como o volume é controlado.
-    volume_control: Option<(String, VolumeControl)>,
     /// Posição (fração) enquanto a linha do tempo é arrastada.
     seek_drag: Option<f32>,
     /// Slider do mixer sendo arrastado e seu valor.
@@ -481,11 +475,6 @@ pub enum Message {
     FocusSession(Option<String>),
     LimitsFetched(Option<Limits>),
     ArtLoaded(PathBuf, Option<Art>),
-    SetVolume(u8),
-    AppVolume(Option<AppVolume>),
-    PlayerVolume(Option<u8>),
-    /// Resultado do teste: o player obedeceu ao volume pelo MPRIS?
-    VolumeProbed(String, Option<bool>, u8),
     /// Arrastando a linha do tempo (fração 0–1).
     Seek(f32),
     SeekReleased,
@@ -509,7 +498,6 @@ pub enum Message {
     MixerVolume(MixerTarget, u8),
     MixerReleased,
     ToggleMute(MixerTarget),
-    VolumeReleased,
     Position(Option<Duration>),
     BatteryChanged(Battery),
     ClaudeChanged(ClaudeStats),
@@ -565,7 +553,7 @@ impl Ilha {
             Mode::Hidden
         } else if self.open {
             match self.page {
-                Page::Player if self.media.is_some() => Mode::Expanded,
+                Page::Player => Mode::Expanded,
                 Page::Claude if self.claude.is_some() => Mode::Claude,
                 Page::Mixer if self.volume.is_some() => Mode::Mixer,
                 Page::Hardware if self.volume.is_some() => Mode::Hardware,
@@ -594,9 +582,9 @@ impl Ilha {
         } else {
             Motion::SOFT
         };
-        // Troca de página com a ilha aberta (player ↔ calendário): sem
-        // crossfade. O botão clicado fica sob o cursor, ainda "aceso", e
-        // aparecia sobreposto à página nova enquanto a antiga sumia.
+        // Troca de página com a ilha aberta (início ↔ calendário): sem
+        // crossfade. A aba clicada fica sob o cursor, ainda "acesa", e
+        // aparecia sobreposta à página nova enquanto a antiga sumia.
         let page_switch = |m: Mode| m.is_panel();
         self.leaving = if page_switch(mode) && page_switch(self.shown) {
             None
@@ -604,9 +592,8 @@ impl Ilha {
             Some(self.shown)
         };
         // Trocando de página com a ilha aberta, a região de mouse cobre a
-        // página antiga e a nova: o cursor fica onde estava o botão clicado
-        // (ex.: o ♪ embaixo do mixer, mais alto que o player) e não pode
-        // "sair" da ilha só porque ela encolheu.
+        // página antiga e a nova: o cursor não pode "sair" da ilha só porque
+        // ela encolheu.
         let zone = if self.shown.is_panel() && mode.is_panel() {
             bounding_box(input_zone(self.shown).into_iter().chain(input_zone(mode)))
         } else if self.hover_grown(mode) {
@@ -618,7 +605,7 @@ impl Ilha {
         if self.shown.is_panel() {
             self.output_menu = false;
         }
-        if self.debug_menu && matches!(mode, Mode::Expanded | Mode::Mixer | Mode::AudioSettings) {
+        if self.debug_menu && matches!(mode, Mode::Mixer | Mode::AudioSettings) {
             self.debug_menu = false;
             self.output_menu = true;
         }
@@ -736,53 +723,11 @@ impl Ilha {
             }
         };
         let position = if self.open {
-            self.refresh_player()
+            self.fetch_position()
         } else {
             Task::none()
         };
         Task::batch([load_art, position])
-    }
-
-    /// Posição da faixa e volume do app que toca (só com a ilha aberta).
-    fn refresh_player(&self) -> Task<Message> {
-        let Some(media) = &self.media else {
-            return Task::none();
-        };
-        let volume = match self.volume_control_for(&media.bus_name) {
-            // O player controla o próprio volume: mostra o dele.
-            Some(VolumeControl::Player) => {
-                let bus_name = media.bus_name.clone();
-                cosmic::task::future(
-                    async move { Message::PlayerVolume(media::volume(bus_name).await) },
-                )
-            }
-            _ => match media.pid {
-                Some(pid) => cosmic::task::future(async move {
-                    Message::AppVolume(volume::app_volume(pid).await)
-                }),
-                None => Task::none(),
-            },
-        };
-        Task::batch([self.fetch_position(), volume])
-    }
-
-    /// Como o volume do player `bus_name` é controlado, se já se sabe.
-    fn volume_control_for(&self, bus_name: &str) -> Option<VolumeControl> {
-        self.volume_control
-            .as_ref()
-            .filter(|(bus, _)| bus == bus_name)
-            .map(|(_, control)| *control)
-    }
-
-    /// Aplica `percent` pelo fluxo de áudio do app ou, sem ele, no geral.
-    fn set_stream_volume(&mut self, percent: u8) {
-        match &mut self.app_volume {
-            Some(app) => {
-                volume::set_app(&app.streams, percent);
-                app.percent = percent;
-            }
-            None => volume::set(percent),
-        }
     }
 
     /// Relê os controles de hardware da placa da saída atual.
@@ -795,7 +740,7 @@ impl Ilha {
         }
     }
 
-    /// No player o menu sai da ilha: a região de mouse inclui o menu aberto.
+    /// O menu pode sair da ilha: a região de mouse inclui o menu aberto.
     fn update_menu_zone(&self) -> Task<Message> {
         let mut zone = input_zone(self.shown);
         if self.output_menu {
@@ -1010,7 +955,7 @@ impl Ilha {
 
     fn view_compact(&self, alpha: f32) -> Element<'_, Message> {
         // Com o mascote na tela vira uma atividade ao vivo: ele à esquerda,
-        // pontinhos à direita, nada no meio.
+        // há quanto tempo trabalha à direita, nada no meio.
         let slimes = self.slimes();
         let poses: Vec<Pose> = if slimes.is_empty() {
             self.badge_pose().into_iter().collect()
@@ -1018,12 +963,6 @@ impl Ilha {
             slimes.iter().map(|s| s.pose).collect()
         };
         if !poses.is_empty() {
-            let busy = poses.iter().any(|p| {
-                matches!(
-                    p,
-                    Pose::Thinking | Pose::Working(_) | Pose::Sweeping | Pose::Waiting
-                )
-            });
             let color = if poses.contains(&Pose::Waiting) {
                 WAITING_AMBER
             } else {
@@ -1037,17 +976,21 @@ impl Ilha {
                     .map(|s| self.tinted_mascot(s.pose, MASCOT_SMALL, alpha, s.tint, s.ended))
                     .collect()
             };
-            items.extend([
-                widget::Space::new().width(Length::Fill).into(),
-                canvas(Dots {
-                    t: self.mascot_t,
-                    busy,
-                    color: Color { a: alpha, ..color },
-                })
-                .width(Length::Fixed(dots::WIDTH))
-                .height(Length::Fixed(dots::HEIGHT))
-                .into(),
-            ]);
+            items.push(widget::Space::new().width(Length::Fill).into());
+            if let Some(since) = self.turn_since() {
+                let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
+                let label = match self.turn_output() {
+                    0 => elapsed,
+                    output => format!("{elapsed} · ↓ {}", fmt_tokens(output)),
+                };
+                items.push(
+                    text::caption(label)
+                        .size(12)
+                        .font(cosmic::font::mono())
+                        .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
+                        .into(),
+                );
+            }
             return widget::row::with_children(items)
                 .spacing(4)
                 .width(Length::Fill)
@@ -1068,6 +1011,26 @@ impl Ilha {
             .into();
         }
         widget::Space::new().into()
+    }
+
+    /// Início do turno em andamento; com várias sessões, o mais antigo.
+    fn turn_since(&self) -> Option<SystemTime> {
+        self.claude
+            .iter()
+            .flat_map(|s| &s.sessions)
+            .filter(|s| s.active || s.waiting || s.compacting)
+            .filter_map(|s| s.since)
+            .min()
+    }
+
+    /// Tokens de saída dos turnos em andamento.
+    fn turn_output(&self) -> u64 {
+        self.claude
+            .iter()
+            .flat_map(|s| &s.sessions)
+            .filter(|s| s.active || s.waiting || s.compacting)
+            .map(|s| s.turn_output)
+            .sum()
     }
 
     /// Pose do mascote; `None` sem logs do Claude Code.
@@ -1241,34 +1204,11 @@ impl Ilha {
             ..CLAUDE_ORANGE
         };
         let caption = |t: String| text::caption(t).class(cosmic::theme::Text::Color(dim));
-        // Título do card à esquerda (ícone + nome) e um detalhe à direita.
-        let title_row = |icon: Element<'static, Message>,
-                         title: &'static str,
-                         right: Option<Element<'static, Message>>|
-         -> Element<'static, Message> {
-            let mut row = widget::row::with_children(vec![
-                widget::row::with_children(vec![icon, text::heading(title).into()])
-                    .spacing(6)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .align_y(Alignment::Center);
-            if let Some(right) = right {
-                row = row.push(right);
-            }
-            row.into()
-        };
-        let claude_icon = || -> Element<'static, Message> {
-            text::heading("✳")
-                .class(cosmic::theme::Text::Color(orange))
-                .into()
-        };
 
         // Plano: sessão e semana, com o tracinho do ritmo.
         let exhausted = self.limits.as_ref().filter(|l| l.exhausted());
         let badge = exhausted.map(|_| pill("esgotado", Color::from_rgb(0.95, 0.38, 0.33), alpha));
-        let mut plan = vec![title_row(claude_icon(), "Claude", badge)];
+        let mut plan: Vec<Element<'_, Message>> = badge.into_iter().collect();
         match &self.limits {
             Some(limits) => {
                 plan.push(self.limit_meter("Sessão", limits.session.as_ref(), alpha));
@@ -1283,7 +1223,9 @@ impl Ilha {
                 plan.push(caption(note.to_owned()).into());
             }
         }
-        let plan_card = card_spaced(plan, 4, alpha);
+        let plan = widget::column::with_children(plan)
+            .spacing(14)
+            .width(Length::Fill);
 
         // Agora: o mascote e o que ele está fazendo.
         let ago = if stats.active || stats.waiting {
@@ -1328,117 +1270,74 @@ impl Ilha {
             })
             .into()
         };
-        let mut about = vec![status];
-        if let Some(session) = &stats.session {
-            about.push(caption(session.project.clone()).ellipsize(ONE_LINE).into());
-            about.push(
-                caption(format!("{} tokens", fmt_tokens(session.usage.total())))
-                    .ellipsize(ONE_LINE)
-                    .into(),
-            );
-        }
+        let project = stats.session.as_ref().map_or_else(
+            || ago.clone(),
+            |session| format!("{} · {ago}", session.project),
+        );
         let slimes = self.slimes();
-        let mut body = widget::row::with_capacity(2)
-            .spacing(12)
-            .align_y(Alignment::Center);
-        if !slimes.is_empty() {
+        let now: Element<'_, Message> = if slimes.is_empty() {
+            let mut column = Vec::new();
+            if let Some(pose) = self.mascot_pose() {
+                // Clique: carinho (pulinho com coração).
+                column.push(
+                    mouse_area(
+                        container(self.mascot(pose, MASCOT_BIG, alpha)).padding(Padding {
+                            left: mascot::center_inset(MASCOT_BIG),
+                            ..Padding::ZERO
+                        }),
+                    )
+                    .on_press(Message::PetMascot)
+                    .interaction(mouse::Interaction::Pointer)
+                    .into(),
+                );
+            }
+            column.push(status);
+            column.push(caption(project).ellipsize(ONE_LINE).into());
+            widget::column::with_children(column)
+                .spacing(4)
+                .width(Length::Fill)
+                .align_x(Alignment::Center)
+                .into()
+        } else {
             // Várias sessões: um slime por sessão, com o projeto embaixo
             // (âmbar se ela espera você). Clicar foca o terminal dela.
-            body = body.extend(slimes.into_iter().map(|slime| {
-                let label = caption(slime.project).ellipsize(ONE_LINE);
-                let label = if slime.pose == Pose::Waiting {
-                    label.class(cosmic::theme::Text::Color(Color {
-                        a: alpha,
-                        ..WAITING_AMBER
-                    }))
-                } else {
-                    label
-                };
-                let column = widget::column::with_children(vec![
-                    self.tinted_mascot(slime.pose, MASCOT_MULTI, alpha, slime.tint, slime.ended),
-                    label.into(),
-                ])
-                .spacing(4)
-                .width(Length::Fixed(mascot::size(MASCOT_MULTI).0 + 4.0))
-                .align_x(Alignment::Center);
-                mouse_area(column)
-                    .on_press(Message::FocusSession(slime.title))
-                    .interaction(mouse::Interaction::Pointer)
-                    .into()
-            }));
-        } else if let Some(pose) = self.mascot_pose() {
-            // Clique: carinho (pulinho com coração).
-            body = body.push(
-                mouse_area(self.mascot(pose, MASCOT_BIG, alpha))
-                    .on_press(Message::PetMascot)
-                    .interaction(mouse::Interaction::Pointer),
-            );
-        }
-        let body = if self.slimes().is_empty() {
-            body.push(
-                widget::column::with_children(about)
-                    .spacing(2)
-                    .width(Length::Fill),
+            widget::row::with_children(
+                slimes
+                    .into_iter()
+                    .map(|slime| {
+                        let label = caption(slime.project).ellipsize(ONE_LINE);
+                        let label = if slime.pose == Pose::Waiting {
+                            label.class(cosmic::theme::Text::Color(Color {
+                                a: alpha,
+                                ..WAITING_AMBER
+                            }))
+                        } else {
+                            label
+                        };
+                        let column = widget::column::with_children(vec![
+                            self.tinted_mascot(
+                                slime.pose,
+                                MASCOT_MULTI,
+                                alpha,
+                                slime.tint,
+                                slime.ended,
+                            ),
+                            label.into(),
+                        ])
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center);
+                        mouse_area(column)
+                            .on_press(Message::FocusSession(slime.title))
+                            .interaction(mouse::Interaction::Pointer)
+                            .into()
+                    })
+                    .collect::<Vec<Element<'_, Message>>>(),
             )
-        } else {
-            body
+            .spacing(4)
+            .width(Length::Fill)
+            .into()
         };
-        let now_card = card_spaced(
-            vec![
-                title_row(
-                    faded_icon("utilities-terminal-symbolic", 14, alpha).into(),
-                    "Agora",
-                    Some(caption(ago).into()),
-                ),
-                container(body)
-                    .height(Length::Fill)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ],
-            4,
-            alpha,
-        );
-
-        // Hoje: total grande e quanto veio do cache (laranja) × novo (azul).
-        let day = stats.day(today);
-        let share = day.cache_share();
-        let fresh = Color {
-            a: alpha,
-            ..TOKENS_FRESH
-        };
-        let today_card = card_spaced(
-            vec![
-                title_row(
-                    claude_icon(),
-                    "Hoje",
-                    Some(caption(format!("saída {}", fmt_tokens(day.output))).into()),
-                ),
-                widget::row::with_children(vec![
-                    text::title3(fmt_tokens(day.total())).into(),
-                    caption("tokens".to_owned()).into(),
-                ])
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .into(),
-                canvas(Meter {
-                    parts: [(share, orange), (1.0 - share, fresh)],
-                    track: Color::TRANSPARENT,
-                    marker: None,
-                })
-                .width(Length::Fill)
-                .height(Length::Fixed(meter::HEIGHT))
-                .into(),
-                caption(format!(
-                    "{:.0}% do cache · {} novos",
-                    share * 100.0,
-                    fmt_tokens(day.total() - day.cache_read)
-                ))
-                .ellipsize(ONE_LINE)
-                .into(),
-            ],
-            4,
-            alpha,
-        );
 
         // Tendência: barras dos últimos 7 dias, hoje em laranja.
         let days: Vec<NaiveDate> = (0..7u64)
@@ -1464,33 +1363,29 @@ impl Ilha {
                 })
                 .collect::<Vec<Element<'_, Message>>>(),
         );
-        let week = stats.last_days(today, 7);
-        let trend_card = card_spaced(
-            vec![
-                title_row(
-                    faded_icon("view-list-symbolic", 14, alpha).into(),
-                    "Tendência",
-                    Some(caption(format!("7 dias · {}", fmt_tokens(week.total()))).into()),
-                ),
-                bars.into(),
-            ],
-            4,
-            alpha,
-        );
+        let usage = widget::column::with_children(vec![
+            widget::row::with_children(vec![
+                text::title3(fmt_tokens(stats.day(today).total())).into(),
+                caption("hoje".to_owned()).into(),
+            ])
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into(),
+            bars.into(),
+        ])
+        .spacing(10)
+        .width(Length::Fill);
 
-        let rows = [[plan_card, now_card], [today_card, trend_card]].map(
-            |cards| -> Element<'_, Message> {
-                widget::row::with_children(Vec::from(cards))
-                    .spacing(8)
-                    .height(Length::Fixed(CLAUDE_ROW_HEIGHT))
-                    .into()
-            },
-        );
-        let [top, bottom] = rows;
-        widget::column::with_children(vec![top, bottom])
-            .spacing(8)
-            .padding([14, 4])
-            .into()
+        widget::row::with_children(vec![
+            container(now).width(Length::Fixed(AGENTS_NOW)).into(),
+            divider(HOME_DIVIDER, alpha),
+            plan.into(),
+            divider(HOME_DIVIDER, alpha),
+            container(usage).width(Length::Fixed(AGENTS_USAGE)).into(),
+        ])
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
     }
 
     /// Uma janela do plano: nome, tempo até zerar, % e a barra com o ritmo.
@@ -1646,50 +1541,61 @@ impl Ilha {
     }
 
     /// Página do timer: aro com o tempo, controles e tempos prontos.
+    /// Mesmo desenho da tela inicial: à esquerda o aro e o estado, à direita
+    /// os tempos prontos, com o que está correndo aceso.
     fn view_timer(&self, alpha: f32) -> Element<'_, Message> {
         let now = SystemTime::now();
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let (fraction, left, color, label) = match &self.timer {
-            Some(t) => (
-                t.fraction_left(now),
-                t.left(now),
-                Self::timer_color(t),
-                match (t.kind, t.paused()) {
-                    (_, true) => "Pausado",
-                    (timer::Kind::Plain, _) => "Timer",
-                    (timer::Kind::Focus, _) => "Pomodoro · foco",
-                    (timer::Kind::Break, _) => "Pomodoro · pausa",
-                },
-            ),
-            None => (0.0, Duration::ZERO, TIMER_ORANGE, "Escolha um tempo"),
+        let (fraction, color) = match &self.timer {
+            Some(t) => (t.fraction_left(now), Self::timer_color(t)),
+            None => (0.0, TIMER_ORANGE),
+        };
+        let inside: Element<'_, Message> = match &self.timer {
+            Some(t) => text::title3(timer::fmt(t.left(now))).into(),
+            None => faded_icon("alarm-symbolic", 32, 0.45 * alpha).into(),
         };
         let ring = Stack::with_children(vec![
             canvas(Ring {
                 fraction,
                 color: Color { a: alpha, ..color },
-                track: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+                track: Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha),
                 width: 5.0,
             })
-            .width(Length::Fixed(84.0))
-            .height(Length::Fixed(84.0))
+            .width(Length::Fixed(PLAYER_ART))
+            .height(Length::Fixed(PLAYER_ART))
             .into(),
-            container(text::title3(timer::fmt(left)))
-                .width(Length::Fixed(84.0))
-                .height(Length::Fixed(84.0))
+            container(inside)
+                .width(Length::Fixed(PLAYER_ART))
+                .height(Length::Fixed(PLAYER_ART))
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .into(),
         ]);
 
-        let mut info = vec![
-            text::heading(label)
-                .class(cosmic::theme::Text::Color(if self.timer.is_some() {
-                    Color { a: alpha, ..color }
-                } else {
-                    dim
-                }))
-                .into(),
-        ];
+        let mut info: Vec<Element<'_, Message>> = match &self.timer {
+            Some(t) => {
+                let (title, detail) = match t.kind {
+                    timer::Kind::Plain => ("Timer", ""),
+                    timer::Kind::Focus => ("Foco", "Pomodoro"),
+                    timer::Kind::Break => ("Pausa", "Pomodoro"),
+                };
+                vec![
+                    text::heading(title)
+                        .size(15)
+                        .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
+                        .into(),
+                    text::caption(if t.paused() { "Pausado" } else { detail })
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
+                ]
+            }
+            None => vec![
+                text::heading("Timer").size(15).into(),
+                text::caption("Escolha um tempo")
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            ],
+        };
         if let Some(t) = &self.timer {
             let toggle = if t.paused() {
                 "media-playback-start-symbolic"
@@ -1698,40 +1604,79 @@ impl Ilha {
             };
             info.push(
                 widget::row::with_children(vec![
-                    icon_button(toggle, Message::TimerToggle, alpha),
-                    icon_button("process-stop-symbolic", Message::TimerCancel, alpha),
+                    icon_button_sized(toggle, Message::TimerToggle, alpha, 20),
+                    icon_button_sized("process-stop-symbolic", Message::TimerCancel, alpha, 20),
                 ])
-                .spacing(4)
+                .spacing(2)
                 .into(),
             );
         }
-        let top = widget::row::with_children(vec![
+        let left = widget::row::with_children(vec![
             ring.into(),
-            widget::column::with_children(info).spacing(6).into(),
+            widget::column::with_children(info)
+                .width(Length::Fill)
+                .spacing(2)
+                .into(),
         ])
-        .spacing(20)
+        .spacing(14)
         .align_y(Alignment::Center);
 
-        let mut presets: Vec<Element<'_, Message>> = TIMER_PRESETS
+        let running = |kinds: &[timer::Kind], total: Duration| {
+            self.timer
+                .as_ref()
+                .is_some_and(|t| kinds.contains(&t.kind) && t.total == total)
+        };
+        let presets = TIMER_PRESETS
             .iter()
-            .map(|&(label, secs)| {
-                chip_button(
-                    label,
-                    Message::TimerStart(timer::Kind::Plain, Duration::from_secs(secs)),
+            .map(|&minutes| {
+                let total = Duration::from_secs(minutes * 60);
+                timer_tile(
+                    widget::column::with_children(vec![
+                        text::title4(minutes.to_string()).into(),
+                        text::caption("min")
+                            .size(10)
+                            .class(cosmic::theme::Text::Color(dim))
+                            .into(),
+                    ])
+                    .align_x(Alignment::Center)
+                    .into(),
+                    Message::TimerStart(timer::Kind::Plain, total),
+                    running(&[timer::Kind::Plain], total),
+                    TIMER_TILE,
                     alpha,
                 )
             })
-            .collect();
-        presets.push(chip_button(
-            "Pomodoro",
+            .collect::<Vec<_>>();
+        let pomodoro = timer_tile(
+            widget::row::with_children(vec![
+                text::heading("Pomodoro").width(Length::Fill).into(),
+                text::caption("25 + 5 min")
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            ])
+            .padding([0, 12])
+            .align_y(Alignment::Center)
+            .into(),
             Message::TimerStart(timer::Kind::Focus, timer::POMODORO_FOCUS),
+            running(&[timer::Kind::Focus], timer::POMODORO_FOCUS)
+                || running(&[timer::Kind::Break], timer::POMODORO_BREAK),
+            TIMER_POMODORO,
             alpha,
-        ));
-        widget::column::with_children(vec![
-            top.into(),
-            widget::row::with_children(presets).spacing(6).into(),
+        );
+        let right = widget::column::with_children(vec![
+            widget::row::with_children(presets).spacing(8).into(),
+            pomodoro,
         ])
-        .spacing(12)
+        .spacing(8)
+        .width(Length::Fill);
+
+        widget::row::with_children(vec![
+            container(left).width(Length::Fixed(HOME_PLAYER)).into(),
+            divider(HOME_DIVIDER, alpha),
+            right.into(),
+        ])
+        .spacing(14)
+        .align_y(Alignment::Center)
         .into()
     }
 
@@ -1838,20 +1783,21 @@ impl Ilha {
     fn view_tray(&self, alpha: f32) -> Element<'_, Message> {
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
         let count = self.tray.items.len();
+        // A borda só aparece com um arrasto por cima.
         let zone_color = if self.drag_over {
             Color {
                 a: alpha,
                 ..CLAUDE_ORANGE
             }
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.25 * alpha)
+            Color::TRANSPARENT
         };
         // Com itens, um arrasto por cima só acende a borda: trocar os itens
         // pelo aviso tirava da tela o item sendo arrastado para fora (o
         // cursor começa sobre a ilha), e o fim do arrasto se perdia.
         let inside: Element<'_, Message> = if count == 0 {
             widget::column::with_children(vec![
-                faded_icon(tray::ICON, 28, alpha).into(),
+                faded_icon(tray::ICON, 28, 0.45 * alpha).into(),
                 text::caption(if self.drag_over {
                     "Solte para guardar aqui"
                 } else {
@@ -1885,62 +1831,72 @@ impl Ilha {
                 .align_y(Alignment::Center)
                 .into()
         };
-        let mut zone = vec![
-            canvas(DropZone {
-                color: zone_color,
-                radius: 14.0,
-            })
+        let inside = container(inside)
             .width(Length::Fill)
             .height(Length::Fill)
-            .into(),
-            container(inside)
+            .padding([0, 8])
+            .align_x(if count == 0 {
+                Alignment::Center
+            } else {
+                Alignment::Start
+            })
+            .align_y(Alignment::Center);
+        container(
+            Stack::with_children(vec![
+                canvas(DropZone {
+                    color: zone_color,
+                    radius: 14.0,
+                })
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
                 .into(),
-        ];
-        if count > 0 {
-            zone.push(
-                container(ghost_button(
-                    text::caption("Limpar").into(),
-                    Message::TrayClear,
-                    alpha,
-                ))
-                .width(Length::Fill)
-                .padding(6)
-                .align_x(Alignment::End)
-                .into(),
-            );
-        }
-
-        container(
-            Stack::with_children(zone)
-                .width(Length::Fill)
-                .height(Length::Fill),
+                inside.into(),
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
-        .padding([12, 0])
+        .padding(cosmic::iced::padding::bottom(14))
         .into()
     }
 
+    /// Mês: a grade à esquerda e, à direita, o dia de hoje em destaque.
     fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
         let today = self.now.date_naive();
         let start = calendar::month_start(today, self.month_offset);
-
-        let title = format!(
-            "{} de {}",
-            calendar::MONTHS[start.month0() as usize],
-            start.year()
-        );
-        let nav = widget::row::with_children(vec![
-            text::heading(title).width(Length::Fill).into(),
-            icon_button("go-previous-symbolic", Message::ShiftMonth(-1), alpha),
-            icon_button("go-next-symbolic", Message::ShiftMonth(1), alpha),
-        ])
-        .spacing(4)
-        .align_y(Alignment::Center);
-
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.45 * alpha);
+
+        let mut nav: Vec<Element<'_, Message>> = vec![
+            text::title3(format!("{}.", calendar::short_month(start)))
+                .font(cosmic::font::bold())
+                .into(),
+            text::caption(start.year().to_string())
+                .class(cosmic::theme::Text::Color(dim))
+                .width(Length::Fill)
+                .into(),
+        ];
+        if self.month_offset != 0 {
+            nav.push(ghost_button(
+                text::caption("Hoje").into(),
+                Message::ShiftMonth(-self.month_offset),
+                alpha,
+            ));
+        }
+        nav.push(icon_button_sized(
+            "go-previous-symbolic",
+            Message::ShiftMonth(-1),
+            0.6 * alpha,
+            14,
+        ));
+        nav.push(icon_button_sized(
+            "go-next-symbolic",
+            Message::ShiftMonth(1),
+            0.6 * alpha,
+            14,
+        ));
+        let nav = widget::row::with_children(nav)
+            .spacing(6)
+            .align_y(Alignment::Center);
+
         let weekdays = widget::row::with_children(
             calendar::WEEKDAYS
                 .iter()
@@ -1966,26 +1922,64 @@ impl Ilha {
                 .into(),
             );
         }
+        let grid = widget::column::with_children(rows)
+            .spacing(3)
+            .width(Length::Fixed(MONTH_GRID));
 
-        widget::column::with_children(rows)
-            .spacing(4)
-            .padding([14, 4])
-            .into()
+        let side = widget::column::with_children(vec![
+            text::title1(today.day().to_string())
+                .size(64)
+                .font(cosmic::font::bold())
+                .class(cosmic::theme::Text::Color(Color {
+                    a: alpha,
+                    ..TODAY_BLUE
+                }))
+                .into(),
+            text::heading(calendar::weekday_name(today)).size(15).into(),
+            text::caption(format!(
+                "{} de {}",
+                calendar::MONTHS[today.month0() as usize],
+                today.year()
+            ))
+            .class(cosmic::theme::Text::Color(dim))
+            .into(),
+        ])
+        .spacing(2)
+        .width(Length::Fill)
+        .align_x(Alignment::Center);
+
+        widget::row::with_children(vec![
+            grid.into(),
+            divider(MONTH_DIVIDER, alpha),
+            side.into(),
+        ])
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
     }
 
-    /// Player. Medidas copiadas do player do Vorssaint (px CSS da página
-    /// deles): conteúdo 504 de largura, capa 148 com raio 28, 20 entre capa e
-    /// texto, título 20, artista 13, barra de 8, tempos 10, play de 44; embaixo
-    /// volume à esquerda e a saída de áudio com o nome no canto direito.
+    /// Tela inicial: player, faixa do calendário e, no canto, um círculo com
+    /// o timer ou o Claude, separados por divisórias finas.
     fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(media) = &self.media else {
-            return self.view_calendar(alpha);
-        };
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        widget::row::with_children(vec![
+            container(self.home_player(alpha))
+                .width(Length::Fixed(HOME_PLAYER))
+                .into(),
+            divider(HOME_DIVIDER, alpha),
+            self.home_calendar(alpha),
+            divider(HOME_DIVIDER, alpha),
+            self.home_corner(alpha),
+        ])
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
+    }
 
-        let art: Element<'_, Message> = match &self.art {
-            Some((_, art)) => framed_art(art, alpha),
-            None => container(faded_icon("audio-x-generic-symbolic", 48, alpha))
+    fn home_player(&self, alpha: f32) -> Element<'_, Message> {
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let art: Element<'_, Message> = match (&self.media, &self.art) {
+            (Some(_), Some((_, art))) => framed_art(art, alpha),
+            _ => container(faded_icon("audio-x-generic-symbolic", 36, alpha))
                 .width(Length::Fixed(PLAYER_ART))
                 .height(Length::Fixed(PLAYER_ART))
                 .align_x(Alignment::Center)
@@ -2002,32 +1996,64 @@ impl Ilha {
                 }))
                 .into(),
         };
-
-        let title = text::title4(&media.title).size(20).ellipsize(ONE_LINE);
-        // Com mais de um player, o botão diz para qual a troca vai.
-        let title: Element<'_, Message> = match media::next_player(&self.players, &media.bus_name)
-            .filter(|next| next.bus_name != media.bus_name)
-        {
-            Some(next) => widget::row::with_children(vec![
-                title.width(Length::Fill).into(),
-                player_switch(&next.identity, alpha),
+        let Some(media) = &self.media else {
+            return widget::row::with_children(vec![
+                art,
+                text::body("Nada tocando")
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
             ])
-            .spacing(8)
+            .spacing(14)
             .align_y(Alignment::Center)
-            .into(),
-            None => title.into(),
+            .into();
         };
-        let mut details = vec![
-            title,
-            text::body(&media.artist)
-                .size(13)
-                .class(cosmic::theme::Text::Color(dim))
+
+        let mut details: Vec<Element<'_, Message>> = vec![
+            text::heading(&media.title)
+                .size(15)
                 .ellipsize(ONE_LINE)
                 .into(),
-            widget::Space::new().height(Length::Fixed(8.0)).into(),
         ];
-
-        // Barra grossa com decorrido à esquerda e restante à direita.
+        for line in [&media.artist, &media.album] {
+            if !line.is_empty() {
+                details.push(
+                    text::caption(line)
+                        .class(cosmic::theme::Text::Color(dim))
+                        .ellipsize(ONE_LINE)
+                        .into(),
+                );
+            }
+        }
+        let play_icon = if media.playing {
+            "media-playback-pause-symbolic"
+        } else {
+            "media-playback-start-symbolic"
+        };
+        details.push(
+            widget::row::with_children(vec![
+                icon_button_sized(
+                    "media-skip-backward-symbolic",
+                    Message::MediaCommand(Command::Previous),
+                    alpha,
+                    16,
+                ),
+                icon_button_sized(
+                    play_icon,
+                    Message::MediaCommand(Command::PlayPause),
+                    alpha,
+                    20,
+                ),
+                icon_button_sized(
+                    "media-skip-forward-symbolic",
+                    Message::MediaCommand(Command::Next),
+                    alpha,
+                    16,
+                ),
+            ])
+            .spacing(2)
+            .align_y(Alignment::Center)
+            .into(),
+        );
         if let Some(length) = media.length {
             // Arrastando, mostra a posição do dedo; senão, a do player.
             let position = match self.seek_drag {
@@ -2043,100 +2069,210 @@ impl Ilha {
                     Message::Seek,
                     Message::SeekReleased,
                     alpha,
+                    4.0,
                 )
             } else {
-                bar(frac, alpha, 8)
+                bar(frac, alpha, 4)
             });
-            details.push(
-                widget::row::with_children(vec![
-                    text::caption(fmt_duration(position))
-                        .size(10)
-                        .class(cosmic::theme::Text::Color(dim))
-                        .width(Length::Fill)
-                        .into(),
-                    text::caption(format!("-{}", fmt_duration(length - position)))
-                        .size(10)
-                        .class(cosmic::theme::Text::Color(dim))
-                        .into(),
-                ])
-                .into(),
-            );
         }
 
-        let play_icon = if media.playing {
-            "media-playback-pause-symbolic"
-        } else {
-            "media-playback-start-symbolic"
-        };
-        details.push(
-            widget::row::with_children(vec![
-                icon_button(
-                    "media-skip-backward-symbolic",
-                    Message::MediaCommand(Command::Previous),
-                    alpha,
-                ),
-                play_button(play_icon, alpha),
-                icon_button(
-                    "media-skip-forward-symbolic",
-                    Message::MediaCommand(Command::Next),
-                    alpha,
-                ),
-            ])
-            .spacing(16)
-            .align_y(Alignment::Center)
-            .apply(container)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into(),
-        );
-
-        let track = widget::row::with_children(vec![
+        widget::row::with_children(vec![
             art,
             widget::column::with_children(details)
                 .width(Length::Fill)
-                .spacing(3)
+                .spacing(2)
                 .into(),
         ])
-        .spacing(20)
-        .align_y(Alignment::Start);
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
+    }
 
-        let mut rows = vec![track.into()];
-
-        // Linha de baixo: volume (largura da capa) e, no canto direito, a
-        // saída de áudio com o nome, que abre a lista para trocar.
-        if let Some(volume) = &self.volume {
-            let player_controls = self
-                .media
-                .as_ref()
-                .and_then(|m| self.volume_control_for(&m.bus_name))
-                == Some(VolumeControl::Player);
-            let (percent, muted) = match (&self.app_volume, self.player_volume) {
-                (_, Some(p)) if player_controls => (p, false),
-                (Some(app), _) => (app.percent, false),
-                _ => (volume.percent, volume.muted),
-            };
-            let percent = self.volume_drag.unwrap_or(percent);
-            let inline_volume = widget::row::with_children(vec![
-                faded_icon(volume_icon(percent, muted), 14, alpha).into(),
-                volume_slider(percent, alpha),
+    /// Mês e os dias em volta de hoje, sumindo para as pontas. Abre o mês
+    /// inteiro ao clicar.
+    fn home_calendar(&self, alpha: f32) -> Element<'_, Message> {
+        let today = self.now.date_naive();
+        let month = calendar::short_month(today);
+        let days = (-HOME_DAYS_AROUND..=HOME_DAYS_AROUND)
+            .map(|offset| {
+                home_day(
+                    today + chrono::TimeDelta::days(offset),
+                    offset.unsigned_abs() as usize,
+                    alpha,
+                )
+            })
+            .collect::<Vec<Element<'_, Message>>>();
+        mouse_area(
+            widget::column::with_children(vec![
+                text::title3(format!("{month}."))
+                    .font(cosmic::font::bold())
+                    .into(),
+                widget::row::with_children(days)
+                    .align_y(Alignment::Start)
+                    .into(),
             ])
-            .width(Length::Fixed(PLAYER_ART))
             .spacing(10)
-            .align_y(Alignment::Center);
-            rows.push(
-                widget::row::with_children(vec![
-                    inline_volume.into(),
-                    widget::Space::new().width(Length::Fill).into(),
-                    output_chip(&volume.description, alpha),
-                ])
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
+            .width(Length::Fill),
+        )
+        .on_press(Message::ShowPage(Page::Calendar))
+        .interaction(mouse::Interaction::Pointer)
+        .into()
+    }
 
-        widget::column::with_children(rows)
-            .spacing(10)
-            .padding([12, 4])
+    /// Círculo do canto: timer correndo; senão, o Claude; senão, atalho para
+    /// o timer.
+    fn home_corner(&self, alpha: f32) -> Element<'_, Message> {
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let (inside, page): (Element<'_, Message>, Page) = if let Some(t) = &self.timer {
+            let now = SystemTime::now();
+            let color = Self::timer_color(t);
+            let time = text::heading(timer::fmt(t.left(now)));
+            (
+                Stack::with_children(vec![
+                    canvas(Ring {
+                        fraction: t.fraction_left(now),
+                        color: Color { a: alpha, ..color },
+                        track: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+                        width: 4.0,
+                    })
+                    .width(Length::Fixed(HOME_CORNER))
+                    .height(Length::Fixed(HOME_CORNER))
+                    .into(),
+                    centered(time),
+                ])
+                .into(),
+                Page::Timer,
+            )
+        } else if self.claude.is_some() {
+            let pose = self.mascot_pose().unwrap_or(Pose::Idle);
+            (
+                widget::column::with_children(vec![
+                    container(self.mascot(pose, MASCOT_MULTI, alpha))
+                        .padding(Padding {
+                            left: mascot::center_inset(MASCOT_MULTI),
+                            ..Padding::ZERO
+                        })
+                        .into(),
+                    text::caption("Agents")
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
+                ])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .into(),
+                Page::Claude,
+            )
+        } else {
+            (
+                widget::column::with_children(vec![
+                    faded_icon("alarm-symbolic", 24, alpha).into(),
+                    text::caption("Timer")
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
+                ])
+                .spacing(6)
+                .align_x(Alignment::Center)
+                .into(),
+                Page::Timer,
+            )
+        };
+        mouse_area(
+            container(inside)
+                .width(Length::Fixed(HOME_CORNER))
+                .height(Length::Fixed(HOME_CORNER))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .class(cosmic::theme::Container::custom(move |_| {
+                    container::Style {
+                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.07 * alpha).into()),
+                        border: Border {
+                            radius: (HOME_CORNER / 2.0).into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                })),
+        )
+        .on_press(Message::ShowPage(page))
+        .interaction(mouse::Interaction::Pointer)
+        .into()
+    }
+
+    /// Abas no topo da ilha aberta, à esquerda. Na tela inicial, com mais de
+    /// um player, o botão de troca fica no canto direito.
+    fn tab_layer(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
+        let (w, _) = mode.size();
+        let current = mode.page();
+        let tab = |icon_name, label, page, available: bool| -> Option<Element<'static, Message>> {
+            // O mês inteiro faz parte do início.
+            let active =
+                current == Some(page) || (page == Page::Player && current == Some(Page::Calendar));
+            available.then(|| tab_button(icon_name, label, page, active, alpha))
+        };
+        let tabs = widget::row::with_children(
+            [
+                tab("go-home-symbolic", "Início", Page::Player, true),
+                tab(AGENTS_ICON, "Agents", Page::Claude, self.claude.is_some()),
+                tab("alarm-symbolic", "Timer", Page::Timer, true),
+                tab(
+                    "audio-volume-high-symbolic",
+                    "Mixer",
+                    Page::Mixer,
+                    self.volume.is_some(),
+                ),
+                tab(tray::ICON, "Bandeja", Page::Tray, true),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        )
+        .spacing(4)
+        .align_y(Alignment::Center);
+
+        let bar = |content: Element<'static, Message>, align| -> Element<'static, Message> {
+            container(content)
+                .width(Length::Fixed(w))
+                .height(Length::Fixed(TAB_BAR))
+                .padding([8, 16, 0, 16])
+                .align_x(align)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let mut layers = vec![bar(tabs.into(), Alignment::Start)];
+        if mode == Mode::Expanded
+            && let Some(next) = self.media.as_ref().and_then(|m| {
+                media::next_player(&self.players, &m.bus_name)
+                    .filter(|next| next.bus_name != m.bus_name)
+            })
+        {
+            layers.push(bar(
+                container(player_switch(next.identity.clone(), alpha))
+                    .max_width(PLAYER_SWITCH_MAX)
+                    .into(),
+                Alignment::End,
+            ));
+        }
+        // Engrenagem do mixer; dentro dos ajustes, o botão de voltar.
+        let corner = match mode {
+            Mode::Mixer => Some(("emblem-system-symbolic", Page::AudioSettings)),
+            Mode::AudioSettings | Mode::Hardware => Some(("window-close-symbolic", Page::Mixer)),
+            _ => None,
+        };
+        if let Some((icon_name, page)) = corner {
+            layers.push(bar(
+                small_icon_button(icon_name, Message::ShowPage(page), 0.6 * alpha),
+                Alignment::End,
+            ));
+        }
+        if mode == Mode::Tray && !self.tray.items.is_empty() {
+            layers.push(bar(
+                ghost_button(text::caption("Limpar").into(), Message::TrayClear, alpha),
+                Alignment::End,
+            ));
+        }
+        container(Stack::with_children(layers))
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
             .into()
     }
 
@@ -2162,7 +2298,7 @@ impl Ilha {
                 .collect::<Vec<_>>();
             return menu_box(items, alpha);
         }
-        let mut items = volume
+        let items = volume
             .outputs
             .iter()
             .map(|o| {
@@ -2175,87 +2311,7 @@ impl Ilha {
                 )
             })
             .collect::<Vec<_>>();
-        // No player, um atalho para o mixer (como no Vorssaint).
-        if self.shown == Mode::Expanded {
-            items.push(
-                container(widget::Space::new())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(1.0))
-                    .class(cosmic::theme::Container::custom(move |_| {
-                        container::Style {
-                            background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into()),
-                            ..Default::default()
-                        }
-                    }))
-                    .apply(container)
-                    .padding([4, 8])
-                    .into(),
-            );
-            items.push(menu_item(
-                false,
-                Some("audio-volume-high-symbolic"),
-                "Mixer de volume",
-                Message::ShowPage(Page::Mixer),
-                alpha,
-            ));
-        }
         menu_box(items, alpha)
-    }
-
-    /// Botões redondos fora da ilha (como no Vorssaint): calendário e Claude
-    /// à esquerda, mixer à direita, player embaixo.
-    fn nav_layer(&self, alpha: f32) -> Element<'_, Message> {
-        let (w, h) = self.shown.size();
-        let current = self.shown.page();
-        let nav = |icon_name, page, available: bool| -> Option<Element<'static, Message>> {
-            available.then(|| nav_button(icon_name, page, current == Some(page), alpha))
-        };
-        let side = |buttons: Vec<Option<Element<'static, Message>>>| {
-            widget::column::with_children(buttons.into_iter().flatten().collect::<Vec<_>>())
-                .width(Length::Fixed(NAV_BUTTON))
-                .spacing(NAV_GAP)
-        };
-        let left = side(vec![
-            nav("x-office-calendar-symbolic", Page::Calendar, true),
-            nav(
-                "utilities-terminal-symbolic",
-                Page::Claude,
-                self.claude.is_some(),
-            ),
-            nav("alarm-symbolic", Page::Timer, true),
-        ]);
-        let right = side(vec![
-            nav(
-                "audio-volume-high-symbolic",
-                Page::Mixer,
-                self.volume.is_some(),
-            ),
-            nav(tray::ICON, Page::Tray, true),
-        ]);
-        let sides = widget::row::with_children(vec![
-            left.into(),
-            widget::Space::new()
-                .width(Length::Fixed(w + 2.0 * NAV_GAP))
-                .into(),
-            right.into(),
-        ])
-        .height(Length::Fixed(h))
-        .padding(cosmic::iced::padding::top(NAV_TOP));
-
-        let mut column = widget::column::with_children(vec![sides.into()])
-            .spacing(NAV_GAP)
-            .align_x(Alignment::Center);
-        if let Some(player) = nav(
-            "audio-x-generic-symbolic",
-            Page::Player,
-            self.media.is_some() && current != Some(Page::Player),
-        ) {
-            column = column.push(player);
-        }
-        container(column)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
     }
 
     /// Ajustes de hardware: cada controle de reprodução da placa, com E e D
@@ -2265,19 +2321,6 @@ impl Ilha {
             return self.view_calendar(alpha);
         };
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let mut rows = vec![
-            widget::row::with_children(vec![
-                text::heading("Ajustes do dispositivo").into(),
-                text::caption(volume.description.clone())
-                    .class(cosmic::theme::Text::Color(dim))
-                    .width(Length::Fill)
-                    .ellipsize(ONE_LINE)
-                    .into(),
-            ])
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .into(),
-        ];
         // Sincronizar sozinho + igualar agora (só aparece se estiver diferente).
         let mut sync_row = widget::row::with_children(vec![
             check_button(
@@ -2288,31 +2331,32 @@ impl Ilha {
             ),
             widget::Space::new().width(Length::Fill).into(),
         ])
+        .spacing(10)
         .align_y(Alignment::Center);
         if !alsa::equalized(&self.alsa).is_empty() {
             sync_row = sync_row.push(chip_button("Igualar agora", Message::AlsaEqualize, alpha));
         }
-        rows.push(sync_row.into());
+        sync_row = sync_row.push(
+            text::caption(short_output(&volume.description).to_owned())
+                .class(cosmic::theme::Text::Color(dim))
+                .ellipsize(ONE_LINE),
+        );
+        let mut controls: Vec<Element<'_, Message>> = Vec::new();
         if volume.alsa_card.is_none() || self.alsa.is_empty() {
-            rows.push(
+            controls.push(
                 text::caption("Esta saída não tem controles de hardware.")
                     .class(cosmic::theme::Text::Color(dim))
                     .into(),
             );
         }
         for (ci, control) in self.alsa.iter().enumerate().take(ALSA_MAX_CONTROLS) {
-            let title = widget::row::with_children(vec![
-                text::body(control.label()).width(Length::Fill).into(),
-            ])
-            .align_y(Alignment::Center);
-            let mut block = vec![title.into()];
             let names: &[&'static str] = if control.is_stereo() {
                 &["E", "D"]
             } else {
                 &[""]
             };
-            for (ch, (&value, name)) in control.channels.iter().zip(names).enumerate() {
-                block.push(
+            let sliders = control.channels.iter().zip(names).enumerate().map(
+                |(ch, (&value, name))| -> Element<'_, Message> {
                     widget::row::with_children(vec![
                         text::caption(*name)
                             .class(cosmic::theme::Text::Color(dim))
@@ -2325,6 +2369,7 @@ impl Ilha {
                             move |v| Message::AlsaSet(ci, ch, v),
                             Message::Noop,
                             alpha,
+                            4.0,
                         ),
                         text::caption(format!("{value}%"))
                             .width(Length::Fixed(36.0))
@@ -2333,14 +2378,36 @@ impl Ilha {
                     ])
                     .spacing(10)
                     .align_y(Alignment::Center)
-                    .into(),
-                );
-            }
-            rows.push(card(block, alpha));
+                    .into()
+                },
+            );
+            controls.push(
+                widget::row::with_children(vec![
+                    text::body(control.label())
+                        .width(Length::Fixed(HARDWARE_LABEL))
+                        .ellipsize(ONE_LINE)
+                        .into(),
+                    widget::column::with_children(sliders.collect::<Vec<_>>())
+                        .spacing(2)
+                        .width(Length::Fill)
+                        .into(),
+                ])
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into(),
+            );
         }
-        widget::column::with_children(rows)
-            .spacing(8)
-            .padding([12, 4])
+        let controls = widget::column::with_children(controls).spacing(8);
+        // Dois controles cabem; a partir daí, rola.
+        let controls: Element<'_, Message> = if self.alsa.len() > HARDWARE_SHOWN {
+            widget::scrollable(controls.padding([0, 10, 0, 0]))
+                .height(Length::Fixed(HARDWARE_LIST))
+                .into()
+        } else {
+            controls.into()
+        };
+        widget::column::with_children(vec![sync_row.into(), controls])
+            .spacing(10)
             .into()
     }
 
@@ -2357,18 +2424,6 @@ impl Ilha {
             .map_or("Nenhum", |i| i.description.as_str());
 
         let mut rows = vec![
-            widget::row::with_children(vec![
-                text::heading("Configurações de áudio")
-                    .width(Length::Fill)
-                    .into(),
-                small_icon_button(
-                    "window-close-symbolic",
-                    Message::ShowPage(Page::Mixer),
-                    alpha,
-                ),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
             setting_row(
                 "audio-speakers-symbolic",
                 "Saída",
@@ -2411,6 +2466,7 @@ impl Ilha {
                         Message::SetMic,
                         Message::MicReleased,
                         alpha,
+                        4.0,
                     ),
                     text::caption(format!("{percent}%"))
                         .width(Length::Fixed(36.0))
@@ -2418,6 +2474,7 @@ impl Ilha {
                         .into(),
                 ])
                 .spacing(10)
+                .height(Length::Fixed(SETTINGS_ROW))
                 .align_y(Alignment::Center)
                 .into(),
             );
@@ -2428,17 +2485,14 @@ impl Ilha {
             chip_button("Abrir", Message::ShowPage(Page::Hardware), alpha),
             alpha,
         ));
-        widget::column::with_children(rows)
-            .spacing(2)
-            .padding([12, 4])
-            .into()
+        widget::column::with_children(rows).into()
     }
 
     fn mixer_app(&self, name: &str) -> Option<&AppStream> {
         self.volume.as_ref()?.apps.iter().find(|a| a.name == name)
     }
 
-    /// Mixer: volume geral e uma coluna por app tocando som.
+    /// Mixer: à esquerda o volume geral e a saída, à direita uma linha por app.
     fn view_mixer(&self, alpha: f32) -> Element<'_, Message> {
         let Some(volume) = &self.volume else {
             return self.view_calendar(alpha);
@@ -2449,71 +2503,76 @@ impl Ilha {
             _ => percent,
         };
 
-        let mut columns = vec![mixer_column(
-            faded_icon(volume_icon(volume.percent, volume.muted), 18, alpha).into(),
-            MixerTarget::System,
-            dragged(&MixerTarget::System, volume.percent),
-            volume.muted,
-            alpha,
-        )];
-        columns.push(
-            container(widget::Space::new())
-                .width(Length::Fixed(1.0))
-                .height(Length::Fixed(MIXER_SLIDER + 60.0))
-                .class(cosmic::theme::Container::custom(move |_| {
-                    container::Style {
-                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.15 * alpha).into()),
-                        ..Default::default()
-                    }
-                }))
-                .into(),
-        );
-        for app in volume.apps.iter().take(MIXER_MAX_APPS) {
-            let target = MixerTarget::App(app.name.clone());
-            let icon: Element<'_, Message> = match &app.icon {
-                Some(name) => faded_icon(name.as_str(), 28, alpha).into(),
-                None => faded_icon("application-x-executable-symbolic", 24, alpha).into(),
-            };
-            columns.push(mixer_column(
-                icon,
-                target.clone(),
-                dragged(&target, app.percent),
-                app.muted,
-                alpha,
-            ));
-        }
-        if volume.apps.is_empty() {
-            columns.push(
-                container(
-                    text::caption("Nenhum app tocando som").class(cosmic::theme::Text::Color(dim)),
-                )
-                .height(Length::Fixed(MIXER_SLIDER + 60.0))
-                .padding([0, 12])
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
-
-        widget::column::with_children(vec![
+        let system = dragged(&MixerTarget::System, volume.percent);
+        let general = widget::column::with_children(vec![
             widget::row::with_children(vec![
-                output_chip(&volume.description, alpha),
-                widget::Space::new().width(Length::Fill).into(),
-                small_icon_button(
-                    "emblem-system-symbolic",
-                    Message::ShowPage(Page::AudioSettings),
-                    alpha,
-                ),
+                text::title3(format!("{system}%"))
+                    .width(Length::Fill)
+                    .into(),
+                mute_button(volume.muted, MixerTarget::System, alpha),
             ])
             .align_y(Alignment::Center)
             .into(),
-            widget::row::with_children(columns)
-                .spacing(12)
-                .align_y(Alignment::Start)
-                .into(),
+            mixer_slider(MixerTarget::System, system, 6.0, alpha),
+            output_chip(&volume.description, alpha),
         ])
-        .spacing(10)
-        .padding([12, 4])
-        .into()
+        .spacing(6)
+        .width(Length::Fixed(MIXER_GENERAL));
+
+        let apps: Element<'_, Message> = if volume.apps.is_empty() {
+            container(
+                text::caption("Nenhum app tocando som").class(cosmic::theme::Text::Color(dim)),
+            )
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+        } else {
+            let rows = volume
+                .apps
+                .iter()
+                .map(|app| {
+                    let target = MixerTarget::App(app.name.clone());
+                    let icon = match &app.icon {
+                        Some(name) => faded_icon(name.as_str(), 18, alpha),
+                        None => faded_icon("application-x-executable-symbolic", 16, alpha),
+                    };
+                    let percent = dragged(&target, app.percent);
+                    widget::row::with_children(vec![
+                        icon_slot(icon),
+                        text::body(&app.name)
+                            .size(13)
+                            .width(Length::Fixed(MIXER_APP_NAME))
+                            .ellipsize(ONE_LINE)
+                            .into(),
+                        mixer_slider(target.clone(), percent, 4.0, alpha),
+                        text::caption(format!("{percent}%"))
+                            .width(Length::Fixed(32.0))
+                            .align_x(Alignment::End)
+                            .into(),
+                        mute_button(app.muted, target, alpha),
+                    ])
+                    .spacing(8)
+                    .height(Length::Fixed(MIXER_APP_ROW))
+                    .align_y(Alignment::Center)
+                    .into()
+                })
+                .collect::<Vec<Element<'_, Message>>>();
+            let list = widget::column::with_children(rows).padding([0, 10, 0, 0]);
+            // Até 4 apps cabem; a partir daí, rola.
+            if volume.apps.len() > MIXER_APPS_SHOWN {
+                widget::scrollable(list)
+                    .height(Length::Fixed(MIXER_APP_ROW * MIXER_APPS_SHOWN as f32))
+                    .width(Length::Fill)
+                    .into()
+            } else {
+                list.width(Length::Fill).into()
+            }
+        };
+
+        widget::row::with_children(vec![general.into(), divider(HOME_DIVIDER, alpha), apps])
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .into()
     }
 
     /// Quanto o fundo atual cobre o conteúdo de `mode` (que tem layout fixo
@@ -2537,8 +2596,7 @@ impl Ilha {
     /// `alpha`.
     /// Menu de saídas como camada própria, em coordenadas da superfície: não
     /// muda a estrutura da página (mudar fazia o iced recriar o estado dela e
-    /// a ilha "engasgava"). No player abre para baixo do botão do dispositivo,
-    /// saindo da ilha; no mixer, para baixo do botão no topo. Por baixo, uma
+    /// a ilha "engasgava"). Abre para baixo do botão do dispositivo. Por baixo, uma
     /// camada transparente fecha o menu ao clicar fora dele.
     fn menu_layer(&self, alpha: f32) -> Element<'_, Message> {
         let (left, top) = menu_origin(self.shown, self.menu_kind);
@@ -2580,7 +2638,12 @@ impl Ilha {
         let content = container(self.view_content(mode, alpha))
             .width(Length::Fixed(mw))
             .height(Length::Fixed(mh))
-            .padding([0.0, side])
+            .padding(Padding {
+                top: if mode.is_panel() { TAB_BAR } else { 0.0 },
+                right: side,
+                bottom: 0.0,
+                left: side,
+            })
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .class(cosmic::theme::Container::custom(move |_| {
@@ -2612,22 +2675,11 @@ impl Ilha {
     }
 }
 
-/// Região que recebe o mouse. Aberta, inclui os botões laterais e o de baixo
-/// (e o vão até eles, para o cursor não "sair" da ilha no caminho).
+/// Região que recebe o mouse.
 fn input_zone(mode: Mode) -> Vec<Rectangle> {
-    let (w, h) = mode.size();
     match mode {
         Mode::Hidden => vec![],
-        m if m.is_panel() => {
-            let width = w + 2.0 * (NAV_GAP + NAV_BUTTON);
-            vec![Rectangle {
-                x: (SURFACE_W as f32 - width) / 2.0,
-                y: 0.0,
-                width,
-                height: h + NAV_GAP + NAV_BUTTON,
-            }]
-        }
-        _ => vec![island_rect((w, h))],
+        _ => vec![island_rect(mode.size())],
     }
 }
 
@@ -2646,21 +2698,22 @@ fn island_rect((w, h): (f32, f32)) -> Rectangle {
     }
 }
 
-/// Dia do calendário; hoje fica num círculo branco.
+/// Dia do calendário: hoje num círculo azul, fim de semana apagado. Dias de
+/// outros meses ficam em branco (a grade continua com 6 semanas).
 fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<'static, Message> {
-    let fg = if today {
-        Color {
-            a: alpha,
-            ..Color::BLACK
-        }
-    } else if in_month {
-        Color {
-            a: alpha,
-            ..Color::WHITE
-        }
-    } else {
-        Color::from_rgba(1.0, 1.0, 1.0, 0.3 * alpha)
-    };
+    if !in_month {
+        return widget::Space::new()
+            .width(Length::Fill)
+            .height(Length::Fixed(DAY_CELL))
+            .into();
+    }
+    let weekend = day.weekday().num_days_from_sunday().is_multiple_of(6);
+    let fg = Color::from_rgba(
+        1.0,
+        1.0,
+        1.0,
+        if weekend && !today { 0.5 } else { 1.0 } * alpha,
+    );
     let number =
         container(text::caption(day.day().to_string()).class(cosmic::theme::Text::Color(fg)))
             .width(Length::Fixed(DAY_CELL))
@@ -2672,7 +2725,7 @@ fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<
                     background: today.then(|| {
                         Color {
                             a: alpha,
-                            ..Color::WHITE
+                            ..TODAY_BLUE
                         }
                         .into()
                     }),
@@ -2686,34 +2739,6 @@ fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<
     container(number)
         .width(Length::Fill)
         .align_x(Alignment::Center)
-        .into()
-}
-
-/// Card cinza-escuro arredondado, como nos widgets do macOS/iOS.
-fn card(children: Vec<Element<'_, Message>>, alpha: f32) -> Element<'_, Message> {
-    card_spaced(children, 4, alpha)
-}
-
-/// Card com `spacing` px entre as linhas.
-fn card_spaced(
-    children: Vec<Element<'_, Message>>,
-    spacing: u16,
-    alpha: f32,
-) -> Element<'_, Message> {
-    container(widget::column::with_children(children).spacing(spacing))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(12)
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into()),
-                border: Border {
-                    radius: 14.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
         .into()
 }
 
@@ -2771,7 +2796,7 @@ fn trend_bar(
 ) -> Element<'static, Message> {
     let height = (TREND_HEIGHT * fraction).max(3.0).round();
     let bar = container(widget::Space::new())
-        .width(Length::Fixed(18.0))
+        .width(Length::Fixed(20.0))
         .height(Length::Fixed(height))
         .class(cosmic::theme::Container::custom(move |_| {
             container::Style {
@@ -2866,6 +2891,11 @@ fn tinted_bar(frac: f32, color: Color, alpha: f32, girth: u16) -> Element<'stati
 fn faded_icon(name: &str, size: u16, alpha: f32) -> icon::Icon {
     if name == tray::ICON {
         let mut handle = icon::from_svg_bytes(tray::ICON_SVG);
+        handle.symbolic = true;
+        return handle.icon().size(size).opacity(alpha);
+    }
+    if name == AGENTS_ICON {
+        let mut handle = icon::from_svg_bytes(AGENTS_ICON_SVG);
         handle.symbolic = true;
         return handle.icon().size(size).opacity(alpha);
     }
@@ -2989,38 +3019,25 @@ fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
     .into()
 }
 
-/// Botão do canto: alto-falante, nome da saída e ▾; abre a lista de saídas.
+/// Saída de áudio com o nome curto e ▾, só texto; abre a lista de saídas.
 fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
+    let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.6 * alpha);
     let content = widget::row::with_children(vec![
-        faded_icon("audio-speakers-symbolic", 12, alpha).into(),
-        text::caption(name.to_owned())
-            .size(11)
-            .width(Length::Shrink)
+        text::caption(short_output(name).to_owned())
+            .class(cosmic::theme::Text::Color(dim))
             .ellipsize(ONE_LINE)
             .into(),
-        faded_icon("pan-down-symbolic", 10, alpha).into(),
+        faded_icon("pan-down-symbolic", 10, 0.6 * alpha).into(),
     ])
-    .spacing(6)
+    .spacing(4)
     .align_y(Alignment::Center);
     let style = move |highlighted: bool| button::Style {
-        text_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        icon_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        background: Some(
-            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.16 } else { 0.08 } * alpha).into(),
-        ),
+        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
         border_radius: 8.0.into(),
         ..Default::default()
     };
     button::custom(content)
-        .padding([6, 10])
-        .height(Length::Fixed(27.0))
-        .width(Length::Shrink)
+        .padding([4, 6])
         .on_press(Message::ToggleOutputMenu)
         .class(cosmic::theme::Button::Custom {
             active: Box::new(move |_, _| style(false)),
@@ -3028,9 +3045,12 @@ fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
             hovered: Box::new(move |_, _| style(true)),
             pressed: Box::new(move |_, _| style(true)),
         })
-        .apply(container)
-        .max_width(OUTPUT_CHIP_MAX)
         .into()
+}
+
+/// Só o aparelho: "Fuxi-H3  Estéreo analógico" vira "Fuxi-H3".
+fn short_output(description: &str) -> &str {
+    description.split("  ").next().unwrap_or(description)
 }
 
 /// Um arquivo da bandeja: ícone e nome; arraste para fora (cópia ou
@@ -3232,7 +3252,7 @@ fn menu_item(
 /// Canto de cima à esquerda do menu de saídas, em coordenadas da superfície,
 /// logo abaixo do botão do dispositivo de cada página.
 fn menu_origin(mode: Mode, kind: MenuKind) -> (f32, f32) {
-    let (w, h) = mode.size();
+    let (w, _) = mode.size();
     let island_left = (SURFACE_W as f32 - w) / 2.0;
     let right_aligned = island_left + w - PAGE_INSET - OUTPUT_MENU_WIDTH;
     match mode {
@@ -3244,10 +3264,8 @@ fn menu_origin(mode: Mode, kind: MenuKind) -> (f32, f32) {
                 MenuKind::Input => SETTINGS_INPUT_MENU_TOP,
             },
         ),
-        // Botão no canto de baixo à direita: menu alinhado pela direita.
-        Mode::Expanded => (right_aligned, h - PLAYER_MENU_LIFT),
         // Botão no topo à esquerda.
-        _ => (island_left + PAGE_INSET, MIXER_MENU_TOP),
+        _ => (island_left + 16.0, MIXER_MENU_TOP),
     }
 }
 
@@ -3263,139 +3281,41 @@ fn menu_rect(mode: Mode, kind: MenuKind, items: usize) -> Rectangle {
     }
 }
 
-/// Botão redondo preto fora da ilha; o da página atual tem contorno branco.
-fn nav_button(
-    icon_name: &'static str,
-    page: Page,
-    active: bool,
-    alpha: f32,
-) -> Element<'static, Message> {
-    let style = move |hovered: bool| button::Style {
-        icon_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        background: Some(
-            Color {
-                a: alpha,
-                ..Color::BLACK
-            }
-            .into(),
-        ),
-        border_radius: (NAV_BUTTON / 2.0).into(),
-        border_width: if active { 1.5 } else { 1.0 },
-        border_color: Color::from_rgba(
-            1.0,
-            1.0,
-            1.0,
-            alpha
-                * if active {
-                    0.9
-                } else if hovered {
-                    0.35
-                } else {
-                    0.15
-                },
-        ),
-        ..Default::default()
-    };
-    button::custom(centered(faded_icon(icon_name, 18, alpha)))
-        .width(Length::Fixed(NAV_BUTTON))
-        .height(Length::Fixed(NAV_BUTTON))
-        .on_press(Message::ShowPage(page))
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
-/// Coluna do mixer: ícone, barra vertical larga, porcentagem e mudo.
-fn mixer_column(
-    icon: Element<'_, Message>,
+/// Slider de volume do mixer (geral ou de um app).
+fn mixer_slider(
     target: MixerTarget,
     percent: u8,
-    muted: bool,
+    rail: f32,
     alpha: f32,
-) -> Element<'_, Message> {
-    let style = move |_: &cosmic::Theme| slider::Style {
-        rail: slider::Rail {
-            backgrounds: (
-                Color {
-                    a: alpha,
-                    ..Color::WHITE
-                }
-                .into(),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into(),
-            ),
-            width: MIXER_RAIL,
-            border: Border {
-                radius: 10.0.into(),
-                ..Default::default()
-            },
-        },
-        handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 0.0 },
-            background: Color::TRANSPARENT.into(),
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        },
-        breakpoint: slider::Breakpoint {
-            color: Color::TRANSPARENT,
-        },
-    };
-    let on_change = {
-        let target = target.clone();
-        move |p| Message::MixerVolume(target.clone(), p)
-    };
-    let slider = widget::vertical_slider(
+) -> Element<'static, Message> {
+    white_slider(
         0..=MIXER_MAX_PERCENT,
         percent.min(MIXER_MAX_PERCENT),
-        on_change,
+        1,
+        move |p| Message::MixerVolume(target.clone(), p),
+        Message::MixerReleased,
+        alpha,
+        rail,
     )
-    .step(1u8)
-    .width(MIXER_RAIL)
-    .height(Length::Fixed(MIXER_SLIDER))
-    .on_release(Message::MixerReleased)
-    .class(cosmic::theme::iced::Slider::Custom {
-        active: Rc::new(style),
-        hovered: Rc::new(style),
-        dragging: Rc::new(style),
-    });
-    let mute_icon = if muted {
-        "audio-volume-muted-symbolic"
+}
+
+/// Botão de mudo do mixer; mudo, o ícone fica apagado.
+fn mute_button(muted: bool, target: MixerTarget, alpha: f32) -> Element<'static, Message> {
+    let (icon_name, fade) = if muted {
+        ("audio-volume-muted-symbolic", 0.5 * alpha)
     } else {
-        "audio-volume-high-symbolic"
+        ("audio-volume-high-symbolic", alpha)
     };
-    widget::column::with_children(vec![
-        container(icon)
-            .height(Length::Fixed(28.0))
-            .align_y(Alignment::Center)
-            .into(),
-        slider.into(),
-        widget::row::with_children(vec![
-            text::caption(format!("{percent}%")).size(11).into(),
-            button::custom(faded_icon(mute_icon, 14, alpha))
-                .padding(4)
-                .on_press(Message::ToggleMute(target))
-                .class(cosmic::theme::Button::Custom {
-                    active: Box::new(move |_, _| icon_button_style(alpha, false)),
-                    disabled: Box::new(move |_| icon_button_style(alpha, false)),
-                    hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-                    pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-                })
-                .into(),
-        ])
-        .spacing(2)
-        .align_y(Alignment::Center)
-        .into(),
-    ])
-    .width(Length::Fixed(MIXER_COLUMN))
-    .spacing(8)
-    .align_x(Alignment::Center)
-    .into()
+    button::custom(faded_icon(icon_name, 14, fade))
+        .padding(4)
+        .on_press(Message::ToggleMute(target))
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| icon_button_style(alpha, false)),
+            disabled: Box::new(move |_| icon_button_style(alpha, false)),
+            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+        })
+        .into()
 }
 
 /// Botão de ícone pequeno e discreto.
@@ -3518,35 +3438,6 @@ fn chip_button(label: &'static str, on_press: Message, alpha: f32) -> Element<'s
         .into()
 }
 
-/// Play/pause grande: círculo branco com ícone preto.
-fn play_button(icon_name: &'static str, alpha: f32) -> Element<'static, Message> {
-    let style = move |pressed: bool| button::Style {
-        icon_color: Some(Color {
-            a: alpha,
-            ..Color::BLACK
-        }),
-        background: Some(
-            Color {
-                a: if pressed { 0.8 * alpha } else { alpha },
-                ..Color::WHITE
-            }
-            .into(),
-        ),
-        border_radius: 22.0.into(),
-        ..Default::default()
-    };
-    button::custom(faded_icon(icon_name, 20, alpha))
-        .padding(12)
-        .on_press(Message::MediaCommand(Command::PlayPause))
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
 /// Slider branco de 8px, sem bolinha (a barra inteira é arrastável), no
 /// estilo do Vorssaint. Usado no volume e na linha do tempo.
 fn white_slider<T>(
@@ -3556,6 +3447,7 @@ fn white_slider<T>(
     on_change: impl Fn(T) -> Message + 'static,
     on_release: Message,
     alpha: f32,
+    rail: f32,
 ) -> Element<'static, Message>
 where
     T: Copy + From<u8> + PartialOrd + Into<f64> + num_traits::FromPrimitive + 'static,
@@ -3570,9 +3462,9 @@ where
                 .into(),
                 Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
             ),
-            width: 8.0,
+            width: rail,
             border: Border {
-                radius: 4.0.into(),
+                radius: (rail / 2.0).into(),
                 ..Default::default()
             },
         },
@@ -3605,39 +3497,150 @@ where
         .into()
 }
 
-fn volume_slider(percent: u8, alpha: f32) -> Element<'static, Message> {
-    white_slider(
-        0..=100u8,
-        percent.min(100),
-        1,
-        Message::SetVolume,
-        Message::VolumeReleased,
-        alpha,
+/// Botão da página do timer; o tempo que está correndo fica aceso.
+fn timer_tile(
+    content: Element<'_, Message>,
+    on_press: Message,
+    active: bool,
+    height: f32,
+    alpha: f32,
+) -> Element<'_, Message> {
+    let style = move |hovered: bool| button::Style {
+        background: Some(
+            if active {
+                Color {
+                    a: 0.22 * alpha,
+                    ..TIMER_ORANGE
+                }
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.13 } else { 0.07 } * alpha)
+            }
+            .into(),
+        ),
+        border_radius: 14.0.into(),
+        ..Default::default()
+    };
+    button::custom(centered(content))
+        .width(Length::Fill)
+        .height(Length::Fixed(height))
+        .padding(0)
+        .on_press(on_press)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| style(false)),
+            disabled: Box::new(move |_| style(false)),
+            hovered: Box::new(move |_, _| style(true)),
+            pressed: Box::new(move |_, _| style(true)),
+        })
+        .into()
+}
+
+/// Aba da ilha aberta: ícone e nome; a atual fica numa cápsula clara.
+fn tab_button(
+    icon_name: &'static str,
+    label: &'static str,
+    page: Page,
+    active: bool,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let fade = if active { alpha } else { 0.45 * alpha };
+    let fg = Color::from_rgba(1.0, 1.0, 1.0, fade);
+    let style = move |hovered: bool| button::Style {
+        icon_color: Some(fg),
+        background: (active || hovered).then(|| {
+            let a = if active { 0.13 } else { 0.06 };
+            Color::from_rgba(1.0, 1.0, 1.0, a * alpha).into()
+        }),
+        border_radius: 15.0.into(),
+        ..Default::default()
+    };
+    button::custom(
+        widget::row::with_children(vec![
+            faded_icon(icon_name, 15, fade).into(),
+            text::heading(label)
+                .size(13)
+                .class(cosmic::theme::Text::Color(fg))
+                .into(),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center),
     )
+    .padding([6, 12])
+    .on_press(Message::ShowPage(page))
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| style(false)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |_, _| style(true)),
+        pressed: Box::new(move |_, _| style(true)),
+    })
+    .into()
 }
 
-fn volume_icon(percent: u8, muted: bool) -> &'static str {
-    match percent {
-        _ if muted => "audio-volume-muted-symbolic",
-        0 => "audio-volume-muted-symbolic",
-        1..=33 => "audio-volume-low-symbolic",
-        34..=66 => "audio-volume-medium-symbolic",
-        67..=100 => "audio-volume-high-symbolic",
-        _ => "audio-volume-overamplified-symbolic",
-    }
+/// Divisória fina entre as partes de uma página.
+fn divider(height: f32, alpha: f32) -> Element<'static, Message> {
+    container(widget::Space::new())
+        .width(Length::Fixed(1.0))
+        .height(Length::Fixed(height))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
+                ..Default::default()
+            }
+        }))
+        .into()
 }
 
-fn fmt_duration(d: Duration) -> String {
-    let secs = d.as_secs();
-    if secs >= 3600 {
-        format!("{}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+/// Um dia da faixa do calendário, apagando conforme a `distance` até hoje.
+fn home_day(day: NaiveDate, distance: usize, alpha: f32) -> Element<'static, Message> {
+    const FADE: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
+    let today = distance == 0;
+    let color = if today {
+        Color {
+            a: alpha,
+            ..TODAY_BLUE
+        }
     } else {
-        format!("{}:{:02}", secs / 60, secs % 60)
-    }
+        Color::from_rgba(1.0, 1.0, 1.0, FADE[distance.min(3)] * alpha)
+    };
+    let dot = container(widget::Space::new())
+        .width(Length::Fixed(4.0))
+        .height(Length::Fixed(4.0))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: today.then(|| color.into()),
+                border: Border {
+                    radius: 2.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }));
+    let number = text::body(day.day().to_string())
+        .size(if today { 20 } else { 14 })
+        .font(if today {
+            cosmic::font::bold()
+        } else {
+            cosmic::font::default()
+        })
+        .class(cosmic::theme::Text::Color(color));
+    widget::column::with_children(vec![
+        text::caption(weekday_letter(day))
+            .size(10)
+            .class(cosmic::theme::Text::Color(color))
+            .into(),
+        container(number)
+            .height(Length::Fixed(26.0))
+            .align_y(Alignment::Center)
+            .into(),
+        dot.into(),
+    ])
+    .spacing(2)
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .into()
 }
 
 /// Botão pequeno que troca de player: ícone e o nome do próximo.
-fn player_switch(next: &str, alpha: f32) -> Element<'_, Message> {
+fn player_switch(next: String, alpha: f32) -> Element<'static, Message> {
     let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha);
     button::custom(
         widget::row::with_children(vec![
@@ -3661,14 +3664,6 @@ fn player_switch(next: &str, alpha: f32) -> Element<'_, Message> {
         pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
     })
     .into()
-}
-
-fn icon_button(
-    icon_name: &'static str,
-    on_press: Message,
-    alpha: f32,
-) -> Element<'static, Message> {
-    icon_button_sized(icon_name, on_press, alpha, 20)
 }
 
 fn icon_button_sized(
@@ -3827,10 +3822,6 @@ impl Application for Ilha {
             media: None,
             battery: None,
             volume: None,
-            volume_drag: None,
-            app_volume: None,
-            player_volume: None,
-            volume_control: None,
             seek_drag: None,
             mixer_drag: None,
             output_menu: false,
@@ -4000,29 +3991,16 @@ impl Application for Ilha {
                     return Task::none();
                 }
                 self.open = true;
-                // Abre no que a ilha fechada mostrava: mídia → player,
-                // mascote → Claude, bandeja → bandeja, vazia → calendário.
-                if self.shown == Mode::Media {
-                    self.page = Page::Player;
-                } else if self.shown == Mode::Countdown {
-                    self.page = Page::Timer;
-                } else if matches!(self.shown, Mode::Compact | Mode::Idle) {
-                    self.page = if self.badge_pose().is_some() || !self.slimes().is_empty() {
-                        Page::Claude
-                    } else if !self.tray.items.is_empty() {
-                        Page::Tray
-                    } else {
-                        Page::Calendar
-                    };
-                    self.month_offset = 0;
-                }
-                let limits = if self.page == Page::Claude {
-                    self.refresh_limits(Some(LIMITS_PAGE))
-                } else {
-                    Task::none()
-                };
-                // Atualiza barra e volume já na abertura.
-                Task::batch([self.refresh_player(), limits])
+                // Abre na tela inicial, que mostra música, timer e mascote; os
+                // arquivos da bandeja não estão lá, então a ilha fechada
+                // mostrando só eles abre na bandeja.
+                let tray_only = self.shown == Mode::Compact
+                    && self.badge_pose().is_none()
+                    && self.slimes().is_empty()
+                    && !self.tray.items.is_empty();
+                self.page = if tray_only { Page::Tray } else { Page::Player };
+                // Atualiza a barra já na abertura.
+                self.fetch_position()
             }
             Message::Close => self.close(),
             Message::PlayersChanged(players) => self.on_players(players),
@@ -4049,7 +4027,7 @@ impl Application for Ilha {
                 }
                 Task::none()
             }
-            Message::PositionTick => self.refresh_player(),
+            Message::PositionTick => self.fetch_position(),
             Message::TimerStart(kind, total) => {
                 self.timer = Some(timer::Timer::start(kind, total, SystemTime::now()));
                 Task::none()
@@ -4166,76 +4144,6 @@ impl Application for Ilha {
                 None => Task::none(),
             },
             Message::BatteryChanged(b) => self.on_battery(b),
-            Message::SetVolume(percent) => {
-                if self.volume_drag == Some(percent) {
-                    return Task::none();
-                }
-                self.volume_drag = Some(percent);
-                let Some(bus_name) = self.media.as_ref().map(|m| m.bus_name.clone()) else {
-                    volume::set(percent);
-                    return Task::none();
-                };
-                match self.volume_control_for(&bus_name) {
-                    Some(VolumeControl::Player) => {
-                        self.player_volume = Some(percent);
-                        cosmic::task::future(async move {
-                            media::set_volume(bus_name, percent).await;
-                            Message::Noop
-                        })
-                    }
-                    Some(VolumeControl::Stream) => {
-                        self.set_stream_volume(percent);
-                        Task::none()
-                    }
-                    // Primeira vez com este player: tenta o volume dele e vê
-                    // se obedeceu. Enquanto testa, guarda só o valor do slider.
-                    None => {
-                        self.volume_control = Some((bus_name.clone(), VolumeControl::Probing));
-                        cosmic::task::future(async move {
-                            let obeyed = media::probe_volume(bus_name.clone(), percent).await;
-                            Message::VolumeProbed(bus_name, obeyed, percent)
-                        })
-                    }
-                    Some(VolumeControl::Probing) => Task::none(),
-                }
-            }
-            Message::VolumeProbed(bus_name, obeyed, probed) => {
-                let control = match obeyed {
-                    Some(true) => VolumeControl::Player,
-                    Some(false) => VolumeControl::Stream,
-                    // Inconclusivo: aplica pelo fluxo e testa de novo depois.
-                    None => {
-                        self.volume_control = None;
-                        self.set_stream_volume(self.volume_drag.unwrap_or(probed));
-                        return Task::none();
-                    }
-                };
-                tracing::debug!(%bus_name, ?control, "volume do player");
-                self.volume_control = Some((bus_name.clone(), control));
-                // Aplica o valor mais recente do slider (ou o testado).
-                let latest = self.volume_drag.unwrap_or(probed);
-                match control {
-                    VolumeControl::Player => {
-                        self.player_volume = Some(latest);
-                        if latest != probed {
-                            return cosmic::task::future(async move {
-                                media::set_volume(bus_name, latest).await;
-                                Message::Noop
-                            });
-                        }
-                    }
-                    _ => self.set_stream_volume(latest),
-                }
-                Task::none()
-            }
-            Message::PlayerVolume(percent) => {
-                self.player_volume = percent;
-                Task::none()
-            }
-            Message::AppVolume(app) => {
-                self.app_volume = app;
-                Task::none()
-            }
             Message::MixerVolume(target, percent) => {
                 if self.mixer_drag.as_ref() == Some(&(target.clone(), percent)) {
                     return Task::none();
@@ -4370,10 +4278,6 @@ impl Application for Ilha {
                     None => Task::none(),
                 }
             }
-            Message::VolumeReleased => {
-                self.volume_drag = None;
-                Task::none()
-            }
             Message::ClaudeChanged(stats) => {
                 let notice = self.claude_notice(&stats);
                 self.claude = Some(stats);
@@ -4476,19 +4380,20 @@ impl Application for Ilha {
             let alpha = self.anim.fade_out() * self.coverage(old);
             if alpha > 0.0 {
                 layers.push(self.content_layer(old, alpha));
+                if old.is_panel() {
+                    layers.push(self.tab_layer(old, alpha));
+                }
             }
         }
         let alpha = self.anim.fade_in() * self.coverage(self.shown);
         layers.push(self.content_layer(self.shown, alpha));
         if self.shown.is_panel() {
-            layers.push(self.nav_layer(alpha));
+            // Trocando de página, as abas ficam acesas e paradas: só a página
+            // faz o fade.
+            let tabs = if self.leaving.is_none() { 1.0 } else { alpha };
+            layers.push(self.tab_layer(self.shown, tabs));
         }
-        if self.output_menu
-            && matches!(
-                self.shown,
-                Mode::Expanded | Mode::Mixer | Mode::AudioSettings
-            )
-        {
+        if self.output_menu && matches!(self.shown, Mode::Mixer | Mode::AudioSettings) {
             layers.push(self.menu_layer(alpha));
         }
 
@@ -4556,6 +4461,8 @@ impl Application for Ilha {
         // Mascote: só anima enquanto aparece.
         let mascot_shown = match self.shown {
             Mode::Claude => self.mascot_pose().is_some(),
+            // Círculo do canto da tela inicial.
+            Mode::Expanded => self.timer.is_none() && self.claude.is_some(),
             Mode::Compact => self.badge_pose().is_some() || !self.slimes().is_empty(),
             Mode::Notification => self
                 .notifications

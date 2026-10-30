@@ -558,6 +558,11 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
 }
 
 /// Tamanho do mascote com pixels de arte de `scale` px.
+/// Recuo à esquerda que centraliza o corpo: a grade sobra só à direita.
+pub fn center_inset(scale: f32) -> f32 {
+    (COLS - BODY[0].len() as i32) as f32 * scale
+}
+
 pub fn size(scale: f32) -> (f32, f32) {
     (COLS as f32 * scale, ROWS as f32 * scale)
 }
