@@ -3,6 +3,7 @@ mod anim;
 mod app;
 mod battery;
 mod calendar;
+mod camera;
 mod claude;
 mod dots;
 mod fullscreen;

@@ -2657,6 +2657,7 @@ dependencies = [
  "chrono",
  "futures",
  "image",
+ "inotify",
  "libcosmic",
  "notify",
  "num-traits",

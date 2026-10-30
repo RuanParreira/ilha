@@ -32,11 +32,11 @@
 ## Próximas features
 
 ### Próximos passos (em ordem)
-1. [ ] **Avisos no padrão da ilha fechada** (algo à esquerda, indicador à direita, nada no meio), na largura dela (320, hoje 260) e acompanhando o hover:
+1. [x] **Avisos no padrão da ilha fechada** (algo à esquerda, indicador à direita, nada no meio), na largura dela (320, hoje 260) e acompanhando o hover:
    - volume: ícone do alto-falante + barrinha fina com o nível, mexendo enquanto ajusta;
    - bateria: ícone + porcentagem (verde carregando, vermelha fraca);
    - troca de saída de áudio: ícone do dispositivo + nome curto.
-2. [ ] **Microfone/câmera em uso**: pontinho laranja (mic) / verde (câmera) na ilha fechada, como no iPhone (ver "Sistema").
+2. [x] **Microfone/câmera em uso**: pontinho laranja (mic) / verde (câmera) na ilha fechada, como no iPhone (ver "Sistema").
 3. [ ] **Timer/pomodoro** com a contagem na ilha fechada (ver "Sistema").
 
 ### Mídia
@@ -50,7 +50,7 @@
 - [ ] Decidir convivência com o OSD de volume do COSMIC (hoje os dois aparecem)
 - [ ] Mixer com mais de 4 apps (rolagem) e acima de 100%
 - [ ] Decidir convivência com os balões do `cosmic-notifications` (hoje os dois aparecem)
-- [ ] Microfone/câmera em uso (indicador de privacidade)
+- [x] Microfone/câmera em uso (indicador de privacidade)
 - [ ] Timer / pomodoro com contagem regressiva na ilha fechada
 
 ### Claude Code

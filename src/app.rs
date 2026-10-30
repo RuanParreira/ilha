@@ -31,6 +31,7 @@ use crate::alsa;
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::calendar;
+use crate::camera;
 use crate::claude::{self, ClaudeStats, Limits, fmt_tokens};
 use crate::dots::{self, Dots};
 use crate::fullscreen;
@@ -146,11 +147,23 @@ const MAX_QUEUED_NOTIFICATIONS: usize = 5;
 /// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const LOW_BATTERY: u8 = 15;
+const BATTERY_GREEN: Color = Color::from_rgb(0.42, 0.85, 0.48);
+const BATTERY_RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
+/// Indicador de privacidade, nas cores do iPhone: microfone e câmera em uso.
+const MIC_ORANGE: Color = Color::from_rgb(1.0, 0.62, 0.04);
+const CAMERA_GREEN: Color = Color::from_rgb(0.2, 0.84, 0.29);
+const PRIVACY_DOT: f32 = 6.0;
+/// Distância dos pontinhos até a borda direita da ilha fechada.
+const PRIVACY_INSET: f32 = 12.0;
+/// Barrinha do volume na ilha fechada.
+const VOLUME_BAR_WIDTH: f32 = 72.0;
+/// Largura máxima do nome da saída no aviso (cortado com "…").
+const OUTPUT_NAME_MAX: f32 = 180.0;
 /// Com o mouse em cima, a ilha fechada cresce este tanto (largura, altura).
 /// O conteúdo (capa, ondinhas, mascote, bandeja) acompanha uma mola
 /// própria, quadro a quadro, em pixels inteiros: desliza para as bordas e a
 /// capa aumenta. Cresce metade da largura, então, com o padding, não vaza do
-/// fundo. O relógio fica parado: re-layout de texto por quadro faz tremer.
+/// fundo. Texto longo não acompanharia: re-layout por quadro faz tremer.
 const HOVER_GROW: (f32, f32) = (40.0, 6.0);
 /// Quantos pixels o fundo pode ficar abaixo do tamanho do modo (balanço da
 /// mola) sem esconder o conteúdo.
@@ -173,6 +186,10 @@ pub fn run() -> cosmic::iced::Result {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
+    /// Fechada sem nada para mostrar: só a pílula, sem relógio (minimalista,
+    /// como a do iPhone; a hora fica no cabeçalho da ilha aberta).
+    Idle,
+    /// Fechada com uma atividade (mascote do Claude, bandeja).
     Compact,
     Media,
     Event,
@@ -210,6 +227,11 @@ impl Mode {
         )
     }
 
+    /// Ilha fechada: tem a altura do painel e cresce com o mouse em cima.
+    fn is_closed(self) -> bool {
+        matches!(self, Mode::Idle | Mode::Compact | Mode::Media | Mode::Event)
+    }
+
     /// Página correspondente, para destacar o botão lateral dela.
     fn page(self) -> Option<Page> {
         match self {
@@ -224,10 +246,10 @@ impl Mode {
 
     fn size(self) -> (f32, f32) {
         match self {
-            // Fechada, tem a altura do painel (32px) e cobre o relógio dele.
-            // Fechada tem a largura do modo mídia: curta demais fica estranha.
+            // Fechada, tem a altura do painel (32px).
+            Mode::Idle => (160.0, 32.0),
             Mode::Compact | Mode::Media => (320.0, 32.0),
-            Mode::Event => (260.0, 32.0),
+            Mode::Event => (320.0, 32.0),
             Mode::Expanded => (544.0, 262.0),
             Mode::Calendar => (420.0, 308.0),
             Mode::Claude => (480.0, 316.0),
@@ -292,8 +314,11 @@ enum Event {
         percent: u8,
         muted: bool,
     },
-    /// Saída de áudio padrão mudou (ex.: fone conectado).
-    Output(String),
+    /// Saída de áudio padrão mudou (ex.: fone conectado): nome curto e ícone.
+    Output {
+        name: String,
+        icon: &'static str,
+    },
 }
 
 impl Event {
@@ -369,6 +394,10 @@ struct Ilha {
     petted: Option<Instant>,
     /// Bandeja de arquivos.
     tray: Tray,
+    /// Apps usando a câmera agora.
+    camera: Vec<String>,
+    /// Debug: indicador de privacidade fixo (`ILHA_DEBUG_PRIVACY`).
+    debug_privacy: Option<(bool, bool)>,
     /// Um arrasto de arquivos está sobre a ilha.
     drag_over: bool,
     /// A ilha abriu sozinha por um arrasto (fecha quando ele sai, ou quando
@@ -472,6 +501,7 @@ pub enum Message {
     NotificationExpired(u64),
     Fullscreen(fullscreen::Windows),
     VolumeChanged(Volume),
+    CameraChanged(Vec<String>),
     EventExpired(u64),
     MediaLingerExpired(u64),
     Noop,
@@ -484,9 +514,17 @@ impl Ilha {
             Mode::Event
         } else if self.media.as_ref().is_some_and(|m| m.playing) || self.linger.is_some() {
             Mode::Media
-        } else {
+        } else if self.has_activity() {
             Mode::Compact
+        } else {
+            Mode::Idle
         }
+    }
+
+    /// Algo para a ilha fechada mostrar fora mídia e avisos: mascote do
+    /// Claude ou arquivos na bandeja.
+    fn has_activity(&self) -> bool {
+        self.badge_pose().is_some() || !self.slimes().is_empty() || !self.tray.items.is_empty()
     }
 
     fn mode(&self) -> Mode {
@@ -563,9 +601,9 @@ impl Ilha {
         set_input_zone(self.surface, Some(zone))
     }
 
-    /// O mouse está sobre a ilha fechada (relógio, mascote ou mídia).
+    /// O mouse está sobre a ilha fechada (vazia, mascote, mídia ou aviso).
     fn hover_grown(&self, mode: Mode) -> bool {
-        self.hovered && matches!(mode, Mode::Compact | Mode::Media)
+        self.hovered && mode.is_closed()
     }
 
     /// Tamanho para onde a ilha anima: o do modo, maior com o mouse sobre ela
@@ -582,9 +620,9 @@ impl Ilha {
     /// Tamanho em que o conteúdo é montado (ver `HOVER_GROW`).
     fn content_size(&self, mode: Mode) -> (f32, f32) {
         let (w, h) = mode.size();
-        // Só o relógio fica parado (texto longo; re-layout por quadro treme).
-        // A contagem da bandeja é um número curto, sem reticências.
-        let follows = mode == Mode::Media
+        // A contagem da bandeja é um número curto, sem reticências; vazia,
+        // não há o que acompanhar.
+        let follows = matches!(mode, Mode::Media | Mode::Event)
             || (mode == Mode::Compact
                 && (self.badge_pose().is_some()
                     || !self.slimes().is_empty()
@@ -600,8 +638,8 @@ impl Ilha {
     }
 
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
-    /// MPRIS): segura o modo mídia por `MEDIA_LINGER` antes de voltar ao
-    /// relógio, para a ilha não piscar.
+    /// MPRIS): segura o modo mídia por `MEDIA_LINGER` antes de voltar à
+    /// ilha vazia, para ela não piscar.
     fn on_media(&mut self, media: Option<Media>) -> Task<Message> {
         self.latest_media = media.clone();
         let playing = media.as_ref().is_some_and(|m| m.playing);
@@ -810,6 +848,7 @@ impl Ilha {
             },
             Mode::Media => self.view_media(alpha),
             Mode::Compact => self.view_compact(alpha),
+            Mode::Idle => widget::Space::new().into(),
             Mode::Notification => match self.notifications.front() {
                 Some(n) => self.view_notification(n, alpha),
                 None => self.view_compact(alpha),
@@ -919,7 +958,7 @@ impl Ilha {
 
     fn view_compact(&self, alpha: f32) -> Element<'_, Message> {
         // Com o mascote na tela vira uma atividade ao vivo: ele à esquerda,
-        // pontinhos à direita, nada no meio (sem relógio).
+        // pontinhos à direita, nada no meio.
         let slimes = self.slimes();
         let poses: Vec<Pose> = if slimes.is_empty() {
             self.badge_pose().into_iter().collect()
@@ -976,7 +1015,7 @@ impl Ilha {
             .align_y(Alignment::Center)
             .into();
         }
-        text::body(format!("{}  {}", date_pt_br(&self.now), self.clock())).into()
+        widget::Space::new().into()
     }
 
     /// Pose do mascote; `None` sem logs do Claude Code.
@@ -1473,7 +1512,7 @@ impl Ilha {
         widget::row::with_children(vec![
             art,
             widget::Space::new().width(Length::Fill).into(),
-            // Ondinhas na cor da capa no lugar do relógio.
+            // Ondinhas na cor da capa à direita.
             canvas(Wave {
                 t: self.wave_t,
                 playing: media.playing,
@@ -1491,43 +1530,52 @@ impl Ilha {
         .into()
     }
 
-    fn view_event(&self, event: &Event, alpha: f32) -> Element<'_, Message> {
-        let (icon_name, label) = match event {
-            Event::Volume { percent, muted } => return self.view_volume(*percent, *muted, alpha),
-            Event::Output(name) => ("audio-speakers-symbolic", name.clone()),
+    /// No padrão da ilha fechada: o que é à esquerda, o indicador à direita,
+    /// nada no meio.
+    fn view_event<'a>(&self, event: &'a Event, alpha: f32) -> Element<'a, Message> {
+        let tint = |c: Color| Color { a: alpha, ..c };
+        let white = tint(Color::WHITE);
+        let (icon_name, indicator): (&str, Element<'a, Message>) = match event {
+            Event::Volume { percent, muted } => {
+                let frac = if *muted {
+                    0.0
+                } else {
+                    f32::from((*percent).min(100)) / 100.0
+                };
+                (
+                    volume_icon(*percent, *muted),
+                    container(bar(frac, alpha, 4))
+                        .width(Length::Fixed(VOLUME_BAR_WIDTH))
+                        .into(),
+                )
+            }
+            Event::Output { name, icon } => (
+                icon,
+                container(text::body(name.as_str()).ellipsize(ONE_LINE))
+                    .max_width(OUTPUT_NAME_MAX)
+                    .into(),
+            ),
             Event::Charging(p) => (
                 "battery-good-charging-symbolic",
-                format!("Carregando · {p}%"),
+                percent_text(*p, tint(BATTERY_GREEN)),
             ),
-            Event::Unplugged(p) => ("battery-good-symbolic", format!("Na bateria · {p}%")),
-            Event::Full => ("battery-full-charged-symbolic", "Bateria cheia".to_owned()),
-            Event::Low(p) => ("battery-caution-symbolic", format!("Bateria fraca · {p}%")),
+            Event::Unplugged(p) => ("battery-good-symbolic", percent_text(*p, white)),
+            Event::Full => (
+                "battery-full-charged-symbolic",
+                percent_text(100, tint(BATTERY_GREEN)),
+            ),
+            Event::Low(p) => (
+                "battery-caution-symbolic",
+                percent_text(*p, tint(BATTERY_RED)),
+            ),
         };
         widget::row::with_children(vec![
             faded_icon(icon_name, 16, alpha).into(),
-            text::body(label).ellipsize(ONE_LINE).into(),
+            widget::Space::new().width(Length::Fill).into(),
+            indicator,
         ])
         .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn view_volume(&self, percent: u8, muted: bool, alpha: f32) -> Element<'_, Message> {
-        let icon_name = volume_icon(percent, muted);
-        let frac = if muted {
-            0.0
-        } else {
-            f32::from(percent.min(100)) / 100.0
-        };
-        widget::row::with_children(vec![
-            faded_icon(icon_name, 16, alpha).into(),
-            bar(frac, alpha, 4),
-            text::caption(format!("{percent}%"))
-                .width(Length::Fixed(32.0))
-                .align_x(Alignment::End)
-                .into(),
-        ])
-        .spacing(10)
+        .width(Length::Fill)
         .align_y(Alignment::Center)
         .into()
     }
@@ -1554,8 +1602,12 @@ impl Ilha {
             // Primeiro valor é só o estado inicial.
             return Task::none();
         };
-        if new.sink != old.sink {
-            self.show_event(Event::Output(new.description))
+        if new.sink != old.sink || new.port != old.port {
+            let port = new.port.as_deref();
+            self.show_event(Event::Output {
+                name: volume::short_name(&new.sink, &new.description, port),
+                icon: volume::output_icon(&new.sink, &new.description, port),
+            })
         } else if self.open {
             // Ilha aberta (slider do player/mixer): ela já mostra o volume.
             Task::none()
@@ -1581,6 +1633,15 @@ impl Ilha {
         .spacing(10)
         .align_y(Alignment::Center);
 
+        // Aberta, diz quem está usando o microfone/câmera.
+        let (mic, cam) = self.privacy();
+        for (apps, color) in [(mic, MIC_ORANGE), (cam, CAMERA_GREEN)] {
+            if !apps.is_empty() {
+                header = header.push(privacy_dot(color, alpha));
+                header = header.push(text::caption(apps.join(", ")).ellipsize(ONE_LINE));
+            }
+        }
+
         if let Some(b) = self.battery {
             let icon_name = if b.charging {
                 "battery-good-charging-symbolic"
@@ -1591,6 +1652,37 @@ impl Ilha {
             header = header.push(text::caption(format!("{}%", b.percent)));
         }
         header.into()
+    }
+
+    /// Apps gravando do microfone e usando a câmera.
+    fn privacy(&self) -> (Vec<&str>, Vec<&str>) {
+        if let Some((mic, cam)) = self.debug_privacy {
+            return (
+                if mic { vec!["Discord"] } else { vec![] },
+                if cam { vec!["cheese"] } else { vec![] },
+            );
+        }
+        let mic = self
+            .volume
+            .iter()
+            .flat_map(|v| v.recording.iter().map(String::as_str))
+            .collect();
+        (mic, self.camera.iter().map(String::as_str).collect())
+    }
+
+    /// Pontinhos do indicador de privacidade (laranja: microfone; verde:
+    /// câmera), um embaixo do outro.
+    fn privacy_dots(&self, alpha: f32) -> Option<Element<'_, Message>> {
+        let (mic, cam) = self.privacy();
+        let dots: Vec<Element<'_, Message>> = [
+            (!mic.is_empty(), MIC_ORANGE),
+            (!cam.is_empty(), CAMERA_GREEN),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, color)| privacy_dot(color, alpha))
+        .collect();
+        (!dots.is_empty()).then(|| widget::column::with_children(dots).spacing(3).into())
     }
 
     /// Bandeja: arquivos soltos na ilha, para arrastar dela para outro lugar,
@@ -2324,10 +2416,23 @@ impl Ilha {
             a: alpha,
             ..Color::WHITE
         };
+        // Fechada, os pontinhos de privacidade ficam na direita, um pouco
+        // para dentro da curva da borda; o conteúdo abre espaço dos dois
+        // lados (simétrico, o conteúdo continua centralizado).
+        let dots = if mode.is_closed() {
+            self.privacy_dots(alpha)
+        } else {
+            None
+        };
+        let side = if dots.is_some() {
+            PRIVACY_INSET + PRIVACY_DOT + 8.0
+        } else {
+            16.0
+        };
         let content = container(self.view_content(mode, alpha))
             .width(Length::Fixed(mw))
             .height(Length::Fixed(mh))
-            .padding([0, 16])
+            .padding([0.0, side])
             .align_x(Alignment::Center)
             .align_y(Alignment::Center)
             .class(cosmic::theme::Container::custom(move |_| {
@@ -2337,6 +2442,20 @@ impl Ilha {
                     ..Default::default()
                 }
             }));
+        let content: Element<'_, Message> = match dots {
+            Some(dots) => Stack::with_children(vec![
+                content.into(),
+                container(dots)
+                    .width(Length::Fixed(mw))
+                    .height(Length::Fixed(mh))
+                    .padding([0.0, PRIVACY_INSET])
+                    .align_x(Alignment::End)
+                    .align_y(Alignment::Center)
+                    .into(),
+            ])
+            .into(),
+            _ => content.into(),
+        };
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2547,6 +2666,30 @@ fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
 }
 
 /// Barra branca de espessura `girth`, com opacidade `alpha`.
+fn privacy_dot(color: Color, alpha: f32) -> Element<'static, Message> {
+    container(widget::Space::new())
+        .width(Length::Fixed(PRIVACY_DOT))
+        .height(Length::Fixed(PRIVACY_DOT))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Color { a: alpha, ..color }.into()),
+                border: Border {
+                    radius: (PRIVACY_DOT / 2.0).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Porcentagem da bateria no aviso, na cor do estado.
+fn percent_text(percent: u8, color: Color) -> Element<'static, Message> {
+    text::body(format!("{percent}%"))
+        .class(cosmic::theme::Text::Color(color))
+        .into()
+}
+
 fn bar(frac: f32, alpha: f32, girth: u16) -> Element<'static, Message> {
     tinted_bar(frac, Color::from_rgba(1.0, 1.0, 1.0, alpha), alpha, girth)
 }
@@ -3539,7 +3682,28 @@ impl Application for Ilha {
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
             position: None,
             art: None,
-            event: None,
+            // Debug: `ILHA_DEBUG_EVENT=volume|mute|output|charging|unplugged|full|low`
+            // fixa esse aviso (sem expirar).
+            event: match std::env::var("ILHA_DEBUG_EVENT").as_deref() {
+                Ok("volume") => Some(Event::Volume {
+                    percent: 65,
+                    muted: false,
+                }),
+                Ok("mute") => Some(Event::Volume {
+                    percent: 65,
+                    muted: true,
+                }),
+                Ok("output") => Some(Event::Output {
+                    name: "Fuxi-H3".to_owned(),
+                    icon: "audio-headphones-symbolic",
+                }),
+                Ok("charging") => Some(Event::Charging(72)),
+                Ok("unplugged") => Some(Event::Unplugged(72)),
+                Ok("full") => Some(Event::Full),
+                Ok("low") => Some(Event::Low(12)),
+                _ => None,
+            }
+            .map(|e| (e, 0)),
             event_seq: 0,
             // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|mixer|tray` abre já nessa página.
             page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
@@ -3559,6 +3723,14 @@ impl Application for Ilha {
             mascot_t: 0.0,
             petted: None,
             tray: Tray::load(),
+            camera: Vec::new(),
+            // Debug: `ILHA_DEBUG_PRIVACY=mic|camera|both` acende os pontinhos.
+            debug_privacy: match std::env::var("ILHA_DEBUG_PRIVACY").as_deref() {
+                Ok("mic") => Some((true, false)),
+                Ok("camera") => Some((false, true)),
+                Ok("both") => Some((true, true)),
+                _ => None,
+            },
             drag_over: false,
             drag_opened: false,
             drag_seq: 0,
@@ -3588,9 +3760,9 @@ impl Application for Ilha {
             hovered: false,
             // Debug: abre já expandida, para validar o layout por screenshot.
             open: std::env::var_os("ILHA_DEBUG_EXPANDED").is_some(),
-            shown: Mode::Compact,
+            shown: Mode::Idle,
             leaving: None,
-            anim: IslandAnim::new(Mode::Compact.size()),
+            anim: IslandAnim::new(Mode::Idle.size()),
         };
 
         let task = get_layer_surface(SctkLayerSurfaceSettings {
@@ -3607,7 +3779,7 @@ impl Application for Ilha {
             margin: IcedMargin::default(),
             size: Some((Some(SURFACE_W), Some(SURFACE_H))),
             // Só a ilha recebe o mouse; o resto da superfície deixa passar.
-            input_zone: Some(vec![island_rect(Mode::Compact.size())]),
+            input_zone: Some(vec![island_rect(Mode::Idle.size())]),
             // Ignora a zona exclusiva do painel para poder ficar sobre ele.
             exclusive_zone: -1,
             output: IcedOutput::Active,
@@ -3648,7 +3820,7 @@ impl Application for Ilha {
                 self.anim.set_hover(self.hover_grown(self.shown));
                 // A região do mouse acompanha a ilha crescida: senão passar
                 // pela borda nova contaria como sair.
-                if matches!(self.shown, Mode::Compact | Mode::Media) {
+                if self.shown.is_closed() {
                     set_input_zone(
                         self.surface,
                         Some(vec![island_rect(self.target_size(self.shown))]),
@@ -3663,10 +3835,10 @@ impl Application for Ilha {
                 }
                 self.open = true;
                 // Abre no que a ilha fechada mostrava: mídia → player,
-                // mascote → Claude, bandeja → bandeja, relógio → calendário.
+                // mascote → Claude, bandeja → bandeja, vazia → calendário.
                 if self.shown == Mode::Media {
                     self.page = Page::Player;
-                } else if self.shown == Mode::Compact {
+                } else if matches!(self.shown, Mode::Compact | Mode::Idle) {
                     self.page = if self.badge_pose().is_some() || !self.slimes().is_empty() {
                         Page::Claude
                     } else if !self.tray.items.is_empty() {
@@ -4074,6 +4246,10 @@ impl Application for Ilha {
                 }
             }
             Message::VolumeChanged(v) => self.on_volume(v),
+            Message::CameraChanged(apps) => {
+                self.camera = apps;
+                Task::none()
+            }
             Message::EventExpired(seq) => {
                 if self.event.as_ref().is_some_and(|(_, s)| *s == seq) {
                     self.event = None;
@@ -4155,6 +4331,7 @@ impl Application for Ilha {
             Subscription::run(media::watch).map(Message::MediaChanged),
             Subscription::run(battery::watch).map(Message::BatteryChanged),
             Subscription::run(volume::watch).map(Message::VolumeChanged),
+            Subscription::run(camera::watch).map(Message::CameraChanged),
             Subscription::run(fullscreen::watch).map(Message::Fullscreen),
             Subscription::run(notifications::watch).map(Message::NotificationReceived),
             Subscription::run(claude::watch).map(Message::ClaudeChanged),

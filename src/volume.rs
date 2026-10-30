@@ -21,6 +21,9 @@ pub struct Volume {
     /// Nome interno da saída; muda quando a saída padrão muda.
     pub sink: String,
     pub description: String,
+    /// Porta ativa da saída (`analog-output-headphones`...): fone no P2 do
+    /// notebook troca a porta, não a saída.
+    pub port: Option<String>,
     pub percent: u8,
     pub muted: bool,
     /// Todas as saídas disponíveis, para escolher outra.
@@ -33,6 +36,9 @@ pub struct Volume {
     pub inputs: Vec<Output>,
     /// Microfone padrão: nome, volume (%) e mudo.
     pub mic: Option<Mic>,
+    /// Apps gravando agora (qualquer microfone), para o indicador de
+    /// privacidade.
+    pub recording: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,11 +108,13 @@ async fn follow(tx: &mut Sender<Volume>, last: &mut Option<Volume>) -> std::io::
 
     while let Some(line) = lines.next_line().await? {
         // Volume/mute da saída: evento de sink; troca da saída padrão: de
-        // server; apps abrindo/fechando som ou mudando volume: de sink-input.
+        // server; apps abrindo/fechando som ou mudando volume: de sink-input;
+        // apps gravando: de source-output.
         if !(line.contains("on sink #")
             || line.contains("on server")
             || line.contains("on sink-input #")
-            || line.contains("on source #"))
+            || line.contains("on source #")
+            || line.contains("on source-output #"))
         {
             continue;
         }
@@ -165,6 +173,20 @@ async fn read() -> Option<Volume> {
     let (inputs, mic) = parse_sources(&String::from_utf8_lossy(&sources.stdout), &default_source);
     volume.inputs = inputs;
     volume.mic = mic;
+    let recording = pactl()
+        .args(["list", "source-outputs"])
+        .output()
+        .await
+        .ok()?;
+    let short = pactl()
+        .args(["list", "short", "sources"])
+        .output()
+        .await
+        .ok()?;
+    volume.recording = parse_recording(
+        &String::from_utf8_lossy(&recording.stdout),
+        &String::from_utf8_lossy(&short.stdout),
+    );
     Some(volume)
 }
 
@@ -197,12 +219,14 @@ fn parse_sink(listing: &str, name: &str) -> Option<Volume> {
     Some(Volume {
         sink: name.to_owned(),
         description: get("Description:").unwrap_or(name).to_owned(),
+        port: get("Active Port:").map(str::to_owned),
         percent: percent.min(u32::from(u8::MAX)) as u8,
         muted: get("Mute:") == Some("yes"),
         outputs,
         apps: Vec::new(),
         inputs: Vec::new(),
         mic: None,
+        recording: Vec::new(),
         alsa_card: block.lines().find_map(|l| {
             let (k, v) = l.trim().split_once(" = ")?;
             (k == "alsa.card").then(|| v.trim_matches('"').parse().ok())?
@@ -271,6 +295,111 @@ fn field<'a>(block: &'a str, key: &str) -> Option<&'a str> {
     block
         .lines()
         .find_map(|l| l.trim().strip_prefix(key).map(str::trim))
+}
+
+/// Apps gravando, de `pactl list source-outputs` (com `pactl list short
+/// sources` para saber de qual fonte). Ficam de fora quem lê o monitor de uma
+/// saída (gravar o som do sistema não é o microfone), fluxos pausados e os
+/// medidores de nível (pavucontrol, configurações de som).
+fn parse_recording(listing: &str, sources: &str) -> Vec<String> {
+    let monitors: Vec<&str> = sources
+        .lines()
+        .filter_map(|l| {
+            let mut cols = l.split('\t');
+            let index = cols.next()?;
+            cols.next()?.ends_with(".monitor").then_some(index)
+        })
+        .collect();
+    let mut apps: Vec<String> = listing
+        .split("\nSource Output #")
+        .filter_map(|block| {
+            let source = field(block, "Source:")?;
+            let prop = |key: &str| {
+                block.lines().find_map(|l| {
+                    let (k, v) = l.trim().split_once(" = ")?;
+                    (k == key).then(|| v.trim_matches('"'))
+                })
+            };
+            if monitors.contains(&source)
+                || field(block, "Corked:") == Some("yes")
+                || prop("media.name").is_some_and(|m| m.contains("Peak detect"))
+            {
+                return None;
+            }
+            prop("application.name")
+                .or_else(|| prop("application.process.binary"))
+                .map(str::to_owned)
+        })
+        .collect();
+    apps.sort();
+    apps.dedup();
+    apps
+}
+
+/// Ícone da saída para o aviso de troca: fone, monitor ou alto-falante.
+/// Bluetooth e USB contam como fone (headsets, DACs de fone).
+pub fn output_icon(sink: &str, description: &str, port: Option<&str>) -> &'static str {
+    let sink = sink.to_lowercase();
+    let desc = description.to_lowercase();
+    let port = port.unwrap_or_default().to_lowercase();
+    if port.contains("headphone")
+        || port.contains("headset")
+        || sink.contains("bluez")
+        || sink.contains("usb")
+        || ["fone", "headphone", "headset", "buds"]
+            .iter()
+            .any(|w| desc.contains(w))
+    {
+        "audio-headphones-symbolic"
+    } else if sink.contains("hdmi") || port.contains("hdmi") || desc.contains("displayport") {
+        "video-display-symbolic"
+    } else {
+        "audio-speakers-symbolic"
+    }
+}
+
+/// Nome curto da saída para a ilha fechada: sem o perfil ("Estéreo
+/// analógico") nem o nome do chip ("HD Audio Controller").
+pub fn short_name(sink: &str, description: &str, port: Option<&str>) -> String {
+    let port = port.unwrap_or_default();
+    if port.contains("headphones") {
+        return "Fone de ouvido".to_owned();
+    }
+    if port.contains("speaker") {
+        return "Alto-falantes".to_owned();
+    }
+    if sink.contains("iec958") {
+        return "Saída digital".to_owned();
+    }
+    // "… Digital Stereo (HDMI 2)": o que importa é o que está entre parênteses.
+    if let Some((_, inner)) = description.rsplit_once('(')
+        && let Some(inner) = inner.strip_suffix(')')
+        && (inner.contains("HDMI") || inner.contains("DP"))
+    {
+        return inner.to_owned();
+    }
+    let mut name = description
+        .split_once('(')
+        .map_or(description, |(head, _)| head)
+        .to_owned();
+    for noise in [
+        "Estéreo analógico",
+        "Estéreo digital",
+        "Analog Stereo",
+        "Digital Stereo",
+        "Mono analógico",
+        "Analog Mono",
+        "HD Audio Controller",
+        "Audio Controller",
+    ] {
+        name = name.replace(noise, "");
+    }
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        description.to_owned()
+    } else {
+        name
+    }
 }
 
 /// Troca a saída padrão. Como em `set`, o resultado volta pelo `watch`.
@@ -442,6 +571,49 @@ mod tests {
         let names: Vec<_> = v.outputs.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["hdmi", "usb"]);
         assert!(parse_sink(LISTING, "nope").is_none());
+    }
+
+    #[test]
+    fn lists_apps_recording_the_microphone() {
+        let sources = "50\talsa_output.usb.analog-stereo.monitor\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED\n51\talsa_input.usb.mono\tPipeWire\ts16le 1ch 48000Hz\tRUNNING\n";
+        let outputs = "Source Output #1\n\tSource: 51\n\tCorked: no\n\tProperties:\n\t\tmedia.name = \"RecordStream\"\n\t\tapplication.name = \"Discord\"\n\nSource Output #2\n\tSource: 50\n\tCorked: no\n\tProperties:\n\t\tapplication.name = \"OBS\"\n\nSource Output #3\n\tSource: 51\n\tCorked: no\n\tProperties:\n\t\tmedia.name = \"Peak detect\"\n\t\tapplication.name = \"pavucontrol\"\n\nSource Output #4\n\tSource: 51\n\tCorked: yes\n\tProperties:\n\t\tapplication.name = \"Zoom\"\n\nSource Output #5\n\tSource: 51\n\tCorked: no\n\tProperties:\n\t\tapplication.process.binary = \"arecord\"\n";
+        assert_eq!(parse_recording(outputs, sources), ["Discord", "arecord"]);
+        assert!(parse_recording("", sources).is_empty());
+    }
+
+    #[test]
+    fn shortens_output_names() {
+        let usb = "alsa_output.usb-XiiSound_Technology_Corporation_Fuxi-H3-00.analog-stereo";
+        assert_eq!(
+            short_name(usb, "Fuxi-H3  Estéreo analógico", None),
+            "Fuxi-H3"
+        );
+        assert_eq!(
+            output_icon(usb, "Fuxi-H3", None),
+            "audio-headphones-symbolic"
+        );
+        let hdmi = "alsa_output.pci-0000_09_00.1.hdmi-stereo-extra1";
+        let desc = "Navi 21/23 HDMI/DP Audio Controller Digital Stereo (HDMI 2)";
+        assert_eq!(short_name(hdmi, desc, Some("hdmi-output-1")), "HDMI 2");
+        assert_eq!(output_icon(hdmi, desc, None), "video-display-symbolic");
+        let spdif = "alsa_output.pci-0000_0b_00.4.iec958-stereo";
+        assert_eq!(
+            short_name(spdif, "Starship/Matisse (IEC958)", None),
+            "Saída digital"
+        );
+        let jack = Some("analog-output-headphones");
+        assert_eq!(
+            short_name("pci", "Áudio interno Estéreo analógico", jack),
+            "Fone de ouvido"
+        );
+        assert_eq!(
+            short_name("pci", "Áudio interno Estéreo analógico", None),
+            "Áudio interno"
+        );
+        assert_eq!(
+            output_icon("pci", "Áudio interno", None),
+            "audio-speakers-symbolic"
+        );
     }
 
     #[test]

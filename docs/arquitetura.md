@@ -16,11 +16,12 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 
 | Arquivo | Papel |
 |---|---|
-| `src/app.rs` | `Application` (estado, `update`, `view_window`, subscriptions), modos, avisos, relógio |
+| `src/app.rs` | `Application` (estado, `update`, `view_window`, subscriptions), modos, avisos |
 | `src/anim.rs` | `Spring` (mola semi-implícita, subpassos de 1/240 s) e `IslandAnim` (largura, altura, fade) |
 | `src/shape.rs` | `canvas::Program` que desenha a silhueta: topo reto, "orelhas" côncavas, cantos de baixo arredondados |
 | `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
+| `src/camera.rs` | Câmera em uso: inotify em `/dev/video*` (abrir/fechar) + `/proc/*/fd` para saber quem |
 | `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? Qual `app_id` está focado (avisos do Claude só fora do terminal)? Também foca o terminal de uma sessão (`focus`: canal calloop + `zcosmic_toplevel_manager.activate`, casando o título da janela com o `aiTitle` da sessão). |
 | `src/calendar.rs` | Grade do mês (6 semanas, domingo primeiro) e nomes em pt-BR; tem testes |
 | `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo; limites do plano via `claude -p --no-session-persistence /usage`; tem testes |
@@ -31,7 +32,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/wave.rs` | Ondinhas do modo mídia (canvas, 6 barras finas de 2 px animadas por senoides; não seguem o som) |
 | `src/tray.rs` | Bandeja de arquivos: lista persistida em `~/.cache/ilha/bandeja`, `text/uri-list` (ler/escrever, percent-encoding), ícone por extensão, contorno tracejado da área de soltar |
 | `src/dots.rs` | Três pontinhos da ilha fechada com o mascote (canvas; acendem em sequência enquanto o Claude trabalha) |
-| `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks` |
+| `src/volume.rs` | Volume/mute/saída padrão via `pactl subscribe` + `pactl list sinks`; apps gravando (`source-outputs`) |
 | `data/ilha.service` | Serviço systemd de usuário (`WantedBy=cosmic-session.target`, `Restart=on-failure`) |
 
 ## Modos
@@ -40,9 +41,10 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 
 | Modo | Quando | Tamanho |
 |---|---|---|
-| `Compact` | padrão (relógio, ou o mascote como atividade ao vivo) | 320×32 (altura do painel; mesma largura do modo mídia) |
+| `Idle` | padrão: pílula vazia, sem relógio (a hora fica no cabeçalho da ilha aberta; o relógio do painel fica na direita) | 160×32 (altura do painel) |
+| `Compact` | atividade ao vivo: mascote do Claude ou arquivos na bandeja | 320×32 (mesma largura do modo mídia) |
 | `Media` | (capa à esquerda, ondinhas na cor da capa à direita, nada no meio; o título fica para a ilha aberta) algum player com status `Playing`, ou até `MEDIA_LINGER` (4 s) depois de parar — evita piscar em seek/troca de faixa | 320×32 |
-| `Event` | aviso transitório: bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 260×32 |
+| `Event` | aviso transitório no padrão da ilha fechada (ícone à esquerda, indicador à direita): bateria e saída de áudio (`EVENT_DURATION`, 3 s), volume (`VOLUME_EVENT_DURATION`, 1,5 s; cada mudança reinicia o prazo) | 320×32 |
 | `Expanded` | ilha aberta (clique), com mídia, página player (medidas do Vorssaint, ver `view_expanded`) | 544×262 |
 | `Calendar` | ilha aberta sem mídia, ou página calendário (botão no cabeçalho) | 420×308 |
 | `Claude` | página de consumo do Claude Code (botão no cabeçalho) | 420×216 |
@@ -82,7 +84,7 @@ Cada conteúdo é montado no tamanho **final** do seu modo (`content_layer`), ce
 Duas molas (`Motion` em `anim.rs`):
 
 - `SNAPPY` (rigidez 320, amortecimento 28, razão ≈ 0,78, leve overshoot): abrir/fechar com o mouse (`Expanded`) e notificações.
-- `SOFT` (110 / 21, criticamente amortecida, sem overshoot): trocas sozinhas (relógio ↔ mídia ↔ aviso ↔ escondida).
+- `SOFT` (110 / 21, criticamente amortecida, sem overshoot): trocas sozinhas (vazia ↔ mídia ↔ aviso ↔ escondida).
 
 `SURFACE_W/H` têm folga para o overshoot e para as orelhas (`EAR` = 10 px de cada lado). Ajustes finos: `Motion::*`, `FADE_IN_SECS`, `FADE_OUT_SECS` em `anim.rs`; `EAR`, `CORNER` em `shape.rs`.
 
