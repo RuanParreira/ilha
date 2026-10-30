@@ -46,10 +46,10 @@
 - [ ] Ondinhas seguindo o som de verdade (exige capturar o áudio do monitor da saída)
 
 ### Sistema
-- [ ] Brilho como aviso transitório
-- [ ] Decidir convivência com o OSD de volume do COSMIC (hoje os dois aparecem)
+- [ ] ~~Brilho como aviso transitório~~ (descartado: o OSD do COSMIC já mostra)
+- [x] Convivência com o OSD de volume do COSMIC: o `cosmic-osd` não tem opção para desligar (e cuida do polkit e dos diálogos de sair), então a ilha não mostra aviso de volume
 - [ ] Mixer com mais de 4 apps (rolagem) e acima de 100%
-- [ ] Decidir convivência com os balões do `cosmic-notifications` (hoje os dois aparecem)
+- [x] Convivência com os balões do `cosmic-notifications`: desligados com `max_notifications` = `0`; só a ilha mostra
 - [x] Microfone/câmera em uso (indicador de privacidade)
 - [x] Timer / pomodoro com contagem regressiva na ilha fechada
 
@@ -89,4 +89,4 @@ Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando ap
 ### Publicação (se um dia)
 - [ ] Escolher licença
 - [ ] Empacotamento (`.deb` / Flatpak) e `justfile` no padrão dos apps COSMIC
-- [ ] Mais testes para a lógica pura (`Spring`, `on_battery`, `date_pt_br`, `strip_markup`)
+- [ ] Mais testes para a lógica pura (`Spring`, `on_battery`, `strip_markup`)

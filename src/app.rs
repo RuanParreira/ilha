@@ -140,7 +140,6 @@ const OUTPUT_CHIP_MAX: f32 = 220.0;
 const ART_PIXELS: u32 = 296;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
-const VOLUME_EVENT_DURATION: Duration = Duration::from_millis(1500);
 const NOTIFICATION_DURATION: Duration = Duration::from_secs(4);
 /// Com o mouse sobre a notificação, confere de novo depois deste tempo.
 const NOTIFICATION_HOVER_RECHECK: Duration = Duration::from_millis(1500);
@@ -167,8 +166,6 @@ const TIMER_PRESETS: [(&str, u64); 4] = [
 ];
 /// Distância dos pontinhos até a borda direita da ilha fechada.
 const PRIVACY_INSET: f32 = 12.0;
-/// Barrinha do volume na ilha fechada.
-const VOLUME_BAR_WIDTH: f32 = 72.0;
 /// Largura máxima do nome da saída no aviso (cortado com "…").
 const OUTPUT_NAME_MAX: f32 = 180.0;
 /// Com o mouse em cima, a ilha fechada cresce este tanto (largura, altura).
@@ -335,10 +332,6 @@ enum Event {
     Unplugged(u8),
     Full,
     Low(u8),
-    Volume {
-        percent: u8,
-        muted: bool,
-    },
     /// Timer acabou (texto: "Tempo esgotado", "Hora da pausa"...).
     TimerDone(&'static str),
     /// Saída de áudio padrão mudou (ex.: fone conectado): nome curto e ícone.
@@ -346,16 +339,6 @@ enum Event {
         name: String,
         icon: &'static str,
     },
-}
-
-impl Event {
-    fn duration(&self) -> Duration {
-        match self {
-            // Curto: some logo depois que a pessoa para de mexer no volume.
-            Event::Volume { .. } => VOLUME_EVENT_DURATION,
-            _ => EVENT_DURATION,
-        }
-    }
 }
 
 struct Ilha {
@@ -838,10 +821,9 @@ impl Ilha {
     fn show_event(&mut self, event: Event) -> Task<Message> {
         self.event_seq += 1;
         let seq = self.event_seq;
-        let duration = event.duration();
         self.event = Some((event, seq));
         cosmic::task::future(async move {
-            tokio::time::sleep(duration).await;
+            tokio::time::sleep(EVENT_DURATION).await;
             Message::EventExpired(seq)
         })
     }
@@ -1725,19 +1707,6 @@ impl Ilha {
         let tint = |c: Color| Color { a: alpha, ..c };
         let white = tint(Color::WHITE);
         let (icon_name, indicator): (&str, Element<'a, Message>) = match event {
-            Event::Volume { percent, muted } => {
-                let frac = if *muted {
-                    0.0
-                } else {
-                    f32::from((*percent).min(100)) / 100.0
-                };
-                (
-                    volume_icon(*percent, *muted),
-                    container(bar(frac, alpha, 4))
-                        .width(Length::Fixed(VOLUME_BAR_WIDTH))
-                        .into(),
-                )
-            }
             Event::TimerDone(label) => ("alarm-symbolic", text::body(*label).into()),
             Event::Output { name, icon } => (
                 icon,
@@ -1798,15 +1767,9 @@ impl Ilha {
                 name: volume::short_name(&new.sink, &new.description, port),
                 icon: volume::output_icon(&new.sink, &new.description, port),
             })
-        } else if self.open {
-            // Ilha aberta (slider do player/mixer): ela já mostra o volume.
-            Task::none()
-        } else if new.percent != old.percent || new.muted != old.muted {
-            self.show_event(Event::Volume {
-                percent: new.percent,
-                muted: new.muted,
-            })
         } else {
+            // Mudança de volume não vira aviso: o OSD do COSMIC já mostra
+            // (e não dá para desligar), os dois juntos poluíam a tela.
             Task::none()
         }
     }
@@ -3818,17 +3781,9 @@ impl Application for Ilha {
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
             position: None,
             art: None,
-            // Debug: `ILHA_DEBUG_EVENT=volume|mute|output|charging|unplugged|full|low`
+            // Debug: `ILHA_DEBUG_EVENT=output|charging|unplugged|full|low`
             // fixa esse aviso (sem expirar).
             event: match std::env::var("ILHA_DEBUG_EVENT").as_deref() {
-                Ok("volume") => Some(Event::Volume {
-                    percent: 65,
-                    muted: false,
-                }),
-                Ok("mute") => Some(Event::Volume {
-                    percent: 65,
-                    muted: true,
-                }),
                 Ok("output") => Some(Event::Output {
                     name: "Fuxi-H3".to_owned(),
                     icon: "audio-headphones-symbolic",
