@@ -12,6 +12,7 @@ mod media;
 mod meter;
 mod notifications;
 mod shape;
+mod timer;
 mod tray;
 mod volume;
 mod wave;

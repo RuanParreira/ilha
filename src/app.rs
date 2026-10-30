@@ -40,6 +40,7 @@ use crate::media::{self, Command, Media};
 use crate::meter::{self, Meter};
 use crate::notifications::{self, Notification};
 use crate::shape::IslandShape;
+use crate::timer::{self, Ring};
 use crate::tray::{self, DragFiles, DropZone, Tray};
 use crate::volume::{self, AppStream, AppVolume, Volume};
 use crate::wave::{self, Wave};
@@ -129,10 +130,10 @@ const SETTINGS_ROW: f32 = 32.0;
 const SETTINGS_ICON_SLOT: f32 = 18.0;
 /// Máximo de caracteres no seletor antes de cortar com "…".
 const SELECT_CHIP_CHARS: usize = 38;
-const SETTINGS_OUTPUT_MENU_TOP: f32 = 118.0;
-const SETTINGS_INPUT_MENU_TOP: f32 = 152.0;
+const SETTINGS_OUTPUT_MENU_TOP: f32 = 88.0;
+const SETTINGS_INPUT_MENU_TOP: f32 = 122.0;
 /// No mixer, topo do menu (logo abaixo do botão do dispositivo).
-const MIXER_MENU_TOP: f32 = 88.0;
+const MIXER_MENU_TOP: f32 = 50.0;
 /// Largura máxima do botão da saída de áudio (o nome é cortado com "…").
 const OUTPUT_CHIP_MAX: f32 = 220.0;
 /// Resolução em que a capa é guardada (2× para telas com escala).
@@ -153,6 +154,17 @@ const BATTERY_RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
 const MIC_ORANGE: Color = Color::from_rgb(1.0, 0.62, 0.04);
 const CAMERA_GREEN: Color = Color::from_rgb(0.2, 0.84, 0.29);
 const PRIVACY_DOT: f32 = 6.0;
+/// Laranja do timer (como o do iPhone); a pausa do pomodoro é verde.
+const TIMER_ORANGE: Color = Color::from_rgb(1.0, 0.58, 0.0);
+/// Som do fim do timer.
+const TIMER_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga";
+/// Tempos prontos da página do timer (rótulo, segundos).
+const TIMER_PRESETS: [(&str, u64); 4] = [
+    ("1 min", 60),
+    ("5 min", 300),
+    ("15 min", 900),
+    ("25 min", 1500),
+];
 /// Distância dos pontinhos até a borda direita da ilha fechada.
 const PRIVACY_INSET: f32 = 12.0;
 /// Barrinha do volume na ilha fechada.
@@ -187,7 +199,7 @@ pub fn run() -> cosmic::iced::Result {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     /// Fechada sem nada para mostrar: só a pílula, sem relógio (minimalista,
-    /// como a do iPhone; a hora fica no cabeçalho da ilha aberta).
+    /// como a do iPhone; o relógio do painel fica na direita).
     Idle,
     /// Fechada com uma atividade (mascote do Claude, bandeja).
     Compact,
@@ -208,6 +220,10 @@ enum Mode {
     Tray,
     /// Notificação do sistema (a primeira da fila).
     Notification,
+    /// Fechada com o timer correndo: aro à esquerda, tempo à direita.
+    Countdown,
+    /// Página do timer/pomodoro.
+    Timer,
     /// Recolhida para dentro da borda: há uma janela em tela cheia.
     Hidden,
 }
@@ -224,12 +240,16 @@ impl Mode {
                 | Mode::Hardware
                 | Mode::AudioSettings
                 | Mode::Tray
+                | Mode::Timer
         )
     }
 
     /// Ilha fechada: tem a altura do painel e cresce com o mouse em cima.
     fn is_closed(self) -> bool {
-        matches!(self, Mode::Idle | Mode::Compact | Mode::Media | Mode::Event)
+        matches!(
+            self,
+            Mode::Idle | Mode::Compact | Mode::Media | Mode::Event | Mode::Countdown
+        )
     }
 
     /// Página correspondente, para destacar o botão lateral dela.
@@ -240,6 +260,7 @@ impl Mode {
             Mode::Claude => Some(Page::Claude),
             Mode::Mixer | Mode::Hardware | Mode::AudioSettings => Some(Page::Mixer),
             Mode::Tray => Some(Page::Tray),
+            Mode::Timer => Some(Page::Timer),
             _ => None,
         }
     }
@@ -250,13 +271,15 @@ impl Mode {
             Mode::Idle => (160.0, 32.0),
             Mode::Compact | Mode::Media => (320.0, 32.0),
             Mode::Event => (320.0, 32.0),
-            Mode::Expanded => (544.0, 262.0),
-            Mode::Calendar => (420.0, 308.0),
-            Mode::Claude => (480.0, 316.0),
+            Mode::Expanded => (544.0, 224.0),
+            Mode::Calendar => (420.0, 276.0),
+            Mode::Claude => (480.0, 280.0),
             Mode::Tray => (480.0, 200.0),
-            Mode::Mixer => (544.0, 326.0),
-            Mode::Hardware => (544.0, 292.0),
-            Mode::AudioSettings => (544.0, 250.0),
+            Mode::Timer => (420.0, 200.0),
+            Mode::Countdown => (320.0, 32.0),
+            Mode::Mixer => (544.0, 288.0),
+            Mode::Hardware => (544.0, 256.0),
+            Mode::AudioSettings => (544.0, 220.0),
             Mode::Notification => (380.0, 64.0),
             Mode::Hidden => (190.0, 0.0),
         }
@@ -287,6 +310,8 @@ pub enum Page {
     AudioSettings,
     /// Bandeja de arquivos (arrastar para a ilha e dela para fora).
     Tray,
+    /// Timer e pomodoro.
+    Timer,
 }
 
 /// Qual menu suspenso está aberto.
@@ -314,6 +339,8 @@ enum Event {
         percent: u8,
         muted: bool,
     },
+    /// Timer acabou (texto: "Tempo esgotado", "Hora da pausa"...).
+    TimerDone(&'static str),
     /// Saída de áudio padrão mudou (ex.: fone conectado): nome curto e ícone.
     Output {
         name: String,
@@ -396,6 +423,8 @@ struct Ilha {
     tray: Tray,
     /// Apps usando a câmera agora.
     camera: Vec<String>,
+    /// Timer/pomodoro em andamento (correndo ou pausado).
+    timer: Option<timer::Timer>,
     /// Debug: indicador de privacidade fixo (`ILHA_DEBUG_PRIVACY`).
     debug_privacy: Option<(bool, bool)>,
     /// Um arrasto de arquivos está sobre a ilha.
@@ -495,6 +524,11 @@ pub enum Message {
     BatteryChanged(Battery),
     ClaudeChanged(ClaudeStats),
     ShowPage(Page),
+    /// Começa um timer (pomodoro: foco, depois pausa).
+    TimerStart(timer::Kind, Duration),
+    TimerToggle,
+    TimerCancel,
+    TimerTick,
     ShiftMonth(i32),
     NotificationClicked,
     NotificationReceived(Notification),
@@ -512,6 +546,9 @@ impl Ilha {
     fn resting_mode(&self) -> Mode {
         if self.event.is_some() {
             Mode::Event
+        } else if self.timer.is_some() {
+            // O timer passa na frente da mídia: o tempo é o que importa.
+            Mode::Countdown
         } else if self.media.as_ref().is_some_and(|m| m.playing) || self.linger.is_some() {
             Mode::Media
         } else if self.has_activity() {
@@ -544,6 +581,7 @@ impl Ilha {
                 Page::Hardware if self.volume.is_some() => Mode::Hardware,
                 Page::AudioSettings if self.volume.is_some() => Mode::AudioSettings,
                 Page::Tray => Mode::Tray,
+                Page::Timer => Mode::Timer,
                 _ => Mode::Calendar,
             }
         } else {
@@ -622,7 +660,7 @@ impl Ilha {
         let (w, h) = mode.size();
         // A contagem da bandeja é um número curto, sem reticências; vazia,
         // não há o que acompanhar.
-        let follows = matches!(mode, Mode::Media | Mode::Event)
+        let follows = matches!(mode, Mode::Media | Mode::Event | Mode::Countdown)
             || (mode == Mode::Compact
                 && (self.badge_pose().is_some()
                     || !self.slimes().is_empty()
@@ -827,10 +865,6 @@ impl Ilha {
         self.show_event(event)
     }
 
-    fn clock(&self) -> String {
-        self.now.format("%H:%M").to_string()
-    }
-
     /// `alpha` vai para imagens, botões e barras, que não herdam a cor do
     /// container.
     fn view_content(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
@@ -839,6 +873,8 @@ impl Ilha {
             Mode::Calendar => self.view_calendar(alpha),
             Mode::Claude => self.view_claude(alpha),
             Mode::Tray => self.view_tray(alpha),
+            Mode::Timer => self.view_timer(alpha),
+            Mode::Countdown => self.view_countdown(alpha),
             Mode::Mixer => self.view_mixer(alpha),
             Mode::Hardware => self.view_hardware(alpha),
             Mode::AudioSettings => self.view_audio_settings(alpha),
@@ -1435,7 +1471,7 @@ impl Ilha {
             },
         );
         let [top, bottom] = rows;
-        widget::column::with_children(vec![self.header(alpha), top, bottom])
+        widget::column::with_children(vec![top, bottom])
             .spacing(8)
             .padding([14, 4])
             .into()
@@ -1530,6 +1566,159 @@ impl Ilha {
         .into()
     }
 
+    /// Timer acabou: toca o som, avisa e, no pomodoro, emenda a pausa.
+    fn timer_tick(&mut self) -> Task<Message> {
+        let now = SystemTime::now();
+        let Some(t) = self.timer.filter(|t| t.done(now)) else {
+            return Task::none();
+        };
+        self.timer = t.next(now);
+        let mut cmd = std::process::Command::new("pw-play");
+        cmd.arg(TIMER_SOUND);
+        if let Err(err) = crate::spawn_detached(&mut cmd) {
+            tracing::warn!(?err, "não consegui tocar o som do timer");
+        }
+        // Aberta, a página já mostra; o aviso a fecharia por uns segundos.
+        if self.open {
+            return Task::none();
+        }
+        self.show_event(Event::TimerDone(match t.kind {
+            timer::Kind::Plain => "Tempo esgotado",
+            timer::Kind::Focus => "Hora da pausa",
+            timer::Kind::Break => "Pausa acabou",
+        }))
+    }
+
+    fn timer_color(t: &timer::Timer) -> Color {
+        if t.kind == timer::Kind::Break {
+            BATTERY_GREEN
+        } else {
+            TIMER_ORANGE
+        }
+    }
+
+    /// Fechada: aro à esquerda, tempo à direita (apagado se pausado).
+    fn view_countdown(&self, alpha: f32) -> Element<'_, Message> {
+        let Some(t) = &self.timer else {
+            return self.view_compact(alpha);
+        };
+        let now = SystemTime::now();
+        let color = Self::timer_color(t);
+        let a = if t.paused() { 0.5 * alpha } else { alpha };
+        widget::row::with_children(vec![
+            canvas(Ring {
+                fraction: t.fraction_left(now),
+                color: Color { a, ..color },
+                track: Color {
+                    a: 0.25 * a,
+                    ..color
+                },
+                width: 2.5,
+            })
+            .width(Length::Fixed(16.0))
+            .height(Length::Fixed(16.0))
+            .into(),
+            widget::Space::new().width(Length::Fill).into(),
+            text::body(timer::fmt(t.left(now)))
+                .class(cosmic::theme::Text::Color(Color { a, ..color }))
+                .into(),
+        ])
+        .spacing(10)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// Página do timer: aro com o tempo, controles e tempos prontos.
+    fn view_timer(&self, alpha: f32) -> Element<'_, Message> {
+        let now = SystemTime::now();
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+        let (fraction, left, color, label) = match &self.timer {
+            Some(t) => (
+                t.fraction_left(now),
+                t.left(now),
+                Self::timer_color(t),
+                match (t.kind, t.paused()) {
+                    (_, true) => "Pausado",
+                    (timer::Kind::Plain, _) => "Timer",
+                    (timer::Kind::Focus, _) => "Pomodoro · foco",
+                    (timer::Kind::Break, _) => "Pomodoro · pausa",
+                },
+            ),
+            None => (0.0, Duration::ZERO, TIMER_ORANGE, "Escolha um tempo"),
+        };
+        let ring = Stack::with_children(vec![
+            canvas(Ring {
+                fraction,
+                color: Color { a: alpha, ..color },
+                track: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+                width: 5.0,
+            })
+            .width(Length::Fixed(84.0))
+            .height(Length::Fixed(84.0))
+            .into(),
+            container(text::title3(timer::fmt(left)))
+                .width(Length::Fixed(84.0))
+                .height(Length::Fixed(84.0))
+                .align_x(Alignment::Center)
+                .align_y(Alignment::Center)
+                .into(),
+        ]);
+
+        let mut info = vec![
+            text::heading(label)
+                .class(cosmic::theme::Text::Color(if self.timer.is_some() {
+                    Color { a: alpha, ..color }
+                } else {
+                    dim
+                }))
+                .into(),
+        ];
+        if let Some(t) = &self.timer {
+            let toggle = if t.paused() {
+                "media-playback-start-symbolic"
+            } else {
+                "media-playback-pause-symbolic"
+            };
+            info.push(
+                widget::row::with_children(vec![
+                    icon_button(toggle, Message::TimerToggle, alpha),
+                    icon_button("process-stop-symbolic", Message::TimerCancel, alpha),
+                ])
+                .spacing(4)
+                .into(),
+            );
+        }
+        let top = widget::row::with_children(vec![
+            ring.into(),
+            widget::column::with_children(info).spacing(6).into(),
+        ])
+        .spacing(20)
+        .align_y(Alignment::Center);
+
+        let mut presets: Vec<Element<'_, Message>> = TIMER_PRESETS
+            .iter()
+            .map(|&(label, secs)| {
+                chip_button(
+                    label,
+                    Message::TimerStart(timer::Kind::Plain, Duration::from_secs(secs)),
+                    alpha,
+                )
+            })
+            .collect();
+        presets.push(chip_button(
+            "Pomodoro",
+            Message::TimerStart(timer::Kind::Focus, timer::POMODORO_FOCUS),
+            alpha,
+        ));
+        widget::column::with_children(vec![
+            top.into(),
+            widget::row::with_children(presets).spacing(6).into(),
+        ])
+        .spacing(12)
+        .into()
+    }
+
     /// No padrão da ilha fechada: o que é à esquerda, o indicador à direita,
     /// nada no meio.
     fn view_event<'a>(&self, event: &'a Event, alpha: f32) -> Element<'a, Message> {
@@ -1549,6 +1738,7 @@ impl Ilha {
                         .into(),
                 )
             }
+            Event::TimerDone(label) => ("alarm-symbolic", text::body(*label).into()),
             Event::Output { name, icon } => (
                 icon,
                 container(text::body(name.as_str()).ellipsize(ONE_LINE))
@@ -1621,67 +1811,28 @@ impl Ilha {
         }
     }
 
-    /// Hora, data, bateria e botões para as outras páginas.
-    /// Hora, data e bateria. A navegação fica nos botões laterais.
-    fn header(&self, alpha: f32) -> Element<'_, Message> {
-        let mut header = widget::row::with_children(vec![
-            text::title3(self.clock()).into(),
-            text::caption(date_pt_br(&self.now))
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        // Aberta, diz quem está usando o microfone/câmera.
-        let (mic, cam) = self.privacy();
-        for (apps, color) in [(mic, MIC_ORANGE), (cam, CAMERA_GREEN)] {
-            if !apps.is_empty() {
-                header = header.push(privacy_dot(color, alpha));
-                header = header.push(text::caption(apps.join(", ")).ellipsize(ONE_LINE));
-            }
+    /// Microfone e câmera em uso.
+    fn privacy(&self) -> (bool, bool) {
+        if let Some(debug) = self.debug_privacy {
+            return debug;
         }
-
-        if let Some(b) = self.battery {
-            let icon_name = if b.charging {
-                "battery-good-charging-symbolic"
-            } else {
-                "battery-good-symbolic"
-            };
-            header = header.push(faded_icon(icon_name, 14, alpha));
-            header = header.push(text::caption(format!("{}%", b.percent)));
-        }
-        header.into()
-    }
-
-    /// Apps gravando do microfone e usando a câmera.
-    fn privacy(&self) -> (Vec<&str>, Vec<&str>) {
-        if let Some((mic, cam)) = self.debug_privacy {
-            return (
-                if mic { vec!["Discord"] } else { vec![] },
-                if cam { vec!["cheese"] } else { vec![] },
-            );
-        }
-        let mic = self
-            .volume
-            .iter()
-            .flat_map(|v| v.recording.iter().map(String::as_str))
-            .collect();
-        (mic, self.camera.iter().map(String::as_str).collect())
+        (
+            self.volume
+                .as_ref()
+                .is_some_and(|v| !v.recording.is_empty()),
+            !self.camera.is_empty(),
+        )
     }
 
     /// Pontinhos do indicador de privacidade (laranja: microfone; verde:
     /// câmera), um embaixo do outro.
     fn privacy_dots(&self, alpha: f32) -> Option<Element<'_, Message>> {
         let (mic, cam) = self.privacy();
-        let dots: Vec<Element<'_, Message>> = [
-            (!mic.is_empty(), MIC_ORANGE),
-            (!cam.is_empty(), CAMERA_GREEN),
-        ]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, color)| privacy_dot(color, alpha))
-        .collect();
+        let dots: Vec<Element<'_, Message>> = [(mic, MIC_ORANGE), (cam, CAMERA_GREEN)]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, color)| privacy_dot(color, alpha))
+            .collect();
         (!dots.is_empty()).then(|| widget::column::with_children(dots).spacing(3).into())
     }
 
@@ -1778,7 +1929,7 @@ impl Ilha {
         .width(Length::Fill)
         .height(Length::Fill);
 
-        widget::column::with_children(vec![self.header(alpha), title.into(), zone.into()])
+        widget::column::with_children(vec![title.into(), zone.into()])
             .spacing(10)
             .padding([12, 0])
             .into()
@@ -1814,7 +1965,7 @@ impl Ilha {
                 .collect::<Vec<Element<'_, Message>>>(),
         );
 
-        let mut rows = vec![self.header(alpha), nav.into(), weekdays.into()];
+        let mut rows = vec![nav.into(), weekdays.into()];
         for week in calendar::grid(start) {
             rows.push(
                 widget::row::with_children(
@@ -1950,7 +2101,7 @@ impl Ilha {
         .spacing(20)
         .align_y(Alignment::Start);
 
-        let mut rows = vec![self.header(alpha), track.into()];
+        let mut rows = vec![track.into()];
 
         // Linha de baixo: volume (largura da capa) e, no canto direito, a
         // saída de áudio com o nome, que abre a lista para trocar.
@@ -2072,6 +2223,7 @@ impl Ilha {
                 Page::Claude,
                 self.claude.is_some(),
             ),
+            nav("alarm-symbolic", Page::Timer, true),
         ]);
         let right = side(vec![
             nav(
@@ -2089,7 +2241,7 @@ impl Ilha {
             right.into(),
         ])
         .height(Length::Fixed(h))
-        .padding([NAV_TOP, 0]);
+        .padding(cosmic::iced::padding::top(NAV_TOP));
 
         let mut column = widget::column::with_children(vec![sides.into()])
             .spacing(NAV_GAP)
@@ -2115,7 +2267,6 @@ impl Ilha {
         };
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
         let mut rows = vec![
-            self.header(alpha),
             widget::row::with_children(vec![
                 text::heading("Ajustes do dispositivo").into(),
                 text::caption(volume.description.clone())
@@ -2207,7 +2358,6 @@ impl Ilha {
             .map_or("Nenhum", |i| i.description.as_str());
 
         let mut rows = vec![
-            self.header(alpha),
             widget::row::with_children(vec![
                 text::heading("Configurações de áudio")
                     .width(Length::Fill)
@@ -2346,7 +2496,6 @@ impl Ilha {
         }
 
         widget::column::with_children(vec![
-            self.header(alpha),
             widget::row::with_children(vec![
                 output_chip(&volume.description, alpha),
                 widget::Space::new().width(Length::Fill).into(),
@@ -3621,19 +3770,6 @@ fn icon_button_style(alpha: f32, highlighted: bool) -> button::Style {
     }
 }
 
-fn date_pt_br(date: &DateTime<Local>) -> String {
-    const WEEKDAYS: [&str; 7] = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"];
-    const MONTHS: [&str; 12] = [
-        "jan", "fev", "mar", "abr", "mai", "jun", "jul", "ago", "set", "out", "nov", "dez",
-    ];
-    format!(
-        "{}, {} {}",
-        WEEKDAYS[date.weekday().num_days_from_monday() as usize],
-        date.day(),
-        MONTHS[date.month0() as usize]
-    )
-}
-
 /// Emite uma vez a cada virada de minuto (em vez de acordar todo segundo).
 fn minute_ticks() -> impl futures::Stream<Item = ()> {
     cosmic::iced::stream::channel(1, |mut tx: futures::channel::mpsc::Sender<()>| async move {
@@ -3713,6 +3849,7 @@ impl Application for Ilha {
                 Ok("hardware") => Page::Hardware,
                 Ok("settings") => Page::AudioSettings,
                 Ok("tray") => Page::Tray,
+                Ok("timer") => Page::Timer,
                 _ => Page::Player,
             },
             month_offset: 0,
@@ -3724,6 +3861,10 @@ impl Application for Ilha {
             petted: None,
             tray: Tray::load(),
             camera: Vec::new(),
+            // Debug: `ILHA_DEBUG_TIMER=1` começa um pomodoro.
+            timer: std::env::var_os("ILHA_DEBUG_TIMER").map(|_| {
+                timer::Timer::start(timer::Kind::Focus, timer::POMODORO_FOCUS, SystemTime::now())
+            }),
             // Debug: `ILHA_DEBUG_PRIVACY=mic|camera|both` acende os pontinhos.
             debug_privacy: match std::env::var("ILHA_DEBUG_PRIVACY").as_deref() {
                 Ok("mic") => Some((true, false)),
@@ -3838,6 +3979,8 @@ impl Application for Ilha {
                 // mascote → Claude, bandeja → bandeja, vazia → calendário.
                 if self.shown == Mode::Media {
                     self.page = Page::Player;
+                } else if self.shown == Mode::Countdown {
+                    self.page = Page::Timer;
                 } else if matches!(self.shown, Mode::Compact | Mode::Idle) {
                     self.page = if self.badge_pose().is_some() || !self.slimes().is_empty() {
                         Page::Claude
@@ -3874,6 +4017,21 @@ impl Application for Ilha {
                 Task::none()
             }
             Message::PositionTick => self.refresh_player(),
+            Message::TimerStart(kind, total) => {
+                self.timer = Some(timer::Timer::start(kind, total, SystemTime::now()));
+                Task::none()
+            }
+            Message::TimerToggle => {
+                if let Some(t) = &mut self.timer {
+                    t.toggle(SystemTime::now());
+                }
+                Task::none()
+            }
+            Message::TimerCancel => {
+                self.timer = None;
+                Task::none()
+            }
+            Message::TimerTick => self.timer_tick(),
             Message::WaveTick => {
                 self.wave_t = anim_clock(self.wave_start);
                 Task::none()
@@ -4354,6 +4512,10 @@ impl Application for Ilha {
                 _ => None,
             }),
         ];
+        // Timer: um tique por segundo, só enquanto corre.
+        if self.timer.is_some_and(|t| !t.paused()) {
+            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TimerTick));
+        }
         // Ondinhas: só redesenha enquanto o modo mídia mostra algo tocando.
         if self.shown == Mode::Media && self.media.as_ref().is_some_and(|m| m.playing) {
             subs.push(iced::time::every(WAVE_FRAME).map(|_| Message::WaveTick));

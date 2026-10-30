@@ -37,7 +37,7 @@
    - bateria: ícone + porcentagem (verde carregando, vermelha fraca);
    - troca de saída de áudio: ícone do dispositivo + nome curto.
 2. [x] **Microfone/câmera em uso**: pontinho laranja (mic) / verde (câmera) na ilha fechada, como no iPhone (ver "Sistema").
-3. [ ] **Timer/pomodoro** com a contagem na ilha fechada (ver "Sistema").
+3. [x] **Timer/pomodoro** com a contagem na ilha fechada (ver "Sistema").
 
 ### Mídia
 - [ ] Capa via `http(s)://` (Spotify) — exige acesso à rede; decidir antes
@@ -51,7 +51,7 @@
 - [ ] Mixer com mais de 4 apps (rolagem) e acima de 100%
 - [ ] Decidir convivência com os balões do `cosmic-notifications` (hoje os dois aparecem)
 - [x] Microfone/câmera em uso (indicador de privacidade)
-- [ ] Timer / pomodoro com contagem regressiva na ilha fechada
+- [x] Timer / pomodoro com contagem regressiva na ilha fechada
 
 ### Claude Code
 - [x] % do limite do plano / tempo até resetar (via `claude -p /usage`; o mascote dorme quando acaba). Não está nos logs locais. O Vorssaint (GPL, macOS) obtém rodando o próprio `claude` no protocolo de controle estruturado (`get_usage`, o mesmo dado do `/usage`): o Claude Code consulta a conta com o login dele, sem o app tocar na credencial; janelas `five_hour`, `seven_day`, `seven_day_opus`, `seven_day_sonnet`. Ele também lê `~/.claude.json` → `cachedUsageUtilization` (aqui ausente). Exige rede (feita pelo Claude Code) e rodar `claude` periodicamente: decisão do usuário. Não copiar código (GPL).
