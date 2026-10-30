@@ -3813,7 +3813,10 @@ impl Application for Ilha {
     type Flags = ();
     const APP_ID: &'static str = "io.github.ruanparreira.Ilha";
 
-    fn init(core: Core, _flags: ()) -> (Self, Task<Message>) {
+    fn init(mut core: Core, _flags: ()) -> (Self, Task<Message>) {
+        // Com o vidro fosco do tema, o libcosmic borraria a superfície inteira,
+        // que é bem maior que a ilha e quase toda transparente.
+        core.set_auto_blur(Default::default());
         let surface = SurfaceId::unique();
         let app = Ilha {
             core,
