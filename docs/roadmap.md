@@ -41,7 +41,7 @@
 
 ### Mídia
 - [ ] Capa via `http(s)://` (Spotify) — exige acesso à rede; decidir antes
-- [ ] Escolher entre vários players
+- [x] Escolher entre vários players (botão na página do player; a escolha cai quando outro player começa a tocar)
 - [x] Ondinhas animadas na cor da capa no modo mídia
 - [ ] Ondinhas seguindo o som de verdade (exige capturar o áudio do monitor da saída)
 

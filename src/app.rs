@@ -181,6 +181,7 @@ const COVERAGE_SLACK: f32 = 8.0;
 const MINI_ART: (f32, f32) = (20.0, 24.0);
 
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+const TWO_LINES: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(2));
 
 pub fn run() -> cosmic::iced::Result {
     cosmic::app::run::<Ilha>(
@@ -277,7 +278,7 @@ impl Mode {
             Mode::Mixer => (544.0, 288.0),
             Mode::Hardware => (544.0, 256.0),
             Mode::AudioSettings => (544.0, 220.0),
-            Mode::Notification => (380.0, 64.0),
+            Mode::Notification => (380.0, 56.0),
             Mode::Hidden => (190.0, 0.0),
         }
     }
@@ -385,6 +386,10 @@ struct Ilha {
     /// Último estado vindo do MPRIS. `media` é o que está na tela e pode
     /// ficar "atrasado" durante a tolerância.
     latest_media: Option<Media>,
+    /// Todos os players, exceto os parados.
+    players: Vec<Media>,
+    /// Player escolhido à mão na página do player (nome no barramento).
+    pinned_player: Option<String>,
     /// Tolerância ativa (número de série) depois que a mídia parou.
     linger: Option<u64>,
     linger_seq: u64,
@@ -456,7 +461,9 @@ pub enum Message {
     Hover(bool),
     Open,
     Close,
-    MediaChanged(Option<Media>),
+    PlayersChanged(Vec<Media>),
+    /// Passa para o próximo player.
+    NextPlayer,
     MediaCommand(Command),
     PositionTick,
     WaveTick,
@@ -658,6 +665,21 @@ impl Ilha {
         (even(w + p * HOVER_GROW.0 / 2.0), even(h + p * HOVER_GROW.1))
     }
 
+    /// Lista de players mudou.
+    fn on_players(&mut self, players: Vec<Media>) -> Task<Message> {
+        if let Some(pinned) = &self.pinned_player
+            && media::other_started(&self.players, &players, pinned)
+        {
+            self.pinned_player = None;
+        }
+        self.players = players;
+        self.on_media(self.picked_player())
+    }
+
+    fn picked_player(&self) -> Option<Media> {
+        media::pick(&self.players, self.pinned_player.as_deref()).cloned()
+    }
+
     /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
     /// MPRIS): segura o modo mídia por `MEDIA_LINGER` antes de voltar à
     /// ilha vazia, para ela não piscar.
@@ -800,7 +822,16 @@ impl Ilha {
         // Na próxima abertura, volta ao player e ao mês atual.
         self.page = Page::Player;
         self.month_offset = 0;
+        // Escolha de um player pausado só vale enquanto está aberta: fechada,
+        // a ilha mostra o que está tocando.
+        let media = if self.media.as_ref().is_some_and(|m| !m.playing) {
+            self.pinned_player = None;
+            self.on_media(self.picked_player())
+        } else {
+            Task::none()
+        };
         Task::batch([
+            media,
             set_keyboard_interactivity(self.surface, KeyboardInteractivity::None),
             set_keyboard_interactivity(self.surface, KeyboardInteractivity::OnDemand),
         ])
@@ -878,25 +909,29 @@ impl Ilha {
     fn view_notification<'a>(&self, n: &'a Notification, alpha: f32) -> Element<'a, Message> {
         let icon: Element<'_, Message> = match &n.icon {
             notifications::Icon::Image(handle) => album_art(handle, 36.0, 8.0, alpha),
-            notifications::Icon::Named(name) => faded_icon(name.as_str(), 32, alpha).into(),
+            notifications::Icon::Named(name) => faded_icon(name.as_str(), 28, alpha).into(),
             notifications::Icon::Mascot(pose) => self.mascot(*pose, MASCOT_SMALL, alpha),
             notifications::Icon::None => {
                 faded_icon("preferences-system-notifications-symbolic", 24, alpha).into()
             }
         };
-        let title = widget::row::with_children(vec![
-            text::heading(&n.summary)
-                .width(Length::Fill)
-                .ellipsize(ONE_LINE)
-                .into(),
-            text::caption(&n.app).ellipsize(ONE_LINE).into(),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let mut lines = vec![title.into()];
-        if !n.body.is_empty() {
-            lines.push(text::caption(&n.body).ellipsize(ONE_LINE).into());
+        // O título vai até duas linhas quando não há corpo.
+        let title = text::body(&n.summary).font(cosmic::iced::Font {
+            weight: cosmic::iced::font::Weight::Medium,
+            ..cosmic::font::default()
+        });
+        let mut lines: Vec<Element<'_, Message>> = Vec::new();
+        if n.body.is_empty() {
+            lines.push(title.ellipsize(TWO_LINES).into());
+        } else {
+            let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+            lines.push(title.ellipsize(ONE_LINE).into());
+            lines.push(
+                text::caption(&n.body)
+                    .class(cosmic::theme::Text::Color(dim))
+                    .ellipsize(ONE_LINE)
+                    .into(),
+            );
         }
 
         let row = widget::row::with_children(vec![
@@ -955,7 +990,6 @@ impl Ilha {
             return None;
         }
         Some(Notification {
-            app: "Claude Code".to_owned(),
             summary: summary.to_owned(),
             body: session.project.clone(),
             session_title: session.title.clone(),
@@ -1804,29 +1838,6 @@ impl Ilha {
     fn view_tray(&self, alpha: f32) -> Element<'_, Message> {
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
         let count = self.tray.items.len();
-        let mut title = vec![
-            faded_icon(tray::ICON, 14, alpha).into(),
-            text::heading("Bandeja").into(),
-        ];
-        if count > 0 {
-            title.push(
-                text::caption(count.to_string())
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            );
-        }
-        title.push(widget::Space::new().width(Length::Fill).into());
-        if count > 0 {
-            title.push(ghost_button(
-                text::caption("Limpar").into(),
-                Message::TrayClear,
-                alpha,
-            ));
-        }
-        let title = widget::row::with_children(title)
-            .spacing(8)
-            .align_y(Alignment::Center);
-
         let zone_color = if self.drag_over {
             Color {
                 a: alpha,
@@ -1874,7 +1885,7 @@ impl Ilha {
                 .align_y(Alignment::Center)
                 .into()
         };
-        let zone = Stack::with_children(vec![
+        let mut zone = vec![
             canvas(DropZone {
                 color: zone_color,
                 radius: 14.0,
@@ -1888,14 +1899,28 @@ impl Ilha {
                 .align_x(Alignment::Center)
                 .align_y(Alignment::Center)
                 .into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill);
+        ];
+        if count > 0 {
+            zone.push(
+                container(ghost_button(
+                    text::caption("Limpar").into(),
+                    Message::TrayClear,
+                    alpha,
+                ))
+                .width(Length::Fill)
+                .padding(6)
+                .align_x(Alignment::End)
+                .into(),
+            );
+        }
 
-        widget::column::with_children(vec![title.into(), zone.into()])
-            .spacing(10)
-            .padding([12, 0])
-            .into()
+        container(
+            Stack::with_children(zone)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding([12, 0])
+        .into()
     }
 
     fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
@@ -1978,11 +2003,22 @@ impl Ilha {
                 .into(),
         };
 
+        let title = text::title4(&media.title).size(20).ellipsize(ONE_LINE);
+        // Com mais de um player, o botão diz para qual a troca vai.
+        let title: Element<'_, Message> = match media::next_player(&self.players, &media.bus_name)
+            .filter(|next| next.bus_name != media.bus_name)
+        {
+            Some(next) => widget::row::with_children(vec![
+                title.width(Length::Fill).into(),
+                player_switch(&next.identity, alpha),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            None => title.into(),
+        };
         let mut details = vec![
-            text::title4(&media.title)
-                .size(20)
-                .ellipsize(ONE_LINE)
-                .into(),
+            title,
             text::body(&media.artist)
                 .size(13)
                 .class(cosmic::theme::Text::Color(dim))
@@ -3600,6 +3636,33 @@ fn fmt_duration(d: Duration) -> String {
     }
 }
 
+/// Botão pequeno que troca de player: ícone e o nome do próximo.
+fn player_switch(next: &str, alpha: f32) -> Element<'_, Message> {
+    let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha);
+    button::custom(
+        widget::row::with_children(vec![
+            faded_icon("media-playlist-repeat-symbolic", 12, 0.7 * alpha).into(),
+            text::caption(next)
+                .size(11)
+                .class(cosmic::theme::Text::Color(dim))
+                .ellipsize(ONE_LINE)
+                .into(),
+        ])
+        .spacing(4)
+        .align_y(Alignment::Center),
+    )
+    .padding([3, 8])
+    .width(Length::Shrink)
+    .on_press(Message::NextPlayer)
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| icon_button_style(alpha, false)),
+        disabled: Box::new(move |_| icon_button_style(alpha, false)),
+        hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+        pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+    })
+    .into()
+}
+
 fn icon_button(
     icon_name: &'static str,
     on_press: Message,
@@ -3816,9 +3879,13 @@ impl Application for Ilha {
             petted: None,
             tray: Tray::load(),
             camera: Vec::new(),
-            // Debug: `ILHA_DEBUG_TIMER=1` começa um pomodoro.
-            timer: std::env::var_os("ILHA_DEBUG_TIMER").map(|_| {
-                timer::Timer::start(timer::Kind::Focus, timer::POMODORO_FOCUS, SystemTime::now())
+            // Debug: `ILHA_DEBUG_TIMER=<segundos>` começa o foco de um pomodoro
+            // com essa duração (sem número, os 25 min).
+            timer: std::env::var("ILHA_DEBUG_TIMER").ok().map(|secs| {
+                let total = secs
+                    .parse()
+                    .map_or(timer::POMODORO_FOCUS, Duration::from_secs);
+                timer::Timer::start(timer::Kind::Focus, total, SystemTime::now())
             }),
             // Debug: `ILHA_DEBUG_PRIVACY=mic|camera|both` acende os pontinhos.
             debug_privacy: match std::env::var("ILHA_DEBUG_PRIVACY").as_deref() {
@@ -3851,6 +3918,9 @@ impl Application for Ilha {
             fullscreen: false,
             focused: None,
             latest_media: None,
+            players: Vec::new(),
+            // Debug: `ILHA_DEBUG_PLAYER=<nome no barramento>` escolhe o player.
+            pinned_player: std::env::var("ILHA_DEBUG_PLAYER").ok(),
             linger: None,
             linger_seq: 0,
             hovered: false,
@@ -3955,7 +4025,15 @@ impl Application for Ilha {
                 Task::batch([self.refresh_player(), limits])
             }
             Message::Close => self.close(),
-            Message::MediaChanged(media) => self.on_media(media),
+            Message::PlayersChanged(players) => self.on_players(players),
+            Message::NextPlayer => {
+                let next = self
+                    .media
+                    .as_ref()
+                    .and_then(|m| media::next_player(&self.players, &m.bus_name));
+                self.pinned_player = next.map(|m| m.bus_name.clone());
+                self.on_media(self.picked_player())
+            }
             Message::MediaLingerExpired(seq) => {
                 if self.linger == Some(seq) {
                     self.linger = None;
@@ -4441,7 +4519,7 @@ impl Application for Ilha {
     fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
             Subscription::run(minute_ticks).map(|()| Message::MinuteTick),
-            Subscription::run(media::watch).map(Message::MediaChanged),
+            Subscription::run(media::watch).map(Message::PlayersChanged),
             Subscription::run(battery::watch).map(Message::BatteryChanged),
             Subscription::run(volume::watch).map(Message::VolumeChanged),
             Subscription::run(camera::watch).map(Message::CameraChanged),

@@ -21,6 +21,16 @@ const FALLBACK_POLL: Duration = Duration::from_secs(10);
 const VOLUME_CHECK_DELAY: Duration = Duration::from_millis(150);
 
 #[zbus::proxy(
+    interface = "org.mpris.MediaPlayer2",
+    default_path = "/org/mpris/MediaPlayer2"
+)]
+trait Root {
+    /// Nome do player para mostrar, ex. "Spotify".
+    #[zbus(property)]
+    fn identity(&self) -> zbus::Result<String>;
+}
+
+#[zbus::proxy(
     interface = "org.mpris.MediaPlayer2.Player",
     default_path = "/org/mpris/MediaPlayer2"
 )]
@@ -55,6 +65,8 @@ trait Player {
 pub struct Media {
     /// Nome no barramento, ex. `org.mpris.MediaPlayer2.spotify`.
     pub bus_name: String,
+    /// Nome do player para mostrar, ex. "Spotify".
+    pub identity: String,
     pub title: String,
     pub artist: String,
     pub playing: bool,
@@ -75,12 +87,12 @@ pub enum Command {
     Previous,
 }
 
-/// Stream que emite o player ativo sempre que ele muda.
+/// Stream que emite os players (exceto os parados) sempre que algo muda.
 ///
 /// Reavalia só quando um player emite `PropertiesChanged` ou aparece/some do
 /// barramento; um poll lento cobre players que não emitem sinais.
-pub fn watch() -> impl futures::Stream<Item = Option<Media>> {
-    cosmic::iced::stream::channel(8, |mut tx: Sender<Option<Media>>| async move {
+pub fn watch() -> impl futures::Stream<Item = Vec<Media>> {
+    cosmic::iced::stream::channel(8, |mut tx: Sender<Vec<Media>>| async move {
         let conn = match Connection::session().await {
             Ok(c) => c,
             Err(err) => {
@@ -94,11 +106,11 @@ pub fn watch() -> impl futures::Stream<Item = Option<Media>> {
             futures::stream::pending().boxed()
         });
 
-        let mut last: Option<Media> = None;
+        let mut last = Vec::new();
         loop {
-            let current = active_player(&conn).await.unwrap_or_else(|err| {
+            let current = players(&conn).await.unwrap_or_else(|err| {
                 tracing::debug!(?err, "falha ao ler MPRIS");
-                None
+                Vec::new()
             });
             if current != last {
                 if tx.send(current.clone()).await.is_err() {
@@ -234,12 +246,42 @@ async fn player_proxy<'a>(conn: &Connection, bus_name: &'a str) -> zbus::Result<
         .await
 }
 
-/// Escolhe o player tocando; senão, o primeiro pausado.
-async fn active_player(conn: &Connection) -> zbus::Result<Option<Media>> {
-    let dbus = DBusProxy::new(conn).await?;
-    let mut paused = None;
+/// O player a mostrar: o escolhido, se ainda existir; senão, o primeiro
+/// tocando; senão, o primeiro pausado.
+pub fn pick<'a>(players: &'a [Media], pinned: Option<&str>) -> Option<&'a Media> {
+    players
+        .iter()
+        .find(|m| Some(m.bus_name.as_str()) == pinned)
+        .or_else(|| players.iter().find(|m| m.playing))
+        .or_else(|| players.first())
+}
 
-    for name in dbus.list_names().await? {
+/// Algum player além de `pinned` começou a tocar agora? Aí a escolha cai: o
+/// que acabou de começar é o que interessa. Lista antiga vazia (partida,
+/// leitura que falhou) não diz quem começou.
+pub fn other_started(old: &[Media], new: &[Media], pinned: &str) -> bool {
+    !old.is_empty()
+        && new.iter().any(|m| {
+            m.playing
+                && m.bus_name != pinned
+                && !old.iter().any(|o| o.bus_name == m.bus_name && o.playing)
+        })
+}
+
+/// O player seguinte da lista, dando a volta.
+pub fn next_player<'a>(players: &'a [Media], current: &str) -> Option<&'a Media> {
+    let at = players.iter().position(|m| m.bus_name == current)?;
+    players.get((at + 1) % players.len())
+}
+
+/// Em ordem de nome no barramento: a ordem de `ListNames` muda.
+async fn players(conn: &Connection) -> zbus::Result<Vec<Media>> {
+    let dbus = DBusProxy::new(conn).await?;
+    let mut names = dbus.list_names().await?;
+    names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    let mut players = Vec::new();
+
+    for name in &names {
         let name = name.as_str();
         if !name.starts_with(MPRIS_PREFIX) || IGNORED_PLAYERS.contains(&name) {
             continue;
@@ -255,7 +297,14 @@ async fn active_player(conn: &Connection) -> zbus::Result<Option<Media>> {
         }
 
         let metadata = player.metadata().await.unwrap_or_default();
-        let media = Media {
+        let identity = match RootProxy::builder(conn).destination(name)?.build().await {
+            Ok(root) => root.identity().await.ok(),
+            Err(_) => None,
+        };
+        players.push(Media {
+            identity: identity
+                .filter(|i| !i.is_empty())
+                .unwrap_or_else(|| name.trim_start_matches(MPRIS_PREFIX).to_owned()),
             bus_name: name.to_owned(),
             title: string_field(&metadata, "xesam:title").unwrap_or_default(),
             artist: artist_field(&metadata).unwrap_or_default(),
@@ -271,15 +320,10 @@ async fn active_player(conn: &Connection) -> zbus::Result<Option<Media>> {
             } else {
                 None
             },
-        };
-
-        if media.playing {
-            return Ok(Some(media));
-        }
-        paused.get_or_insert(media);
+        });
     }
 
-    Ok(paused)
+    Ok(players)
 }
 
 fn string_field(metadata: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
@@ -337,4 +381,59 @@ fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn player(bus_name: &str, playing: bool) -> Media {
+        Media {
+            bus_name: bus_name.to_owned(),
+            identity: bus_name.to_owned(),
+            title: String::new(),
+            artist: String::new(),
+            playing,
+            art: None,
+            length: None,
+            seek_id: None,
+            pid: None,
+        }
+    }
+
+    fn picked(players: &[Media], pinned: Option<&str>) -> Option<String> {
+        pick(players, pinned).map(|m| m.bus_name.clone())
+    }
+
+    #[test]
+    fn picks_the_pinned_then_the_playing_then_the_first() {
+        let list = [player("a", false), player("b", true), player("c", false)];
+        assert_eq!(picked(&list, None).as_deref(), Some("b"));
+        // A escolha vale mesmo com o player pausado.
+        assert_eq!(picked(&list, Some("c")).as_deref(), Some("c"));
+        // Player escolhido que sumiu não conta.
+        assert_eq!(picked(&list, Some("x")).as_deref(), Some("b"));
+        assert_eq!(picked(&list[..1], None).as_deref(), Some("a"));
+        assert_eq!(picked(&[], None), None);
+    }
+
+    #[test]
+    fn only_a_new_start_of_another_player_drops_the_choice() {
+        let paused = [player("a", false), player("b", false)];
+        let a_plays = [player("a", true), player("b", false)];
+        let b_plays = [player("a", false), player("b", true)];
+        assert!(other_started(&paused, &b_plays, "a"));
+        assert!(!other_started(&paused, &a_plays, "a"));
+        assert!(!other_started(&[], &b_plays, "a"));
+        // Já tocava antes da escolha: continua valendo.
+        assert!(!other_started(&b_plays, &b_plays, "a"));
+    }
+
+    #[test]
+    fn next_player_wraps_around() {
+        let list = [player("a", false), player("b", true)];
+        assert_eq!(next_player(&list, "a").unwrap().bus_name, "b");
+        assert_eq!(next_player(&list, "b").unwrap().bus_name, "a");
+        assert!(next_player(&list, "x").is_none());
+    }
 }

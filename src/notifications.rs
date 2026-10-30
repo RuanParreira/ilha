@@ -25,7 +25,6 @@ const MAX_IMAGE_SIDE: u32 = 96;
 
 #[derive(Debug, Clone)]
 pub struct Notification {
-    pub app: String,
     pub summary: String,
     pub body: String,
     pub icon: Icon,
@@ -113,7 +112,7 @@ type NotifyArgs = (
     i32,
 );
 
-fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notification {
+fn parse((_, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notification {
     let desktop_entry = hint_string(&hints, &["desktop-entry"]);
     let icon = hint_image(&hints, &["image-data", "image_data", "icon_data"])
         .or_else(|| {
@@ -132,7 +131,6 @@ fn parse((app, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notifica
         });
 
     Notification {
-        app,
         summary: strip_markup(&summary),
         // Uma linha só cabe na ilha.
         body: strip_markup(&body)

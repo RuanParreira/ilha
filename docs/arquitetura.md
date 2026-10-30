@@ -19,7 +19,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/app.rs` | `Application` (estado, `update`, `view_window`, subscriptions), modos, avisos |
 | `src/anim.rs` | `Spring` (mola semi-implícita, subpassos de 1/240 s) e `IslandAnim` (largura, altura, fade) |
 | `src/shape.rs` | `canvas::Program` que desenha a silhueta: topo reto, "orelhas" côncavas, cantos de baixo arredondados |
-| `src/media.rs` | MPRIS no D-Bus de sessão: escolhe o player ativo, envia comandos |
+| `src/media.rs` | MPRIS no D-Bus de sessão: lista os players, escolhe qual mostrar (`pick`), envia comandos |
 | `src/battery.rs` | UPower `DisplayDevice` no D-Bus de sistema |
 | `src/camera.rs` | Câmera em uso: inotify em `/dev/video*` (abrir/fechar) + `/proc/*/fd` para saber quem |
 | `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? Qual `app_id` está focado (avisos do Claude só fora do terminal)? Também foca o terminal de uma sessão (`focus`: canal calloop + `zcosmic_toplevel_manager.activate`, casando o título da janela com o `aiTitle` da sessão). |
@@ -52,7 +52,7 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `Mixer` | volume geral + uma barra vertical por app tocando som (até 4), mudo, seletor de saída | 544×288 |
 | `Hardware` | ajustes da placa da saída atual (botão ⚙ no mixer): sliders de cada controle, "Manter PCM e PCM 1 iguais" e "Igualar agora" | 544×256 |
 | `AudioSettings` | configurações de áudio (botão ⚙ no mixer): saída e microfone em menus suspensos, volume/mudo do microfone, atalho para `Hardware` | 544×220 |
-| `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×64 |
+| `Notification` | há notificação na fila (a da frente; 4 s, pausa com o mouse em cima, até 5 na fila) | 380×56 |
 | `Countdown` | timer correndo ou pausado (passa na frente da mídia): aro à esquerda, tempo à direita; tique de 1 s só enquanto corre; no fim, `pw-play` do `alarm-clock-elapsed.oga` e aviso (só o som com a ilha aberta) | 320×32 |
 | `Timer` | página do timer: aro com o tempo, pausar/cancelar, 1/5/15/25 min e pomodoro (25 + 5) | 420×200 |
 | `Hidden` | janela em tela cheia na área ativa (sem região de input) | 190×0 |
@@ -93,7 +93,7 @@ Duas molas (`Motion` em `anim.rs`):
 
 ## Integração com o sistema
 
-- **MPRIS**: match rule em `PropertiesChanged` no path `/org/mpris/MediaPlayer2` + `NameOwnerChanged` filtrado por `org.mpris.MediaPlayer2.*`, debounce de 60 ms, fallback a cada 10 s. Escolhe o primeiro player `Playing`, senão o primeiro `Paused`. Proxies com `CacheProperties::No`.
+- **MPRIS**: match rule em `PropertiesChanged` no path `/org/mpris/MediaPlayer2` + `NameOwnerChanged` filtrado por `org.mpris.MediaPlayer2.*`, debounce de 60 ms, fallback a cada 10 s. Mostra o player escolhido na página (botão com o nome do próximo, só com mais de um); senão, o primeiro `Playing`; senão, o primeiro `Paused`. A escolha cai quando outro player começa a tocar ou, se o escolhido está pausado, quando a ilha fecha. Proxies com `CacheProperties::No`.
 - **Capa**: `mpris:artUrl` só se for `file://` e o arquivo existir. Ao mudar o caminho, `load_art` decodifica em `spawn_blocking`, recorta o centro em quadrado e reduz para 112 px (`ART_PIXELS`); resultado chega em `ArtLoaded` e é descartado se a faixa já mudou. `org.mpris.MediaPlayer2.playerctld` é ignorado (só espelha outro player).
 - **Progresso**: `mpris:length` vem no metadata; `Position` é consultada a cada 1 s apenas com a ilha expandida e mídia com duração. Se o player tem `CanSeek` e `mpris:trackid`, a barra é um slider: arrastar só atualiza a tela (`seek_drag`); soltar chama `SetPosition(trackid, µs)`.
 - **UPower**: `PropertiesChanged` no `DisplayDevice`, fallback 60 s. Se `IsPresent` for falso (desktop), a stream termina sem emitir nada.
