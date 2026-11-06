@@ -1,7 +1,7 @@
 //! Mascote do Claude Code em pixel art: um slime laranja com um brotinho na
 //! cabeça (desenho próprio). Pensando, olha para um balão com bolinhas que
-//! acendem; usando ferramentas, cada família tem um adereço (capacete e
-//! martelo nos comandos, lápis ao editar, lupa ao ler/buscar, antena na web,
+//! acendem; usando ferramentas, cada família tem um adereço (notebook nos
+//! comandos, lápis ao editar, lupa ao ler/buscar, globo na web,
 //! ajudantes nos subagentes); esperando aprovação, acena com um "!";
 //! compactando o contexto, varre com uma vassourinha levantando poeira; ao
 //! terminar um turno, pula com estrelinhas; quando uma ferramenta falha, toma
@@ -30,7 +30,7 @@ use crate::claude::Tool;
 pub const FRAME: Duration = Duration::from_millis(150);
 
 /// Grade total, em pixels de arte: o corpo à esquerda, espaço à direita para
-/// o balão, o martelo e os "z".
+/// o balão, o notebook e os "z".
 pub const COLS: i32 = 17;
 pub const ROWS: i32 = 11;
 
@@ -70,9 +70,6 @@ const CLEAR_HOPS: [i32; 5] = [-2, -2, 0, -1, 0];
 const LEAVE_WAVE: u32 = 4;
 /// Coração 5×4 do carinho.
 const HEART: [&str; 4] = ["hh.hh", "hhhhh", ".hhh.", "..h.."];
-/// Capacete de obra, das linhas -1 a 2 do sprite (cobre o topo do corpo). As
-/// folhas do brotinho escapam por cima. `y` amarelo, `Y` friso claro.
-const HAT: [&str; 4] = ["....g.g....", "....yYy....", "...yyYyy...", ".yyyyyyyyy."];
 /// Linha (na grade) onde o sprite começa: sobra espaço em cima para pular.
 const TOP: i32 = 2;
 /// Colunas dos olhos (esquerdo, direito) e a linha de cima deles, no sprite.
@@ -86,8 +83,31 @@ const BUBBLE: (i32, i32) = (9, 4);
 /// "z" de 4×4 dos sonhos.
 const ZED: [&str; 4] = ["zzzz", "..z.", ".z..", "zzzz"];
 
-/// Antena (no lugar do brotinho) quando o Claude está na internet.
-const ANTENNA_X: i32 = 5;
+/// Notebook de perfil no chão, à direita, aberto para o slime: só o traço
+/// cinza da tampa inclinada para trás e da base (`m`), com o brilho na
+/// quina (`h`). De frente para a câmera, ele parecia digitar num notebook
+/// virado para a gente; com tela colorida, parecia outra coisa; de perfil na
+/// altura da boca, um cigarro.
+const LAPTOP: [&str; 6] = [
+    "......h", "......m", ".....hm", ".....m.", ".....m.", ".mmmmm.",
+];
+const LAPTOP_AT: (i32, i32) = (10, 5);
+/// Patinha (2 px) ligada ao corpo: batendo, fica sobre o teclado; entre uma
+/// tecla e outra, levanta uma linha.
+const PAW_X: i32 = 11;
+const KEYS_ROW: i32 = LAPTOP_AT.1 + 4;
+/// Digitação em rajadas: `TYPE_BURST` quadros batendo, o resto parado.
+const TYPE_CYCLE: u32 = 8;
+const TYPE_BURST: u32 = 6;
+/// Globo da web em traço, como o ícone de "internet": contorno, equador e
+/// meridianos. Fica parado (girar só os meridianos parecia o miolo
+/// escorregando); quem se mexe é o slime, olhando para ele.
+const GLOBE: [&str; 7] = [
+    "..###..", ".#.#.#.", "#..#..#", "#######", "#..#..#", ".#.#.#.", "..###..",
+];
+const GLOBE_AT: (i32, i32) = (10, 0);
+/// Lugares do globo onde um pontinho "achado" acende, um por vez.
+const PINGS: [(i32, i32); 4] = [(2, 2), (4, 4), (5, 2), (1, 4)];
 /// Ajudante (subagente): mini slime 3×3 com um olho.
 const BUDDY: [&str; 3] = [".m.", "mem", "mmm"];
 
@@ -129,16 +149,15 @@ enum Ink {
     Shine,
     Eye,
     Sprout,
-    Hat,
-    HatShine,
+    Yellow,
     Handle,
     Metal,
     Cloud,
     /// Bolinha do balão ainda apagada; texto no papel.
     Dot,
-    /// Faíscas do martelo, ondas e os "z".
+    /// Poeirinha e os "z".
     Mark,
-    /// Exclamação, ponta da antena, estrelinhas.
+    /// Exclamação e estrelinhas.
     Alert,
     /// Ajudante azul (o outro é verde, `Sprout`).
     Buddy,
@@ -176,12 +195,12 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
     let phase = |every: u32| (frame / every) % 2 == 1;
     // Quanto o corpo sobe neste quadro.
     let dy = match pose {
-        // Sobe com o martelo e desce batendo.
-        Pose::Working(Tool::Build) if phase(2) => -1,
         Pose::Waiting if phase(4) => -1,
         // Pulos de alegria.
         Pose::Celebrating if phase(2) => -2,
         Pose::Petted if phase(2) => -1,
+        // Na web: lê um tempo e dá um pulinho curioso olhando para o globo.
+        Pose::Working(Tool::Web) if frame % 8 == 4 || frame % 8 == 5 => -1,
         // Depois de acenar, afunda duas linhas por quadro.
         Pose::Leaving if frame >= LEAVE_WAVE => 2 * (frame - LEAVE_WAVE + 1) as i32,
         Pose::Cleared if frame >= CLEAR_SHINE => CLEAR_HOPS
@@ -201,20 +220,9 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
     let sit = i32::from(squash || matches!(pose, Pose::Startled | Pose::Bored | Pose::Napping));
     // Bocejo: uns 2 s a cada 6.
     let yawn = pose == Pose::Bored && frame % 40 >= 26;
-    // A touquinha não divide a cabeça com o capacete nem com a antena.
-    let cap = night && !matches!(pose, Pose::Working(Tool::Build | Tool::Web));
-    // Cabeça: brotinho (murcho dormindo), capacete ou antena.
+    // Cabeça: touquinha ou brotinho (murcho dormindo).
     match pose {
-        Pose::Working(Tool::Build) => {}
-        Pose::Working(Tool::Web) => {
-            let tip = if phase(2) { Ink::Alert } else { Ink::Metal };
-            out.extend([
-                (ANTENNA_X, TOP - 1 + sit + dy, tip),
-                (ANTENNA_X, TOP + sit + dy, Ink::Metal),
-                (ANTENNA_X, TOP + 1 + sit + dy, Ink::Metal),
-            ]);
-        }
-        _ if cap => {}
+        _ if night => {}
         Pose::Sleeping | Pose::Napping => {
             stamp(&mut out, &SPROUT_DOWN, 0, TOP + sit + dy, |_| Ink::Sprout)
         }
@@ -225,33 +233,26 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
         'h' => Ink::Shine,
         _ => Ink::Body,
     });
-    if cap {
+    if night {
         stamp(&mut out, &NIGHTCAP, 0, TOP + sit + dy, |c| match c {
             'w' => Ink::Cloud,
             _ => Ink::Cap,
         });
     }
-    if pose == Pose::Working(Tool::Build) {
-        stamp(&mut out, &HAT, 0, TOP - 1 + sit + dy, |c| match c {
-            'g' => Ink::Sprout,
-            'Y' => Ink::HatShine,
-            _ => Ink::Hat,
-        });
-    }
-
     // Olhos: abertos têm 2 pixels de altura; fechados, 2 de largura na linha
     // de baixo (piscando ou dormindo); felizes, um "^".
     let blink = matches!(pose, Pose::Idle | Pose::Thinking) && frame % 27 == 26;
     let closed = blink || yawn || matches!(pose, Pose::Sleeping | Pose::Napping);
-    // Olha para o adereço à direita (o martelo, só de vez em quando).
+    // Olha para o adereço à direita.
     let look = match pose {
-        Pose::Working(Tool::Build) => i32::from(phase(8)),
         Pose::Thinking | Pose::Working(_) | Pose::Sweeping => 1,
         _ => 0,
     };
     for (i, col) in EYES.into_iter().enumerate() {
         let x = col + look;
-        let y = TOP + EYE_ROW + dy;
+        // Na web, olha para cima, para o globo, no pulinho.
+        let up = i32::from(pose == Pose::Working(Tool::Web) && frame % 8 >= 4);
+        let y = TOP + EYE_ROW + dy - up;
         if matches!(pose, Pose::Petted | Pose::Leaving)
             || (pose == Pose::Cleared && frame >= CLEAR_SWEEP)
         {
@@ -329,29 +330,15 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
             }
             out.push((BUBBLE.0, BUBBLE.1, Ink::Cloud));
         }
-        // Martelo erguido ou batendo (com faíscas), na mão direita.
+        // Programando: a patinha bate no teclado em rajadas.
         Pose::Working(Tool::Build) => {
-            if dy < 0 {
-                out.extend([
-                    (10, 4, Ink::Metal),
-                    (11, 4, Ink::Metal),
-                    (12, 4, Ink::Metal),
-                    (11, 5, Ink::Handle),
-                    (11, 6, Ink::Handle),
-                ]);
-            } else {
-                out.extend([
-                    (10, 7, Ink::Handle),
-                    (11, 7, Ink::Handle),
-                    (12, 7, Ink::Handle),
-                    (13, 6, Ink::Metal),
-                    (13, 7, Ink::Metal),
-                    (13, 8, Ink::Metal),
-                    (15, 6, Ink::Mark),
-                    (15, 9, Ink::Mark),
-                    (16, 7, Ink::Mark),
-                ]);
-            }
+            stamp(&mut out, &LAPTOP, LAPTOP_AT.0, LAPTOP_AT.1, |c| match c {
+                'h' => Ink::Cloud,
+                _ => Ink::Metal,
+            });
+            let pressing = frame % TYPE_CYCLE < TYPE_BURST && frame % 2 == 0;
+            let y = if pressing { KEYS_ROW } else { KEYS_ROW - 1 };
+            out.extend([(PAW_X, y, Ink::Body), (PAW_X + 1, y, Ink::Body)]);
         }
         // Lápis escrevendo uma linha num papel.
         Pose::Working(Tool::Write) => {
@@ -364,8 +351,8 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
             out.extend((12..x).map(|lx| (lx, 9, Ink::Dot)));
             out.extend([
                 (x, 9, Ink::Eye),
-                (x, 8, Ink::Hat),
-                (x + 1, 7, Ink::Hat),
+                (x, 8, Ink::Yellow),
+                (x + 1, 7, Ink::Yellow),
                 (x + 1, 6, Ink::Shine),
             ]);
         }
@@ -383,11 +370,13 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
                 (cx - 2, cy + 2, Ink::Handle),
             ]);
         }
-        // Ondas saindo da antena, uma por vez.
+        // Globo parado; um pontinho acende em um lugar diferente a cada
+        // pulinho do slime, como quem achou alguma coisa.
         Pose::Working(Tool::Web) => {
-            for i in 0..(frame % 4) as i32 {
-                let x = 10 + i * 2;
-                out.extend([(x, 1, Ink::Mark), (x + 1, 2, Ink::Mark), (x, 3, Ink::Mark)]);
+            stamp(&mut out, &GLOBE, GLOBE_AT.0, GLOBE_AT.1, |_| Ink::Cloud);
+            if frame % 8 >= 4 {
+                let (x, y) = PINGS[(frame / 8) as usize % PINGS.len()];
+                out.push((GLOBE_AT.0 + x, GLOBE_AT.1 + y, Ink::Alert));
             }
         }
         // Dois ajudantes pulando alternados.
@@ -442,8 +431,8 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
             if frame < CLEAR_SWEEP {
                 let x = 13 - 2 * frame as i32;
                 out.extend((2..=7).map(|y| (x, y, Ink::Handle)));
-                out.extend((x - 1..=x + 1).map(|bx| (bx, 8, Ink::Hat)));
-                out.extend((x - 2..=x + 2).map(|bx| (bx, 9, Ink::Hat)));
+                out.extend((x - 1..=x + 1).map(|bx| (bx, 8, Ink::Yellow)));
+                out.extend((x - 2..=x + 2).map(|bx| (bx, 9, Ink::Yellow)));
                 out.extend([(x + 3, 9, Ink::Dot), (x + 4, 8, Ink::Dot)]);
             } else if frame < CLEAR_SHINE {
                 let x0 = if frame == CLEAR_SWEEP { 2 } else { 6 };
@@ -494,8 +483,8 @@ fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec
                 (12 + s, 7, Ink::Handle),
                 (12 + s, 8, Ink::Handle),
             ]);
-            out.extend((11 + s..=13 + s).map(|x| (x, 9, Ink::Hat)));
-            out.extend((10 + s..=14 + s).map(|x| (x, 10, Ink::Hat)));
+            out.extend((11 + s..=13 + s).map(|x| (x, 9, Ink::Yellow)));
+            out.extend((10 + s..=14 + s).map(|x| (x, 10, Ink::Yellow)));
             let dust: [(i32, i32); 2] = if s == 0 {
                 [(16, 9), (15, 7)]
             } else {
@@ -589,8 +578,7 @@ impl Mascot {
             Ink::Shine => Color::from_rgb(1.0, 0.86, 0.76),
             Ink::Eye => Color::from_rgb(0.16, 0.1, 0.08),
             Ink::Sprout => Color::from_rgb(0.45, 0.78, 0.42),
-            Ink::Hat => Color::from_rgb(0.98, 0.76, 0.18),
-            Ink::HatShine => Color::from_rgb(1.0, 0.91, 0.55),
+            Ink::Yellow => Color::from_rgb(0.98, 0.76, 0.18),
             Ink::Handle => Color::from_rgb(0.58, 0.38, 0.22),
             Ink::Metal => Color::from_rgb(0.7, 0.73, 0.78),
             Ink::Cloud => Color::from_rgb(0.95, 0.95, 0.95),
@@ -603,9 +591,20 @@ impl Mascot {
             Ink::Heart => Color::from_rgb(1.0, 0.42, 0.55),
             Ink::Cap => Color::from_rgb(0.38, 0.48, 0.9),
         };
+        // O tiny-skia entra em pânico com canal fora de 0..1 (ou NaN): o
+        // alpha vem do fade da ilha, e a cor do corpo, de mistura de tons.
+        let unit = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
         Color {
-            a: self.alpha,
-            ..rgb
+            r: unit(rgb.r),
+            g: unit(rgb.g),
+            b: unit(rgb.b),
+            a: unit(self.alpha),
         }
     }
 }
@@ -725,19 +724,45 @@ mod tests {
     }
 
     #[test]
-    fn working_wears_the_hat_and_swings() {
-        let down = pixels(Pose::Working(Tool::Build), 0, false, false, false);
-        let up = pixels(Pose::Working(Tool::Build), 2, false, false, false);
-        assert!(down.iter().any(|p| p.2 == Ink::Hat));
-        // O brotinho só aparece por cima do capacete.
-        let top = down.iter().filter(|p| p.2 == Ink::Hat).map(|p| p.1).min();
-        assert!(
-            down.iter()
-                .filter(|p| p.2 == Ink::Sprout)
-                .all(|p| Some(p.1) < top)
-        );
-        let metal = |px: &[(i32, i32, Ink)]| px.iter().find(|p| p.2 == Ink::Metal).map(|p| p.1);
-        assert!(metal(&up) < metal(&down));
+    fn working_types_on_the_notebook() {
+        let at = |frame| pixels(Pose::Working(Tool::Build), frame, false, false, false);
+        // A patinha bate digitando e descansa entre as rajadas.
+        let down = |frame| at(frame).contains(&(PAW_X, KEYS_ROW, Ink::Body));
+        assert!(down(0) && !down(1) && down(2));
+        assert!(!down(TYPE_BURST));
+        // Tampa e base não mudam.
+        let metal = |frame| {
+            at(frame)
+                .into_iter()
+                .filter(|p| matches!(p.2, Ink::Metal | Ink::Cloud))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(metal(0), metal(5));
+    }
+
+    #[test]
+    fn web_looks_up_at_the_still_globe() {
+        let at = |frame| pixels(Pose::Working(Tool::Web), frame, false, false, false);
+        let globe = |frame: u32| -> Vec<_> {
+            at(frame)
+                .into_iter()
+                .filter(|p| p.0 >= GLOBE_AT.0 && p.2 == Ink::Cloud)
+                .collect()
+        };
+        // O globo não mexe; o pontinho acende e muda de lugar.
+        assert_eq!(globe(0), globe(5));
+        let ping = |frame| at(frame).into_iter().find(|p| p.2 == Ink::Alert);
+        assert!(ping(0).is_none());
+        assert!(ping(4).is_some() && ping(4) != ping(12));
+        // No pulinho, o corpo sobe e os olhos olham para cima.
+        let top_eye = |frame| {
+            at(frame)
+                .into_iter()
+                .filter(|p| p.2 == Ink::Eye)
+                .map(|p| p.1)
+                .min()
+        };
+        assert!(top_eye(4) < top_eye(0));
     }
 
     #[test]
@@ -810,9 +835,6 @@ mod tests {
         let px = pixels(Pose::Idle, 0, false, true, false);
         assert!(px.iter().any(|p| p.2 == Ink::Cap));
         assert!(px.iter().all(|p| p.2 != Ink::Sprout));
-        // O capacete fica sem touquinha.
-        let hat = pixels(Pose::Working(Tool::Build), 0, false, true, false);
-        assert!(hat.iter().all(|p| p.2 != Ink::Cap));
     }
 
     #[test]
@@ -820,7 +842,7 @@ mod tests {
         let bristles = |frame| {
             pixels(Pose::Sweeping, frame, false, false, false)
                 .iter()
-                .filter(|p| p.2 == Ink::Hat)
+                .filter(|p| p.2 == Ink::Yellow)
                 .map(|p| p.0)
                 .min()
         };

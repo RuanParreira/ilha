@@ -6,8 +6,8 @@ use std::time::Instant;
 const SUBSTEP: f32 = 1.0 / 240.0;
 /// O conteúdo novo entra devagar; o antigo sai mais rápido para não
 /// disputar espaço com o novo.
-const FADE_IN_SECS: f32 = 0.32;
-const FADE_OUT_SECS: f32 = 0.18;
+const FADE_IN_SECS: f32 = 0.42;
+const FADE_OUT_SECS: f32 = 0.22;
 /// Escala da mola do hover (ver `IslandAnim::hover`).
 const HOVER_SPAN: f32 = 100.0;
 
@@ -19,18 +19,24 @@ pub struct Motion {
 }
 
 impl Motion {
-    /// Razão de amortecimento ≈ 0.78: passa um pouco do alvo e volta, como a
+    /// Razão de amortecimento ≈ 0.8: passa um pouco do alvo e volta, como a
     /// ilha do iPhone. Usada ao abrir/fechar com o mouse.
     pub const SNAPPY: Motion = Motion {
-        stiffness: 320.0,
-        damping: 28.0,
+        stiffness: 190.0,
+        damping: 22.0,
     };
     /// Criticamente amortecida, mais lenta e sem passar do alvo. Usada nas
     /// trocas sozinhas (relógio ↔ mídia ↔ aviso ↔ escondida), que não são
     /// resposta a um gesto e ficavam secas com a mola rápida.
     pub const SOFT: Motion = Motion {
-        stiffness: 110.0,
-        damping: 21.0,
+        stiffness: 75.0,
+        damping: 17.0,
+    };
+    /// Hover na ilha fechada: crescimento curto, com um balanço leve
+    /// (razão ≈ 0.85), mais macio que abrir.
+    pub const HOVER: Motion = Motion {
+        stiffness: 160.0,
+        damping: 21.5,
     };
 }
 
@@ -114,7 +120,7 @@ impl IslandAnim {
 
     pub fn set_hover(&mut self, on: bool) {
         self.hover
-            .set_target(if on { HOVER_SPAN } else { 0.0 }, Motion::SNAPPY);
+            .set_target(if on { HOVER_SPAN } else { 0.0 }, Motion::HOVER);
     }
 
     /// Progresso do hover: 0 = normal, 1 = crescida (passa um pouco no
@@ -136,12 +142,12 @@ impl IslandAnim {
 
     /// Opacidade do conteúdo novo, com easing.
     pub fn fade_in(&self) -> f32 {
-        smoothstep(0.0, 1.0, self.fade_in)
+        smootherstep(self.fade_in)
     }
 
     /// Opacidade do conteúdo antigo, com easing.
     pub fn fade_out(&self) -> f32 {
-        smoothstep(0.0, 1.0, self.fade_out)
+        smootherstep(self.fade_out)
     }
 
     pub fn step(&mut self, now: Instant) {
@@ -174,4 +180,13 @@ impl IslandAnim {
 pub fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Easing de quinta ordem: começa e termina com velocidade e aceleração
+/// zero, mais macio que o `smoothstep` nas pontas.
+fn smootherstep(x: f32) -> f32 {
+    let t = x.clamp(0.0, 1.0);
+    // Em f32 o polinômio passa de 1 perto do fim (1.0000001), e o tiny-skia
+    // entra em pânico com alpha acima de 1.
+    (t * t * t * (t * (t * 6.0 - 15.0) + 10.0)).min(1.0)
 }

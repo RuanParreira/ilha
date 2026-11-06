@@ -28,6 +28,7 @@ use cosmic::widget::{self, button, container, icon, mouse_area, text};
 use cosmic::{Application, Apply, Element};
 use futures::SinkExt;
 
+use crate::agenda::{self, Agenda, Reminder};
 use crate::alsa;
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
@@ -154,6 +155,12 @@ const MIXER_MENU_TOP: f32 = 140.0;
 const ART_PIXELS: u32 = 296;
 /// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
 const EVENT_DURATION: Duration = Duration::from_secs(3);
+/// Lembrete de compromisso fica mais tempo: é para ler.
+const AGENDA_EVENT_DURATION: Duration = Duration::from_secs(8);
+/// Som do lembrete na hora do compromisso.
+const AGENDA_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga";
+/// Compromissos listados ao lado do mês (o resto vira "+N").
+const AGENDA_SHOWN: usize = 3;
 const NOTIFICATION_DURATION: Duration = Duration::from_secs(4);
 /// Com o mouse sobre a notificação, confere de novo depois deste tempo.
 const NOTIFICATION_HOVER_RECHECK: Duration = Duration::from_millis(1500);
@@ -337,6 +344,11 @@ enum Event {
     Low(u8),
     /// Timer acabou (texto: "Tempo esgotado", "Hora da pausa"...).
     TimerDone(&'static str),
+    /// Lembrete de compromisso: `now` na hora, senão `agenda::HEADS_UP` antes.
+    Agenda {
+        title: String,
+        now: bool,
+    },
     /// Saída de áudio padrão mudou (ex.: fone conectado): nome curto e ícone.
     Output {
         name: String,
@@ -423,6 +435,9 @@ struct Ilha {
     pose_changes: Vec<(Pose, Instant)>,
     /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
     debug_pose: Option<Pose>,
+    /// Debug: `ILHA_DEBUG_MASCOT=tour` passa por todas as poses, a partir
+    /// deste instante.
+    debug_tour: Option<Instant>,
     /// Debug: sessões fingidas, uma por pose (`ILHA_DEBUG_SESSIONS`).
     debug_sessions: Vec<Pose>,
     /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
@@ -431,6 +446,17 @@ struct Ilha {
     debug_night: bool,
     /// Mês exibido no calendário, relativo ao atual.
     month_offset: i32,
+    /// Compromissos marcados no calendário.
+    agenda: Agenda,
+    /// Dia escolhido na página do calendário (`None`: hoje).
+    picked_day: Option<NaiveDate>,
+    /// Compromisso sendo digitado: título e hora.
+    draft_title: String,
+    draft_time: String,
+    /// A hora digitada não deu para entender.
+    draft_bad_time: bool,
+    /// Até quando os lembretes já foram checados.
+    reminded_until: chrono::NaiveDateTime,
     /// Fila de notificações; a da frente é a exibida.
     notifications: VecDeque<Notification>,
     /// Série do temporizador da notificação exibida.
@@ -508,6 +534,12 @@ pub enum Message {
     TimerCancel,
     TimerTick,
     ShiftMonth(i32),
+    /// Escolhe um dia no calendário (para ver e marcar compromissos).
+    PickDay(NaiveDate),
+    DraftTitle(String),
+    DraftTime(String),
+    AddEntry,
+    RemoveEntry(agenda::Entry),
     NotificationClicked,
     NotificationReceived(Notification),
     NotificationExpired(u64),
@@ -636,8 +668,11 @@ impl Ilha {
     fn content_size(&self, mode: Mode) -> (f32, f32) {
         let (w, h) = mode.size();
         // A contagem da bandeja é um número curto, sem reticências; vazia,
-        // não há o que acompanhar.
+        // não há o que acompanhar. Os pontinhos de privacidade ficam presos à
+        // borda direita, então também acompanham.
+        let (mic, cam) = self.privacy();
         let follows = matches!(mode, Mode::Media | Mode::Event | Mode::Countdown)
+            || (mode.is_closed() && (mic || cam))
             || (mode == Mode::Compact
                 && (self.badge_pose().is_some()
                     || !self.slimes().is_empty()
@@ -767,6 +802,8 @@ impl Ilha {
         // Na próxima abertura, volta ao player e ao mês atual.
         self.page = Page::Player;
         self.month_offset = 0;
+        self.picked_day = None;
+        self.draft_bad_time = false;
         // Escolha de um player pausado só vale enquanto está aberta: fechada,
         // a ilha mostra o que está tocando.
         let media = if self.media.as_ref().is_some_and(|m| !m.playing) {
@@ -797,9 +834,14 @@ impl Ilha {
     fn show_event(&mut self, event: Event) -> Task<Message> {
         self.event_seq += 1;
         let seq = self.event_seq;
+        let duration = if matches!(event, Event::Agenda { .. }) {
+            AGENDA_EVENT_DURATION
+        } else {
+            EVENT_DURATION
+        };
         self.event = Some((event, seq));
         cosmic::task::future(async move {
-            tokio::time::sleep(EVENT_DURATION).await;
+            tokio::time::sleep(duration).await;
             Message::EventExpired(seq)
         })
     }
@@ -1036,6 +1078,9 @@ impl Ilha {
     /// Pose do mascote; `None` sem logs do Claude Code.
     fn mascot_pose(&self) -> Option<Pose> {
         let stats = self.claude.as_ref()?;
+        if let Some(start) = self.debug_tour {
+            return Some(tour_at(start.elapsed()).0);
+        }
         if self.debug_pose.is_some() {
             return self.debug_pose;
         }
@@ -1139,6 +1184,10 @@ impl Ilha {
             pose,
             // O carinho conta do clique: o coração sempre sobe do começo.
             t: match (self.petted, ended) {
+                // No tour, cada pose conta do começo dela.
+                _ if self.debug_tour.is_some() => {
+                    tour_at(self.debug_tour.unwrap().elapsed()).1.as_secs_f32()
+                }
                 (Some(at), _) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
                 (_, Some(at)) if matches!(pose, Pose::Leaving | Pose::Cleared) => {
                     at.elapsed().unwrap_or_default().as_secs_f32()
@@ -1500,6 +1549,33 @@ impl Ilha {
         }))
     }
 
+    /// Lembretes de compromisso que deram a hora desde a última checagem.
+    fn check_agenda(&mut self) -> Task<Message> {
+        let now = self.now.naive_local();
+        // Voltando de uma suspensão, lembrete velho não vale mais.
+        let since = self.reminded_until.max(now - chrono::TimeDelta::minutes(5));
+        self.reminded_until = now;
+        let Some(reminder) = self.agenda.due(since, now).pop() else {
+            return Task::none();
+        };
+        let (title, now) = match reminder {
+            Reminder::Soon(title) => (title, false),
+            Reminder::Now(title) => (title, true),
+        };
+        if now {
+            let mut cmd = std::process::Command::new("pw-play");
+            cmd.arg(AGENDA_SOUND);
+            if let Err(err) = crate::spawn_detached(&mut cmd) {
+                tracing::warn!(?err, "não consegui tocar o som do lembrete");
+            }
+        }
+        // Aberta, o aviso a fecharia por uns segundos; fica só o som.
+        if self.open {
+            return Task::none();
+        }
+        self.show_event(Event::Agenda { title, now })
+    }
+
     fn timer_color(t: &timer::Timer) -> Color {
         if t.kind == timer::Kind::Break {
             BATTERY_GREEN
@@ -1687,6 +1763,23 @@ impl Ilha {
         let white = tint(Color::WHITE);
         let (icon_name, indicator): (&str, Element<'a, Message>) = match event {
             Event::TimerDone(label) => ("alarm-symbolic", text::body(*label).into()),
+            Event::Agenda { title, now } => (
+                "x-office-calendar-symbolic",
+                widget::row::with_children(vec![
+                    container(text::body(title.as_str()).ellipsize(ONE_LINE))
+                        .max_width(OUTPUT_NAME_MAX)
+                        .into(),
+                    text::body(if *now {
+                        "agora".to_owned()
+                    } else {
+                        format!("em {} min", agenda::HEADS_UP.num_minutes())
+                    })
+                    .class(cosmic::theme::Text::Color(tint(TODAY_BLUE)))
+                    .into(),
+                ])
+                .spacing(6)
+                .into(),
+            ),
             Event::Output { name, icon } => (
                 icon,
                 container(text::body(name.as_str()).ellipsize(ONE_LINE))
@@ -1862,6 +1955,7 @@ impl Ilha {
     /// Mês: a grade à esquerda e, à direita, o dia de hoje em destaque.
     fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
         let today = self.now.date_naive();
+        let picked = self.picked_day.unwrap_or(today);
         let start = calendar::month_start(today, self.month_offset);
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.45 * alpha);
 
@@ -1915,7 +2009,16 @@ impl Ilha {
                 widget::row::with_children(
                     week.iter()
                         .map(|day| {
-                            day_cell(*day, day.month() == start.month(), *day == today, alpha)
+                            day_cell(
+                                *day,
+                                DayLook {
+                                    in_month: day.month() == start.month(),
+                                    today: *day == today,
+                                    picked: *day == picked,
+                                    marked: self.agenda.has(*day),
+                                },
+                                alpha,
+                            )
                         })
                         .collect::<Vec<Element<'_, Message>>>(),
                 )
@@ -1926,35 +2029,94 @@ impl Ilha {
             .spacing(3)
             .width(Length::Fixed(MONTH_GRID));
 
-        let side = widget::column::with_children(vec![
-            text::title1(today.day().to_string())
-                .size(64)
+        let side = self.day_agenda(picked, picked == today, alpha);
+
+        widget::row::with_children(vec![grid.into(), divider(MONTH_DIVIDER, alpha), side])
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .into()
+    }
+
+    /// Ao lado do mês: o dia escolhido, os compromissos dele e o campo para
+    /// marcar um novo.
+    fn day_agenda(&self, day: NaiveDate, today: bool, alpha: f32) -> Element<'_, Message> {
+        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.45 * alpha);
+        let number_color = if today { TODAY_BLUE } else { Color::WHITE };
+        let head = widget::row::with_children(vec![
+            text::title1(day.day().to_string())
+                .size(40)
                 .font(cosmic::font::bold())
                 .class(cosmic::theme::Text::Color(Color {
                     a: alpha,
-                    ..TODAY_BLUE
+                    ..number_color
                 }))
                 .into(),
-            text::heading(calendar::weekday_name(today)).size(15).into(),
-            text::caption(format!(
-                "{} de {}",
-                calendar::MONTHS[today.month0() as usize],
-                today.year()
-            ))
-            .class(cosmic::theme::Text::Color(dim))
+            widget::column::with_children(vec![
+                text::heading(calendar::weekday_name(day)).size(15).into(),
+                text::caption(format!(
+                    "{} de {}",
+                    calendar::MONTHS[day.month0() as usize],
+                    day.year()
+                ))
+                .class(cosmic::theme::Text::Color(dim))
+                .into(),
+            ])
             .into(),
         ])
-        .spacing(2)
-        .width(Length::Fill)
-        .align_x(Alignment::Center);
+        .spacing(10)
+        .align_y(Alignment::Center);
 
-        widget::row::with_children(vec![
-            grid.into(),
-            divider(MONTH_DIVIDER, alpha),
-            side.into(),
+        let entries: Vec<&agenda::Entry> = self.agenda.on(day).collect();
+        let mut list: Vec<Element<'_, Message>> = entries
+            .iter()
+            .take(AGENDA_SHOWN)
+            .map(|e| agenda_row(e, alpha))
+            .collect();
+        if entries.is_empty() {
+            list.push(
+                text::caption("Nada marcado")
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            );
+        } else if entries.len() > AGENDA_SHOWN {
+            list.push(
+                text::caption(format!("+{}", entries.len() - AGENDA_SHOWN))
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            );
+        }
+
+        let form = widget::row::with_children(vec![
+            agenda_field(
+                "Novo compromisso",
+                &self.draft_title,
+                Message::DraftTitle,
+                false,
+                alpha,
+            )
+            .width(Length::Fill)
+            .into(),
+            agenda_field(
+                "hora",
+                &self.draft_time,
+                Message::DraftTime,
+                self.draft_bad_time,
+                alpha,
+            )
+            .width(Length::Fixed(58.0))
+            .into(),
+            small_icon_button("list-add-symbolic", Message::AddEntry, alpha),
         ])
-        .spacing(14)
-        .align_y(Alignment::Center)
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        widget::column::with_children(vec![
+            head.into(),
+            widget::column::with_children(list).spacing(4).into(),
+            form.into(),
+        ])
+        .spacing(12)
+        .width(Length::Fill)
         .into()
     }
 
@@ -2095,17 +2257,37 @@ impl Ilha {
         let month = calendar::short_month(today);
         let days = (-HOME_DAYS_AROUND..=HOME_DAYS_AROUND)
             .map(|offset| {
+                let day = today + chrono::TimeDelta::days(offset);
                 home_day(
-                    today + chrono::TimeDelta::days(offset),
+                    day,
                     offset.unsigned_abs() as usize,
+                    self.agenda.has(day),
                     alpha,
                 )
             })
             .collect::<Vec<Element<'_, Message>>>();
+        let mut title: Vec<Element<'_, Message>> = vec![
+            text::title3(format!("{month}."))
+                .font(cosmic::font::bold())
+                .into(),
+        ];
+        // Próximo compromisso ao lado do mês.
+        if let Some(entry) = self.agenda.next(self.now.naive_local()) {
+            let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
+            title.push(
+                text::caption(format!("{} · {}", entry.title, when(entry, today)))
+                    .class(cosmic::theme::Text::Color(dim))
+                    .ellipsize(ONE_LINE)
+                    .width(Length::Fill)
+                    .align_x(Alignment::End)
+                    .into(),
+            );
+        }
         mouse_area(
             widget::column::with_children(vec![
-                text::title3(format!("{month}."))
-                    .font(cosmic::font::bold())
+                widget::row::with_children(title)
+                    .spacing(10)
+                    .align_y(Alignment::Center)
                     .into(),
                 widget::row::with_children(days)
                     .align_y(Alignment::Start)
@@ -2698,9 +2880,27 @@ fn island_rect((w, h): (f32, f32)) -> Rectangle {
     }
 }
 
-/// Dia do calendário: hoje num círculo azul, fim de semana apagado. Dias de
-/// outros meses ficam em branco (a grade continua com 6 semanas).
-fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<'static, Message> {
+/// Como um dia aparece na grade do mês.
+#[derive(Clone, Copy)]
+struct DayLook {
+    in_month: bool,
+    today: bool,
+    /// Escolhido para ver/marcar compromissos.
+    picked: bool,
+    /// Tem compromisso.
+    marked: bool,
+}
+
+/// Dia do calendário: hoje num círculo azul, o escolhido num anel, fim de
+/// semana apagado, pontinho embaixo se tem compromisso. Dias de outros meses
+/// ficam em branco (a grade continua com 6 semanas). Clicar escolhe o dia.
+fn day_cell(day: NaiveDate, look: DayLook, alpha: f32) -> Element<'static, Message> {
+    let DayLook {
+        in_month,
+        today,
+        picked,
+        marked,
+    } = look;
     if !in_month {
         return widget::Space::new()
             .width(Length::Fill)
@@ -2714,6 +2914,34 @@ fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<
         1.0,
         if weekend && !today { 0.5 } else { 1.0 } * alpha,
     );
+    let dot_color = if today {
+        Color::from_rgba(1.0, 1.0, 1.0, alpha)
+    } else {
+        Color {
+            a: alpha,
+            ..TODAY_BLUE
+        }
+    };
+    let dot = container(
+        container(widget::Space::new())
+            .width(Length::Fixed(3.0))
+            .height(Length::Fixed(3.0))
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    background: marked.then(|| dot_color.into()),
+                    border: Border {
+                        radius: 1.5.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            })),
+    )
+    .width(Length::Fixed(DAY_CELL))
+    .height(Length::Fixed(DAY_CELL))
+    .padding(cosmic::iced::padding::bottom(3))
+    .align_x(Alignment::Center)
+    .align_y(Alignment::End);
     let number =
         container(text::caption(day.day().to_string()).class(cosmic::theme::Text::Color(fg)))
             .width(Length::Fixed(DAY_CELL))
@@ -2731,15 +2959,121 @@ fn day_cell(day: NaiveDate, in_month: bool, today: bool, alpha: f32) -> Element<
                     }),
                     border: Border {
                         radius: (DAY_CELL / 2.0).into(),
-                        ..Default::default()
+                        width: if picked && !today { 1.0 } else { 0.0 },
+                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.5 * alpha),
                     },
                     ..Default::default()
                 }
             }));
-    container(number)
-        .width(Length::Fill)
-        .align_x(Alignment::Center)
-        .into()
+    container(
+        mouse_area(Stack::with_children(vec![number.into(), dot.into()]))
+            .on_press(Message::PickDay(day))
+            .interaction(mouse::Interaction::Pointer),
+    )
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .into()
+}
+
+/// Quando é o compromisso, curto: "15h", "amanhã 9h", "sex 6".
+fn when(entry: &agenda::Entry, today: NaiveDate) -> String {
+    let day = match (entry.date - today).num_days() {
+        0 => None,
+        1 => Some("amanhã".to_owned()),
+        2..7 => Some(calendar::weekday_name(entry.date).chars().take(3).collect()),
+        _ => Some(format!(
+            "{} {}",
+            entry.date.day(),
+            calendar::short_month(entry.date)
+        )),
+    };
+    let time = entry.time.map(agenda::fmt_time);
+    match (day, time) {
+        (Some(d), Some(t)) => format!("{d} {t}"),
+        (Some(d), None) => d,
+        (None, Some(t)) => t,
+        (None, None) => "hoje".to_owned(),
+    }
+}
+
+/// Um compromisso na lista do dia: hora, título e um "x" para apagar.
+fn agenda_row(entry: &agenda::Entry, alpha: f32) -> Element<'static, Message> {
+    let time = entry
+        .time
+        .map_or_else(|| "dia".to_owned(), agenda::fmt_time);
+    widget::row::with_children(vec![
+        text::caption(time)
+            .font(cosmic::font::mono())
+            .class(cosmic::theme::Text::Color(Color {
+                a: alpha,
+                ..TODAY_BLUE
+            }))
+            .width(Length::Fixed(42.0))
+            .into(),
+        text::body(entry.title.clone())
+            .ellipsize(ONE_LINE)
+            .width(Length::Fill)
+            .into(),
+        button::custom(faded_icon("window-close-symbolic", 10, 0.6 * alpha))
+            .padding(4)
+            .on_press(Message::RemoveEntry(entry.clone()))
+            .class(cosmic::theme::Button::Custom {
+                active: Box::new(move |_, _| icon_button_style(alpha, false)),
+                disabled: Box::new(move |_| icon_button_style(alpha, false)),
+                hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+                pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+            })
+            .into(),
+    ])
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// Campo de texto do formulário de compromisso; Enter marca. `bad`: borda
+/// vermelha (hora que não deu para entender).
+fn agenda_field<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+    bad: bool,
+    alpha: f32,
+) -> widget::TextInput<'a, Message> {
+    let look = move |focused: bool| widget::text_input::Appearance {
+        background: Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into(),
+        border_radius: 8.0.into(),
+        border_offset: None,
+        border_width: if bad || focused { 1.0 } else { 0.0 },
+        border_color: if bad {
+            Color {
+                a: alpha,
+                ..BATTERY_RED
+            }
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.3 * alpha)
+        },
+        label_color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
+        placeholder_color: Color::from_rgba(1.0, 1.0, 1.0, 0.4 * alpha),
+        selected_text_color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
+        icon_color: None,
+        text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, alpha)),
+        selected_fill: Color {
+            a: 0.5 * alpha,
+            ..TODAY_BLUE
+        },
+    };
+    widget::text_input(placeholder, value)
+        .on_input(on_input)
+        .on_submit(|_| Message::AddEntry)
+        .size(13)
+        .padding([5, 8])
+        .style(cosmic::theme::TextInput::Custom {
+            active: Box::new(move |_| look(false)),
+            error: Box::new(move |_| look(false)),
+            hovered: Box::new(move |_| look(false)),
+            focused: Box::new(move |_| look(true)),
+            disabled: Box::new(move |_| look(false)),
+        })
 }
 
 /// O que o mascote está fazendo, em palavras; `None` parado ou dormindo
@@ -3590,7 +3924,13 @@ fn divider(height: f32, alpha: f32) -> Element<'static, Message> {
 }
 
 /// Um dia da faixa do calendário, apagando conforme a `distance` até hoje.
-fn home_day(day: NaiveDate, distance: usize, alpha: f32) -> Element<'static, Message> {
+/// Hoje é azul e sempre tem o pontinho; nos outros, ele marca compromisso.
+fn home_day(
+    day: NaiveDate,
+    distance: usize,
+    marked: bool,
+    alpha: f32,
+) -> Element<'static, Message> {
     const FADE: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
     let today = distance == 0;
     let color = if today {
@@ -3606,7 +3946,7 @@ fn home_day(day: NaiveDate, distance: usize, alpha: f32) -> Element<'static, Mes
         .height(Length::Fixed(4.0))
         .class(cosmic::theme::Container::custom(move |_| {
             container::Style {
-                background: today.then(|| color.into()),
+                background: (today || marked).then(|| color.into()),
                 border: Border {
                     radius: 2.0.into(),
                     ..Default::default()
@@ -3750,6 +4090,45 @@ fn pose_named(name: &str) -> Option<Pose> {
     }
 }
 
+/// Debug (`ILHA_DEBUG_MASCOT=tour`): todas as poses uma por vez, quanto
+/// tempo cada uma fica, começando e terminando pensando.
+const TOUR: [(&str, u64); 19] = [
+    ("thinking", 5),
+    ("working", 5),
+    ("writing", 5),
+    ("searching", 5),
+    ("web", 5),
+    ("team", 5),
+    ("waiting", 5),
+    ("compacting", 5),
+    ("celebrating", 4),
+    ("oops", 4),
+    ("startled", 4),
+    ("petted", 3),
+    ("leaving", 3),
+    ("cleared", 4),
+    ("idle", 5),
+    // Boceja uns 4 s depois de sentar.
+    ("bored", 7),
+    ("napping", 5),
+    ("sleeping", 6),
+    ("thinking", 5),
+];
+
+/// Pose do tour depois de `elapsed` e há quanto tempo ela começou; no fim,
+/// fica pensando.
+fn tour_at(elapsed: Duration) -> (Pose, Duration) {
+    let mut rest = elapsed;
+    for (name, secs) in TOUR {
+        let span = Duration::from_secs(secs);
+        if rest < span {
+            return (pose_named(name).unwrap_or(Pose::Thinking), rest);
+        }
+        rest -= span;
+    }
+    (Pose::Thinking, rest)
+}
+
 /// Tempo das animações (s), dando a volta a cada hora: em `f32`, segundos
 /// desde a partida perdem precisão com o serviço semanas no ar (depois de um
 /// mês, o passo passa de um quadro). A volta causa um soluço por hora.
@@ -3838,7 +4217,7 @@ impl Application for Ilha {
             debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
             position: None,
             art: None,
-            // Debug: `ILHA_DEBUG_EVENT=output|charging|unplugged|full|low`
+            // Debug: `ILHA_DEBUG_EVENT=output|charging|unplugged|full|low|agenda`
             // fixa esse aviso (sem expirar).
             event: match std::env::var("ILHA_DEBUG_EVENT").as_deref() {
                 Ok("output") => Some(Event::Output {
@@ -3849,6 +4228,10 @@ impl Application for Ilha {
                 Ok("unplugged") => Some(Event::Unplugged(72)),
                 Ok("full") => Some(Event::Full),
                 Ok("low") => Some(Event::Low(12)),
+                Ok("agenda") => Some(Event::Agenda {
+                    title: "Dentista".to_owned(),
+                    now: false,
+                }),
                 _ => None,
             }
             .map(|e| (e, 0)),
@@ -3865,6 +4248,12 @@ impl Application for Ilha {
                 _ => Page::Player,
             },
             month_offset: 0,
+            agenda: Agenda::load(),
+            picked_day: None,
+            draft_title: String::new(),
+            draft_time: String::new(),
+            draft_bad_time: false,
+            reminded_until: Local::now().naive_local(),
             claude: None,
             limits: None,
             limits_at: None,
@@ -3896,6 +4285,8 @@ impl Application for Ilha {
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
             // waiting|compacting|celebrating|oops|startled|petted|idle|bored|
             // napping|sleeping` fixa a pose.
+            debug_tour: (std::env::var("ILHA_DEBUG_MASCOT").as_deref() == Ok("tour"))
+                .then(Instant::now),
             debug_pose: std::env::var("ILHA_DEBUG_MASCOT")
                 .ok()
                 .and_then(|name| pose_named(&name)),
@@ -3961,7 +4352,8 @@ impl Application for Ilha {
         let task = match message {
             Message::MinuteTick => {
                 self.now = Local::now();
-                self.refresh_limits(None)
+                let reminder = self.check_agenda();
+                Task::batch([reminder, self.refresh_limits(None)])
             }
             Message::Frame(now) => {
                 self.anim.step(now);
@@ -3976,7 +4368,7 @@ impl Application for Ilha {
                     return Task::batch([self.close(), self.retarget()]);
                 }
                 self.anim
-                    .set_target(self.target_size(self.shown), Motion::SNAPPY);
+                    .set_target(self.target_size(self.shown), Motion::HOVER);
                 self.anim.set_hover(self.hover_grown(self.shown));
                 // A região do mouse acompanha a ilha crescida: senão passar
                 // pela borda nova contaria como sair.
@@ -4300,6 +4692,44 @@ impl Application for Ilha {
             }
             Message::ShiftMonth(delta) => {
                 self.month_offset += delta;
+                Task::none()
+            }
+            Message::PickDay(day) => {
+                self.picked_day = Some(day);
+                self.draft_bad_time = false;
+                Task::none()
+            }
+            Message::DraftTitle(title) => {
+                self.draft_title = title;
+                Task::none()
+            }
+            Message::DraftTime(time) => {
+                self.draft_time = time;
+                self.draft_bad_time = false;
+                Task::none()
+            }
+            Message::AddEntry => {
+                let title = self.draft_title.trim();
+                if !title.is_empty() {
+                    match agenda::parse_time(&self.draft_time) {
+                        Some(time) => {
+                            self.agenda.add(agenda::Entry {
+                                date: self.picked_day.unwrap_or(self.now.date_naive()),
+                                time,
+                                title: title.to_owned(),
+                            });
+                            self.agenda.save();
+                            self.draft_title.clear();
+                            self.draft_time.clear();
+                        }
+                        None => self.draft_bad_time = true,
+                    }
+                }
+                Task::none()
+            }
+            Message::RemoveEntry(entry) => {
+                self.agenda.remove(&entry);
+                self.agenda.save();
                 Task::none()
             }
             Message::NotificationClicked => {

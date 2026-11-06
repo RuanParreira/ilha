@@ -13,9 +13,14 @@ const CORNER_CLOSED: f32 = 10.0;
 const CORNER_OPEN: f32 = 24.0;
 const HEIGHT_CLOSED: f32 = 32.0;
 const HEIGHT_OPEN: f32 = 170.0;
-/// Alças da curva do canto, em frações do raio. Menor que a de um círculo
-/// (0,45): canto mais quadrado, que entra na reta sem emenda.
-const CORNER_HANDLE: f32 = 0.34;
+/// Canto contínuo (estilo squircle): a curva começa antes do que um arco
+/// começaria (`CORNER_SPAN` × raio) e entra na reta com curvatura baixa, sem
+/// a "quina" de emenda de um arco. `CORNER_HANDLE`: distância das alças até
+/// a quina, em frações do trecho curvo.
+const CORNER_SPAN: f32 = 1.3;
+const CORNER_HANDLE: f32 = 0.4;
+/// Mesma ideia nas orelhas: alças em fração do raio delas.
+const EAR_HANDLE: f32 = 0.45;
 
 /// Desenha a ilha centralizada no topo da área do canvas.
 #[derive(Debug, Clone, Copy)]
@@ -42,15 +47,21 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
         let x0 = ((bounds.width - w) / 2.0).round();
         let x1 = x0 + w;
         let open = ((h - HEIGHT_CLOSED) / (HEIGHT_OPEN - HEIGHT_CLOSED)).clamp(0.0, 1.0);
-        let r = (CORNER_CLOSED + (CORNER_OPEN - CORNER_CLOSED) * open).min(h / 2.0);
+        let r = (CORNER_CLOSED + (CORNER_OPEN - CORNER_CLOSED) * open) * CORNER_SPAN;
+        let r = r.min(h / 2.0).min(w / 2.0);
         let handle = r * CORNER_HANDLE;
         let e = EAR.min(h - r).max(0.0);
+        let eh = e * EAR_HANDLE;
 
         let path = Path::new(|p| {
             p.move_to(Point::new(x0 - e, 0.0));
             p.line_to(Point::new(x1 + e, 0.0));
             // Orelha direita: curva para dentro, da borda até a lateral.
-            p.arc_to(Point::new(x1, 0.0), Point::new(x1, e), e);
+            p.bezier_curve_to(
+                Point::new(x1 + eh, 0.0),
+                Point::new(x1, e - eh),
+                Point::new(x1, e),
+            );
             p.line_to(Point::new(x1, h - r));
             p.bezier_curve_to(
                 Point::new(x1, h - handle),
@@ -65,7 +76,11 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
             );
             p.line_to(Point::new(x0, e));
             // Orelha esquerda.
-            p.arc_to(Point::new(x0, 0.0), Point::new(x0 - e, 0.0), e);
+            p.bezier_curve_to(
+                Point::new(x0, e - eh),
+                Point::new(x0 - eh, 0.0),
+                Point::new(x0 - e, 0.0),
+            );
             p.close();
         });
 

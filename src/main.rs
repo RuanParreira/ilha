@@ -1,3 +1,4 @@
+mod agenda;
 mod alsa;
 mod anim;
 mod app;

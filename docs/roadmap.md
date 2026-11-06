@@ -19,6 +19,8 @@
 - [x] Notificações na ilha (fila, pausa no hover, respeita "Não perturbe")
 - [x] Clicar na notificação abre o app (`desktop-entry`)
 - [x] Mini calendário na ilha expandida
+- [x] Compromissos locais no calendário (`~/.local/share/ilha/agenda.json`): clicar num dia escolhe, campo para marcar (título + hora opcional), pontinho nos dias marcados, próximo compromisso na tela inicial, lembrete na ilha fechada 10 min antes e na hora (com som)
+- [ ] Compromissos: repetir (toda semana/mês), editar, importar `.ics`; sincronizar (Google etc.) só se decidir dar rede à ilha
 - [x] Configurações de áudio no mixer: saída, microfone e volume do microfone
 - [ ] "Sons do sistema" em outra saída (não há equivalente simples no PipeWire)
 - [x] Ajustes de hardware da placa (alsamixer) e sincronização automática de PCM/PCM 1 (desbalanço do fone)
@@ -58,7 +60,7 @@
 - [ ] Se o parser de texto do `/usage` quebrar numa atualização do Claude Code: migrar para o `get_usage` do protocolo de controle (JSON estruturado).
 
 ### Mascote do Claude
-Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando aprovação (hooks), compactando (vassourinha, hooks), comemorando, carinho (clique), interrompido (sentado), erro (susto), cansado (≥90%), parado, de bobeira, cochilando, touquinha (noite), dormindo (limite). Ideias, em ordem de prioridade:
+Feito: pensando, ferramenta (notebook/lápis/lupa/globo/ajudantes), esperando aprovação (hooks), compactando (vassourinha, hooks), comemorando, carinho (clique), interrompido (sentado), erro (susto), cansado (≥90%), parado, de bobeira, cochilando, touquinha (noite), dormindo (limite). Ideias, em ordem de prioridade:
 - [x] **Aviso de "pronto!"**: fim do turno ou pedido de aprovação com você fora do terminal (janela focada via `zcosmic_toplevel_info`, `is_terminal` pelo `app_id`) → notificação na ilha com o mascote. Clicar só dispensa.
 - [x] Clicar no aviso (ou num slime, com várias sessões) foca o terminal da sessão: `zcosmic_toplevel_manager.activate` na janela de terminal cujo título contém o `aiTitle` da sessão (o Claude Code põe esse título no terminal); sem ela, algum terminal.
 - [x] Troca de pose achata o mascote por um instante (squash).
@@ -70,7 +72,7 @@ Feito: pensando, ferramenta (martelo/lápis/lupa/antena/ajudantes), esperando ap
 - [x] **Clique no mascote** (página do Claude): pulinho corado com coração subindo.
 - [x] **Compactando o contexto** (`/compact`): hooks `PreCompact`/`PostCompact` marcam `<sessão>.compacting` (o log só ganha `compact_boundary` no fim) → varre com uma vassourinha, "compactando".
 - [x] **Parado há muito tempo**: 30 min → senta e boceja ("de bobeira"); 2 h → cochila sentado ("cochilando"), sem o "z", que é do limite.
-- [x] **De noite** (22h às 6h): touquinha azul com pompom no lugar do brotinho (menos com capacete ou antena).
+- [x] **De noite** (22h às 6h): touquinha azul com pompom no lugar do brotinho.
 - [ ] Limitação conhecida: não há hook de "aprovado"; aprovado um comando longo, ele segue acenando até o comando terminar.
 
 ### Bandeja de arquivos

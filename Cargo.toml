@@ -7,7 +7,7 @@ description = "Uma ilha dinâmica para o COSMIC desktop"
 
 [dependencies]
 anyhow = "1"
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 futures = "0.3"
 notify = "8"
 num-traits = "0.2"
