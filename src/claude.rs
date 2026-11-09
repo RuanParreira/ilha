@@ -43,14 +43,16 @@ const WAITING_CAP: Duration = Duration::from_secs(30 * 60);
 /// Idem para "compactando" (uma compactação leva uns minutos no máximo).
 const COMPACTING_CAP: Duration = Duration::from_secs(10 * 60);
 /// Quanto dura a despedida de uma sessão encerrada (`<sessão>.ended`).
-pub const LEAVING: Duration = Duration::from_millis(1500);
+pub const LEAVING: Duration = Duration::from_millis(2100);
 /// Quanto dura a limpeza do `/clear` (vassoura, brilho e pulinhos).
-pub const CLEARING: Duration = Duration::from_millis(2300);
+pub const CLEARING: Duration = Duration::from_millis(2700);
 /// Escrita até este tempo depois do encerramento ainda é o próprio
 /// encerramento (o Claude Code grava umas linhas depois do hook; a ilha lê
 /// com debounce), não a sessão retomada.
 const ENDING_GRACE: Duration = Duration::from_secs(5);
 /// Marcas de sessão encerrada mais velhas que isso são apagadas na partida.
+/// A sessão nova que o `/clear` abre começa até este tempo depois dele.
+const CLEAR_LINK: Duration = Duration::from_secs(10);
 const ENDED_KEEP: Duration = Duration::from_secs(24 * 3600);
 /// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
 /// (`<sessão>.waiting`), compactações em curso (`<sessão>.compacting`) e
@@ -60,99 +62,7 @@ const WAITING_DIR: &str = ".cache/ilha/claude";
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input: u64,
-    pub output: u64,
-    pub cache_write: u64,
-    pub cache_read: u64,
-}
-
-impl Usage {
-    pub fn total(&self) -> u64 {
-        self.input + self.output + self.cache_write + self.cache_read
-    }
-
-    fn add(&mut self, other: &Usage) {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_write += other.cache_write;
-        self.cache_read += other.cache_read;
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Session {
-    /// Última pasta do diretório onde o Claude Code roda.
-    pub project: String,
-    /// Título que o Claude Code deu à sessão (também vai no título do
-    /// terminal).
-    pub title: Option<String>,
-    pub usage: Usage,
-}
-
-/// Uma sessão do Claude Code com algo acontecendo agora (um slime na ilha).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LiveSession {
-    /// Id da sessão (nome do log, o mesmo `session_id` dos hooks).
-    pub id: String,
-    pub project: String,
-    pub title: Option<String>,
-    pub active: bool,
-    /// Início do turno em andamento.
-    pub since: Option<SystemTime>,
-    /// Tokens de saída do turno em andamento (subagentes inclusos).
-    pub turn_output: u64,
-    pub doing: Doing,
-    pub waiting: bool,
-    pub compacting: bool,
-    pub celebrating: bool,
-    pub oops: bool,
-    pub startled: bool,
-    /// Encerrou há pouco (`LEAVING`, ou `CLEARING` no `/clear`): se despede.
-    pub ended: Option<SystemTime>,
-    /// Encerrou por `/clear` (o terminal continua): é limpo, não some.
-    pub cleared: bool,
-}
-
-/// O que o Claude está fazendo, pela última linha escrita nos logs.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Doing {
-    /// Prompt ou resultado de ferramenta recebido, ou pensando/escrevendo:
-    /// a vez é do modelo.
-    #[default]
-    Thinking,
-    /// Pediu uma ferramenta e ela roda.
-    Tool(Tool),
-}
-
-/// Família da ferramenta em uso (cada uma tem uma animação).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tool {
-    /// Comandos e o resto.
-    Build,
-    /// Edit, Write, NotebookEdit.
-    Write,
-    /// Read, Grep, Glob, LSP.
-    Search,
-    /// WebSearch, WebFetch e ferramentas MCP.
-    Web,
-    /// Subagentes (Agent/Task).
-    Team,
-}
-
-impl Tool {
-    fn from_name(name: &str) -> Self {
-        match name {
-            "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Tool::Write,
-            "Read" | "Grep" | "Glob" | "LSP" => Tool::Search,
-            "WebSearch" | "WebFetch" => Tool::Web,
-            "Agent" | "Task" => Tool::Team,
-            _ if name.starts_with("mcp__") => Tool::Web,
-            _ => Tool::Build,
-        }
-    }
-}
+pub use crate::agents::{AgentStats as ClaudeStats, Doing, LiveSession, Session, Tool, Usage};
 
 /// Nome da ferramenta numa linha com `"type":"tool_use"`.
 fn tool_name(line: &str) -> Option<&str> {
@@ -160,42 +70,6 @@ fn tool_name(line: &str) -> Option<&str> {
     let start = after.find("\"name\":\"")? + "\"name\":\"".len();
     let rest = &after[start..];
     Some(&rest[..rest.find('"')?])
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ClaudeStats {
-    /// Totais por dia (data local), só dos últimos dias.
-    pub by_day: BTreeMap<NaiveDate, Usage>,
-    /// Sessão com a escrita mais recente.
-    pub session: Option<Session>,
-    /// Algum log foi escrito há pouco: o Claude está trabalhando.
-    pub active: bool,
-    /// O que ele faz enquanto `active`.
-    pub doing: Doing,
-    /// Algum pedido de aprovação aberto (marcado pelos hooks).
-    pub waiting: bool,
-    /// Alguma sessão compactando o contexto (marcado pelos hooks).
-    pub compacting: bool,
-    /// Um turno acabou de terminar.
-    pub celebrating: bool,
-    /// Uma ferramenta acabou de falhar (`"is_error":true` no resultado).
-    pub oops: bool,
-    /// Você acabou de interromper o turno.
-    pub startled: bool,
-    /// Quando algum log do Claude foi escrito por último.
-    pub last_activity: Option<DateTime<Local>>,
-    /// Sessões com algo acontecendo, em ordem estável (projeto, id).
-    pub sessions: Vec<LiveSession>,
-    /// Alguma sessão encerrou há pouco (`LEAVING`/`CLEARING`): quando.
-    pub leaving: Option<SystemTime>,
-    /// A última a encerrar foi por `/clear`.
-    pub cleared: bool,
-}
-
-impl ClaudeStats {
-    pub fn day(&self, day: NaiveDate) -> Usage {
-        self.by_day.get(&day).copied().unwrap_or_default()
-    }
 }
 
 /// Stream com as estatísticas sempre que mudam (inclusive quando o Claude
@@ -219,7 +93,11 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             {
                 for path in event.paths {
                     if path.extension().is_some_and(|e| {
-                        e == "jsonl" || e == "waiting" || e == "compacting" || e == "ended"
+                        e == "jsonl"
+                            || e == "waiting"
+                            || e == "compacting"
+                            || e == "ended"
+                            || e == "desktop"
                     }) {
                         let _ = events_tx.send(path);
                     }
@@ -247,11 +125,12 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         }
 
         let scan_root = root.clone();
-        let Ok(mut tracker) = tokio::task::spawn_blocking(move || Tracker::scan(&scan_root)).await
+        let Ok(mut tracker) =
+            tokio::task::spawn_blocking(move || Tracker::scan_with(&scan_root, Some(waiting_dir)))
+                .await
         else {
             return;
         };
-        tracker.waiting_dir = Some(waiting_dir);
 
         let mut last = None;
         loop {
@@ -330,8 +209,13 @@ struct FileState {
     /// Linha incompleta no fim da última leitura.
     partial: String,
     project: Option<String>,
-    /// Título da sessão (linha `ai-title`).
+    desktop: bool,
+    /// Título da sessão (linha `ai-title` ou `custom-title`).
     title: Option<String>,
+    /// O título veio de `custom-title`: o gerado não o substitui.
+    named: bool,
+    /// Hora da primeira linha do log (início da sessão).
+    started: Option<SystemTime>,
 }
 
 impl FileState {
@@ -393,8 +277,18 @@ fn session_id(path: &Path) -> String {
 }
 
 impl Tracker {
+    #[cfg(test)]
     fn scan(root: &Path) -> Self {
-        let mut tracker = Tracker::default();
+        Self::scan_with(root, None)
+    }
+
+    /// Com a pasta das marcas já na leitura inicial: uma recusa gravada com
+    /// a ilha fora do ar ainda apaga a espera que ficou para trás.
+    fn scan_with(root: &Path, waiting_dir: Option<PathBuf>) -> Self {
+        let mut tracker = Tracker {
+            waiting_dir,
+            ..Tracker::default()
+        };
         let now = SystemTime::now();
         let mut newest: Option<(SystemTime, PathBuf)> = None;
         // Há quanto tempo cada arquivo lido foi escrito.
@@ -474,24 +368,44 @@ impl Tracker {
 
         let oldest = Local::now().date_naive() - chrono::Days::new(HISTORY_DAYS);
         let pulse = self.pulses.entry(session_id(path)).or_default();
+        let mut interrupted_at: Option<SystemTime> = None;
         for line in complete.lines() {
             // Cópias do pedido à API repetem a conversa inteira (inclusive
             // interrupções antigas): nada a aprender delas.
             if line.contains("\"type\":\"api-request") {
                 continue;
             }
-            if line.contains("\"type\":\"ai-title\"") {
-                if let Ok(t) = serde_json::from_str::<AiTitle>(line) {
-                    state.title = Some(t.ai_title);
+            if state.started.is_none() && line.contains("\"timestamp\"") {
+                state.started = line_time(line);
+            }
+            // O desktop (e o `/rename`) grava `custom-title`, que vale mais
+            // que o título gerado.
+            if line.contains("\"type\":\"ai-title\"") || line.contains("\"type\":\"custom-title\"")
+            {
+                if let Ok(t) = serde_json::from_str::<Title>(line) {
+                    if let Some(custom) = t.custom_title {
+                        state.title = Some(custom);
+                        state.named = true;
+                    } else if let (Some(ai), false) = (t.ai_title, state.named) {
+                        state.title = Some(ai);
+                    }
                 }
                 continue;
             }
             // Filtro barato antes do JSON: só interessam respostas e o cwd.
             let has_usage = line.contains("\"usage\"");
             // Fim do turno ou interrompido: parado de verdade.
-            if line.contains("\"subtype\":\"turn_duration\"") {
+            // Sessões do Claude Desktop nem sempre gravam `turn_duration`; o
+            // resumo dos hooks de Stop (os da ilha garantem que existe) também
+            // fecha, a não ser que um hook tenha mandado o modelo continuar.
+            let stop = line.contains("\"subtype\":\"stop_hook_summary\"")
+                && !line.contains("\"preventedContinuation\":true");
+            if line.contains("\"subtype\":\"turn_duration\"") || stop {
+                // Os dois chegam no mesmo turno: comemora uma vez só.
+                if state.turn_open {
+                    pulse.turn_ended = Some(Instant::now());
+                }
                 state.turn_open = false;
-                pulse.turn_ended = Some(Instant::now());
                 continue;
             }
             // Compactar não é turno (nem motivo para comemorar): o `/compact`
@@ -501,6 +415,9 @@ impl Tracker {
                 continue;
             }
             if line.contains("\"text\":\"[Request interrupted by user") {
+                // Negar um pedido de aprovação também grava isto e não roda
+                // nenhum hook que apague a marca de espera.
+                interrupted_at = interrupted_at.max(line_time(line));
                 state.turn_open = false;
                 pulse.interrupted = Some(Instant::now());
                 // Interromper uma ferramenta grava antes um resultado com
@@ -537,16 +454,18 @@ impl Tracker {
             if line.contains("\"is_error\":true") && line.contains("\"toolUseResult\"") {
                 pulse.failed = Some(Instant::now());
             }
-            if !has_usage && (state.project.is_some() || !line.contains("\"cwd\"")) {
+            let has_source = line.contains("\"entrypoint\"");
+            if !has_usage && !has_source && (state.project.is_some() || !line.contains("\"cwd\"")) {
                 continue;
             }
             let Ok(entry) = serde_json::from_str::<Line>(line) else {
                 continue;
             };
+            if let Some(entrypoint) = &entry.entrypoint {
+                state.desktop = desktop_entrypoint(entrypoint);
+            }
             if let Some(cwd) = &entry.cwd {
-                state.project = Path::new(cwd)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned());
+                state.project = Some(project_name(cwd));
             }
             let (Some(msg), Some(ts)) = (entry.message, entry.timestamp) else {
                 continue;
@@ -576,6 +495,9 @@ impl Tracker {
                     },
                 },
             );
+        }
+        if let (Some(at), Some(dir)) = (interrupted_at, &self.waiting_dir) {
+            clear_waiting(dir, &session_id(path), at);
         }
         // O processo roda por semanas: esquece os dias que saíram da janela.
         self.messages.retain(|_, m| m.day >= oldest);
@@ -725,6 +647,59 @@ impl Tracker {
             .map(|(_, f)| f)
     }
 
+    /// Sessão encerrada por `/clear` que esta continua: mesma pasta, e
+    /// esta começou logo depois do `/clear`.
+    fn predecessor(&self, id: &str, clears: &HashMap<String, SystemTime>) -> Option<String> {
+        let (path, file) = self
+            .files
+            .iter()
+            .find(|(p, _)| !is_subagent(p) && session_id(p) == id)?;
+        let started = file.started?;
+        let dir = path.parent()?;
+        let near = |t: SystemTime, at: SystemTime| {
+            t + Duration::from_secs(2) >= at && t <= at + CLEAR_LINK
+        };
+        let gap =
+            |t: SystemTime, at: SystemTime| t.duration_since(at).unwrap_or_else(|e| e.duration());
+        let (prev, at) = clears
+            .iter()
+            .filter(|(prev, at)| {
+                *prev != id
+                    && near(started, **at)
+                    && self.files.keys().any(|p| {
+                        !is_subagent(p) && session_id(p) == **prev && p.parent() == Some(dir)
+                    })
+            })
+            .min_by_key(|(_, at)| gap(started, **at))?;
+        // O `/clear` abre uma sessão só: se outra da mesma pasta (outro
+        // terminal) começou mais perto dele, a continuação é ela.
+        let closest = self
+            .files
+            .iter()
+            .filter(|(p, _)| !is_subagent(p) && p.parent() == Some(dir))
+            .filter(|(p, _)| session_id(p) != *prev)
+            .filter_map(|(p, f)| {
+                let t = f.started.filter(|t| near(*t, *at))?;
+                Some((gap(t, *at), session_id(p)))
+            })
+            .min()?;
+        (closest.1 == id).then(|| prev.clone())
+    }
+
+    /// Ids da cadeia de `/clear` antes de `id`, do mais recente ao primeiro.
+    fn ancestors(&self, id: &str, clears: &HashMap<String, SystemTime>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = id.to_owned();
+        while let Some(prev) = self.predecessor(&cur, clears) {
+            if prev == id || out.contains(&prev) {
+                break;
+            }
+            out.push(prev.clone());
+            cur = prev;
+        }
+        out
+    }
+
     fn sessions(
         &self,
         active: &HashSet<String>,
@@ -753,6 +728,12 @@ impl Tracker {
                     .filter(|f| f.turn_open)
                     .and_then(|f| f.turn_started);
                 LiveSession {
+                    provider: crate::agents::Provider::Claude,
+                    desktop: self.main_file(id).is_some_and(|f| f.desktop)
+                        || self
+                            .waiting_dir
+                            .as_ref()
+                            .is_some_and(|dir| dir.join(format!("{id}.desktop")).is_file()),
                     id: id.clone(),
                     project: self
                         .main_file(id)
@@ -770,6 +751,7 @@ impl Tracker {
                     startled: idle && recent(at(|p| p.interrupted), STARTLED),
                     ended: leaving.get(id).copied(),
                     cleared: leaving.contains_key(id) && self.cleared(id),
+                    follows: None,
                 }
             })
             .filter(|s| {
@@ -782,6 +764,19 @@ impl Tracker {
                     || s.ended.is_some()
             })
             .collect();
+        // `/clear` seguido de outra coisa (ex.: `/exit`): a sessão limpa e a
+        // nova são o mesmo terminal, um pet só, o da nova.
+        let mut clears = self.marks("ended", ENDED_KEEP);
+        clears.retain(|id, _| self.cleared(id));
+        let mut gone: HashSet<String> = HashSet::new();
+        if !clears.is_empty() {
+            for s in &mut out {
+                let chain = self.ancestors(&s.id, &clears);
+                s.follows = chain.last().cloned();
+                gone.extend(chain);
+            }
+        }
+        out.retain(|s| !gone.contains(&s.id));
         out.sort_by(|a, b| (&a.project, &a.id).cmp(&(&b.project, &b.id)));
         out
     }
@@ -833,6 +828,7 @@ impl Tracker {
         let latest = |f: fn(&Pulse) -> Option<Instant>| self.pulses.values().filter_map(f).max();
         let recent = |at: Option<Instant>, d: Duration| at.is_some_and(|at| at.elapsed() < d);
         ClaudeStats {
+            provider: crate::agents::Provider::Claude,
             by_day,
             session,
             active: !active.is_empty(),
@@ -878,6 +874,35 @@ fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Apaga a marca de espera criada até `at` (uma interrupção no log). Marca
+/// mais nova é um pedido de aprovação posterior: fica.
+fn clear_waiting(dir: &Path, id: &str, at: SystemTime) {
+    let mark = dir.join(format!("{id}.waiting"));
+    let made = std::fs::metadata(&mark).and_then(|m| m.modified());
+    if made.is_ok_and(|made| made <= at) {
+        let _ = std::fs::remove_file(mark);
+    }
+}
+
+/// Última pasta do `cwd`; conversas avulsas do Claude Desktop rodam numa
+/// pasta temporária (`scratch-<data>-<id>`) e viram só "Desktop".
+fn project_name(cwd: &str) -> String {
+    if cwd.contains("/.config/Claude/scratch-workspaces/") {
+        return "Desktop".to_owned();
+    }
+    Path::new(cwd)
+        .file_name()
+        .map_or_else(|| cwd.to_owned(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Superfícies locais conhecidas do runtime incorporado ao Claude Desktop.
+fn desktop_entrypoint(entrypoint: &str) -> bool {
+    matches!(
+        entrypoint,
+        "claude-desktop" | "claude-desktop-3p" | "local-agent" | "local_agent"
+    )
+}
+
 /// Hora gravada numa linha do log.
 fn line_time(line: &str) -> Option<SystemTime> {
     let entry = serde_json::from_str::<Line>(line).ok()?;
@@ -891,13 +916,16 @@ struct Line {
     #[serde(rename = "requestId")]
     request_id: Option<String>,
     cwd: Option<String>,
+    entrypoint: Option<String>,
     message: Option<LineMessage>,
 }
 
 #[derive(Deserialize)]
-struct AiTitle {
+struct Title {
     #[serde(rename = "aiTitle")]
-    ai_title: String,
+    ai_title: Option<String>,
+    #[serde(rename = "customTitle")]
+    custom_title: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1545,5 +1573,184 @@ mod tests {
         assert_eq!(session.project, "proj");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn desktop_origin_survives_startup_and_changes_when_resumed_in_cli() {
+        let dir = std::env::temp_dir().join(format!("ilha-claude-desktop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop.jsonl");
+        let now = Local::now().to_rfc3339();
+        let line = format!(
+            "{{\"type\":\"user\",\"entrypoint\":\"claude-desktop\",\"cwd\":\"/tmp/project\",\"timestamp\":\"{now}\"}}\n"
+        );
+        std::fs::write(&path, line).unwrap();
+        let mut tracker = Tracker::scan(&dir);
+        assert!(tracker.stats().sessions[0].desktop);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, b"{\"type\":\"user\",\"entrypoint\":\"cli\"}\n")
+            .unwrap();
+        tracker.read_new(&path);
+        assert!(!tracker.stats().sessions[0].desktop);
+        let marks = dir.join("marks");
+        std::fs::create_dir(&marks).unwrap();
+        std::fs::write(marks.join("desktop.desktop"), "").unwrap();
+        tracker.waiting_dir = Some(marks);
+        assert!(tracker.stats().sessions[0].desktop);
+        assert!(desktop_entrypoint("local-agent"));
+        assert!(!desktop_entrypoint("sdk-cli"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_title_and_scratch_project() {
+        assert_eq!(
+            project_name("/home/u/.config/Claude/scratch-workspaces/a/b/scratch-2026-11-09-8e4dad"),
+            "Desktop"
+        );
+        assert_eq!(project_name("/home/u/Projetos/ilha"), "ilha");
+        let dir = std::env::temp_dir().join(format!("ilha-claude-title-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let lines = [
+            r#"{"type":"custom-title","customTitle":"Minha conversa"}"#,
+            r#"{"type":"ai-title","aiTitle":"Gerado depois"}"#,
+        ];
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let tracker = Tracker::scan(&dir);
+        assert_eq!(
+            tracker.files[&path].title.as_deref(),
+            Some("Minha conversa")
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_then_exit_is_one_pet() {
+        let dir = std::env::temp_dir().join(format!("ilha-claude-chain-{}", std::process::id()));
+        let proj = dir.join("proj");
+        let marks = dir.join("marks");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&marks).unwrap();
+        let old = (Local::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let now = Local::now().to_rfc3339();
+        let line = |ts: &str| {
+            format!("{{\"type\":\"user\",\"cwd\":\"/x/proj\",\"timestamp\":\"{ts}\"}}\n")
+        };
+        std::fs::write(proj.join("a.jsonl"), line(&old)).unwrap();
+        std::fs::write(proj.join("b.jsonl"), line(&now)).unwrap();
+        // Outra pasta: não é continuação.
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("other/c.jsonl"), line(&now)).unwrap();
+        std::fs::write(marks.join("a.ended"), "clear").unwrap();
+        std::fs::write(marks.join("b.ended"), "prompt_input_exit").unwrap();
+        std::fs::write(marks.join("c.ended"), "other").unwrap();
+        let tracker = Tracker::scan_with(&dir, Some(marks));
+        let sessions = tracker.stats().sessions;
+        let ids: Vec<(&str, Option<&str>)> = sessions
+            .iter()
+            .map(|s| (s.id.as_str(), s.follows.as_deref()))
+            .collect();
+        assert_eq!(ids, vec![("b", Some("a")), ("c", None)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clear_continues_in_one_session_only() {
+        let dir = std::env::temp_dir().join(format!("ilha-claude-two-{}", std::process::id()));
+        let proj = dir.join("proj");
+        let marks = dir.join("marks");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&marks).unwrap();
+        let at = |secs: i64| (Local::now() + chrono::Duration::seconds(secs)).to_rfc3339();
+        let line = |ts: &str| {
+            format!("{{\"type\":\"user\",\"cwd\":\"/x/proj\",\"timestamp\":\"{ts}\"}}\n")
+        };
+        std::fs::write(proj.join("a.jsonl"), line(&at(-300))).unwrap();
+        // "b" é o `/clear` de "a" (começou junto); "c" é outro terminal que
+        // abriu segundos depois na mesma pasta.
+        std::fs::write(proj.join("b.jsonl"), line(&at(0))).unwrap();
+        std::fs::write(proj.join("c.jsonl"), line(&at(4))).unwrap();
+        std::fs::write(marks.join("a.ended"), "clear").unwrap();
+        std::fs::write(marks.join("b.ended"), "other").unwrap();
+        std::fs::write(marks.join("c.ended"), "other").unwrap();
+        let tracker = Tracker::scan_with(&dir, Some(marks));
+        let ids: Vec<(String, Option<String>)> = tracker
+            .stats()
+            .sessions
+            .into_iter()
+            .map(|s| (s.id, s.follows))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("b".to_owned(), Some("a".to_owned())),
+                ("c".to_owned(), None)
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn denied_request_clears_waiting_mark() {
+        let dir = std::env::temp_dir().join(format!("ilha-claude-deny-{}", std::process::id()));
+        let marks = dir.join("marks");
+        std::fs::create_dir_all(&marks).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let mut tracker = Tracker::scan(&dir);
+        tracker.waiting_dir = Some(marks.clone());
+        std::fs::write(marks.join("s.waiting"), "").unwrap();
+        // Interrupção antiga (antes da marca) não apaga.
+        let old = r#"{"type":"user","timestamp":"2020-01-01T00:00:00Z","message":{"content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
+        std::fs::write(&path, format!("{old}\n")).unwrap();
+        tracker.read_new(&path);
+        assert!(marks.join("s.waiting").exists());
+        let now = Local::now().to_rfc3339();
+        let deny = format!(
+            r#"{{"type":"user","timestamp":"{now}","message":{{"content":[{{"type":"text","text":"[Request interrupted by user for tool use]"}}]}}}}"#
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        std::io::Write::write_all(&mut file, format!("{deny}\n").as_bytes()).unwrap();
+        tracker.read_new(&path);
+        assert!(!marks.join("s.waiting").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn desktop_turn_ends_on_stop_hook_summary() {
+        let dir = std::env::temp_dir().join(format!("ilha-claude-stop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        let ask = r#"{"type":"user","entrypoint":"claude-desktop","message":{"content":"oi"}}"#;
+        std::fs::write(&path, format!("{ask}\n")).unwrap();
+        let mut tracker = Tracker::scan(&dir);
+        tracker.read_new(&path);
+        for state in tracker.files.values_mut() {
+            state.live_write = Some(Instant::now());
+        }
+        assert!(tracker.stats().active);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        // Hook de Stop mandou continuar: o turno segue.
+        let blocked =
+            r#"{"type":"system","subtype":"stop_hook_summary","preventedContinuation":true}"#;
+        std::io::Write::write_all(&mut file, format!("{blocked}\n").as_bytes()).unwrap();
+        tracker.read_new(&path);
+        assert!(tracker.stats().active);
+        let stop =
+            r#"{"type":"system","subtype":"stop_hook_summary","preventedContinuation":false}"#;
+        std::io::Write::write_all(&mut file, format!("{stop}\n").as_bytes()).unwrap();
+        tracker.read_new(&path);
+        let stats = tracker.stats();
+        assert!(!stats.active && stats.celebrating);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

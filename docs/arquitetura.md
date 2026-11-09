@@ -25,10 +25,13 @@ Toda a UI é renderizada em `view_window(surface_id)`. `view()` existe só para 
 | `src/fullscreen.rs` | Thread com conexão Wayland própria: `zcosmic_toplevel_info` + `ext_workspace` → há janela em tela cheia na área de trabalho ativa? Qual `app_id` está focado (avisos do Claude só fora do terminal)? Também foca o terminal de uma sessão (`focus`: canal calloop + `zcosmic_toplevel_manager.activate`, casando o título da janela com o `aiTitle` da sessão). |
 | `src/calendar.rs` | Grade do mês (6 semanas, domingo primeiro) e nomes em pt-BR; tem testes |
 | `src/agenda.rs` | Compromissos locais (`~/.local/share/ilha/agenda.json`, gravado via temporário + rename): parse da hora digitada ("15h", "9:30", "0930"), próximo compromisso e lembretes que caíram num intervalo (10 min antes e na hora); tem testes |
+| `src/agents.rs` | Tipos normalizados de agente, consumo e sessão; combina atividade para a ilha fechada sem misturar os detalhes da aba Agents |
+| `src/codex.rs` | Rollouts locais do Codex, leitura incremental e deduplicação por thread/resposta; eventos de hooks, limites e sessões; sem chamadas ao modelo |
 | `src/claude.rs` | Consumo do Claude Code: lê `~/.claude/projects/**/*.jsonl` (inotify via `notify`, só o que foi acrescentado), deduplica por `message.id`+`requestId`, totais por dia, sessão atual e se está ativo; limites do plano via `claude -p --no-session-persistence /usage`; tem testes |
 | `src/notifications.rs` | Conexão D-Bus de sessão em modo monitor (`BecomeMonitor`) copiando chamadas `Notify`; extrai título, texto (sem HTML) e ícone |
 | `src/alsa.rs` | Controles de hardware da placa (o mesmo do `alsamixer`) via `amixer -c N scontents`/`sset`; tem testes |
-| `src/mascot.rs` | Mascote do Claude em pixel art (desenho próprio: slime laranja com brotinho), canvas por quadros de 150 ms; poses pensando (balão com bolinhas)/trabalhando (notebook)/parado/dormindo; tem testes |
+| `src/mascot.rs` | Pets em pixel art: Claude laranja com broto e Codex azul com visor; grade 20×13, canvas por quadros de 150 ms e 18 ações; touca e máscara no modo noturno; testes comparam os pixels com a prévia aprovada |
+| `src/pets.rs` | Lógica dos pets por sessão: prioridade das poses (uma só para o pet único e os vários), cor fixa por sessão (paleta por agente; sozinha no agente usa a cor principal; lembrada 10 min), ordem de chegada estável e quem espera aprovação nunca fica de fora |
 | `src/meter.rs` | Barra de uso em canvas (trilho, até dois segmentos, tracinho de ritmo); usada na página do Claude |
 | `src/wave.rs` | Ondinhas do modo mídia (canvas, 6 barras finas de 2 px animadas por senoides; não seguem o som) |
 | `src/timer.rs` | Timer/pomodoro: fim como hora de parede (`SystemTime`, não para na suspensão), pausar/retomar, foco → pausa; aro de progresso (canvas) |
@@ -68,7 +71,7 @@ Prioridade: evento > notificação > tela cheia (`Hidden`) > aberta (`open`) > m
 
 ## Navegação
 
-Com a ilha aberta (`Mode::is_panel`), as abas ficam no topo dela (`tab_layer`, altura `TAB_BAR`): Início, Agents (Claude Code), Timer, Mixer e Bandeja. Ficam à esquerda; todas as páginas têm a mesma largura (`PANEL_W`), então só a altura anima e as abas não saem do lugar. Estão numa camada própria, que não faz fade na troca de página. Na tela inicial, com mais de um player, o botão de troca fica no canto da barra. A região de input aberta é a própria ilha; trocando de página, cobre a antiga e a nova até o próximo retarget.
+Com a ilha aberta (`Mode::is_panel`), as abas ficam no topo dela (`tab_layer`, altura `TAB_BAR`): Início, Agents (Claude Code e Codex), Timer, Mixer e Bandeja. Ficam à esquerda; todas as páginas têm a mesma largura (`PANEL_W`), então só a altura anima e as abas não saem do lugar. Estão numa camada própria, que não faz fade na troca de página. Na tela inicial, com mais de um player, o botão de troca fica no canto da barra. A região de input aberta é a própria ilha; trocando de página, cobre a antiga e a nova até o próximo retarget.
 
 O botão do dispositivo (player e mixer) abre um menu suspenso (`menu_layer`), uma camada própria no fim do `Stack` em coordenadas da superfície (`menu_origin`): mudar a estrutura da página para encaixar o menu fazia o iced recriar o estado dela e a ilha engasgava. No player o menu abre para baixo, saindo da ilha (a região de mouse inclui o menu, `update_menu_zone`), e tem um atalho "Mixer de volume"; no mixer abre abaixo do botão no topo. Uma camada transparente por baixo fecha ao clicar fora. Escolher uma saída faz `pactl set-default-sink`.
 
@@ -102,7 +105,7 @@ Fades: entra em 0,42 s, sai em 0,22 s, com smootherstep. Cantos de baixo e orelh
 - **UPower**: `PropertiesChanged` no `DisplayDevice`, fallback 60 s. Se `IsPresent` for falso (desktop), a stream termina sem emitir nada.
 - **Volume**: processo filho `pactl subscribe` (reiniciado se morrer); em eventos `on sink #`/`on server`, debounce de 30 ms e leitura de `pactl get-default-sink` + `pactl list sinks` em texto com `LC_ALL=C.UTF-8` (o modo `-f json` do pactl falha com acentos). Primeiro valor é só o estado inicial; depois, mudança de sink = aviso de saída, mudança de % ou mute = aviso de volume. Sem bibliotecas nativas (evita `libpulse-dev`/`libpipewire-dev`) e sem depender de crates GPL do cosmic-settings.
 - **Notificações**: só observa; o servidor continua sendo o `cosmic-notifications`, com os balões desligados pelo override `~/.config/cosmic/com.system76.CosmicNotifications/v1/max_notifications` = `0` (o histórico do applet continua; apagar o arquivo traz os balões de volta) (a ilha não pode invocar ações nem fechar notificações). Clique: dispensa e abre o app com `gtk-launch <desktop-entry>` (id validado: só `[A-Za-z0-9._-]`). Ícone: `image-data` (reduzido a 96 px) > `image-path` > `app_icon` como caminho > `app_icon`/`desktop-entry` como nome de ícone. Decodificação em `spawn_blocking`. Respeita o "Não perturbe" do COSMIC lendo `~/.config/cosmic/com.system76.CosmicNotifications/v1/do_not_disturb`.
-- **Claude Code**: leitura inicial (em `spawn_blocking`) só de arquivos modificados nos últimos 8 dias; depois inotify recursivo em `~/.claude/projects`, debounce de 300 ms, lê do último offset (guarda linha incompleta; arquivo menor que o offset = recomeça). Filtro barato por substring (`"usage"`/`"cwd"`) antes do JSON. Ativo = turno aberto (prompt/resposta vistos sem o `system/turn_duration` que fecha o turno, nem `"text":"[Request interrupted by user`), com teto de 10 min sem escrita: comando longo não grava nada até terminar. Linhas de comandos locais (`"content":"<command-name>`, `<local-command-…`, ex.: `/compact`) não abrem turno: nenhum `turn_duration` viria fechá-lo. O mesmo vale para o resumo da compactação (`isCompactSummary`) e linhas `isMeta`; a linha `compact_boundary` fecha o turno que o `/compact` digitado abriu, sem comemorar. A stream acorda no prazo mais próximo (fim de comemoração, susto, teto de turno), não no mais distante. Na partida, a leitura inicial não dispara eventos, mas turno aberto continua ativo, contando da data do arquivo (a ilha pode reiniciar no meio de um turno). Subagentes (`subagents/`) não fecham turno, então neles vale só a escrita dos últimos 20 s. O fim do turno ao vivo dispara 4 s de comemoração. A ferramenta vem do `"name"` do `tool_use` (Bash → notebook, Edit/Write → lápis, Read/Grep/Glob → lupa, Web/MCP → globo, Agent → ajudantes). "Esperando aprovação" vem de hooks do Claude Code no `~/.claude/settings.json`, instalados por `scripts/claude-hooks.py` (idempotente: troca os hooks da ilha, reconhecidos pelo caminho das marcas, sem mexer nos outros; `--remove` tira): `PermissionRequest` cria `~/.cache/ilha/claude/<session_id>.waiting`; `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, `Stop`, `UserPromptSubmit` e `SessionEnd` apagam. A ilha observa a pasta (inotify) e ignora marcas com mais de 30 min. "Compactando" segue o mesmo esquema: `PreCompact` cria `<session_id>.compacting`; `PostCompact`, `Stop`, `SessionEnd` e `UserPromptSubmit` (compactação cancelada não roda o `PostCompact`) apagam; marcas com mais de 10 min são ignoradas (durante a compactação nada é escrito no log; a linha `compact_boundary` só aparece no fim). Sessão encerrada (`/exit`, `/clear`, terminal fechado: o Claude Code roda o hook também nesse caso): `SessionEnd` (síncrono) cria `<session_id>.ended` com o motivo dentro (`clear`, `prompt_input_exit`...); a sessão deixa de contar como ativa (sair no meio do turno não grava o fim dele) e o slime se despede por 1,5 s (acena e afunda; no `/clear`, que não fecha o terminal, uma vassoura passa por cima, um brilho cruza o corpo e ele dá pulinhos de alegria, em 2,3 s). Escrita da sessão mais de 5 s depois da marca a anula (sessão retomada; o Claude Code ainda grava umas linhas logo depois do hook); marcas com mais de 1 dia são apagadas na partida. Marca de sessão sem log é ignorada (sessões em segundo plano, como `claude -p` sem persistência, também rodam o hook). Não há evento de "aprovado": aprovado um comando longo, a marca só sai quando ele termina. A stream acorda sozinha para virar "parado". Os logs não têm a % do limite do plano: ela vem de `claude -p --no-session-persistence --settings '{"disableAllHooks":true}' /usage` (sem hooks: senão o `SessionEnd` marcaria a consulta como sessão encerrada) (o Claude Code consulta a conta com o login dele; `/usage` não manda mensagem ao modelo; sem persistência, não cria log que pareceria atividade). Consulta a cada 3 min enquanto ativo ou até 15 min depois de parar, a cada 10 min com o limite esgotado, ao abrir a página (se a última tiver mais de 1 min) e nunca parado com limite sobrando. Pensando × trabalhando vem da última linha escrita: `"type":"tool_use"` = usando ferramenta (trabalhando); resposta sem ferramenta ou linha `"type":"user"` (prompt, resultado de ferramenta) = vez do modelo (pensando); só substring, sem JSON. Página do Claude (aba Agents, 3 colunas): mascote e status; sessão e semana com %, tempo até zerar e tracinho de ritmo; tokens de hoje e barras de 7 dias. Mascote: na ilha fechada aparece pensando, trabalhando ou dormindo (limite em 100%, "z" subindo), como atividade ao vivo: ele à esquerda e, à direita, há quanto tempo o turno está aberto e os tokens de saída dele (`1m 9s · ↓ 3.1k`; do horário do prompt no log; com várias sessões, o mais antigo e a soma; âmbar esperando); na página, também parado (pisca). Com duas ou mais sessões em andamento (turno aberto, marca dos hooks ou evento recente), um slime por sessão (até 3): o tracker guarda por sessão (`Pulse`: ferramenta, fim de turno, erro, interrupção; subagentes contam para a sessão que os chamou) e o `ClaudeStats` traz `sessions`. Só anima enquanto está na tela.
+- **Claude Code**: leitura inicial (em `spawn_blocking`) só de arquivos modificados nos últimos 8 dias; depois inotify recursivo em `~/.claude/projects`, debounce de 300 ms, lê do último offset (guarda linha incompleta; arquivo menor que o offset = recomeça). Filtro barato por substring (`"usage"`/`"cwd"`) antes do JSON. Ativo = turno aberto (prompt/resposta vistos sem o `system/turn_duration` que fecha o turno, nem `"text":"[Request interrupted by user`), com teto de 10 min sem escrita: comando longo não grava nada até terminar. Linhas de comandos locais (`"content":"<command-name>`, `<local-command-…`, ex.: `/compact`) não abrem turno: nenhum `turn_duration` viria fechá-lo. O mesmo vale para o resumo da compactação (`isCompactSummary`) e linhas `isMeta`; a linha `compact_boundary` fecha o turno que o `/compact` digitado abriu, sem comemorar. A stream acorda no prazo mais próximo (fim de comemoração, susto, teto de turno), não no mais distante. Na partida, a leitura inicial não dispara eventos, mas turno aberto continua ativo, contando da data do arquivo (a ilha pode reiniciar no meio de um turno). Subagentes (`subagents/`) não fecham turno, então neles vale só a escrita dos últimos 20 s. O fim do turno ao vivo dispara 4 s de comemoração. A ferramenta vem do `"name"` do `tool_use` (Bash → notebook, Edit/Write → lápis, Read/Grep/Glob → lupa, Web/MCP → globo, Agent → ajudantes). "Esperando aprovação" vem de hooks do Claude Code no `~/.claude/settings.json`, instalados por `scripts/claude-hooks.py` (idempotente: troca os hooks da ilha, reconhecidos pelo caminho das marcas, sem mexer nos outros; `--remove` tira): `PermissionRequest` cria `~/.cache/ilha/claude/<session_id>.waiting`; `PostToolUse`, `PostToolUseFailure`, `PermissionDenied`, `Stop`, `UserPromptSubmit` e `SessionEnd` apagam. A ilha observa a pasta (inotify) e ignora marcas com mais de 30 min. "Compactando" segue o mesmo esquema: `PreCompact` cria `<session_id>.compacting`; `PostCompact`, `Stop`, `SessionEnd` e `UserPromptSubmit` (compactação cancelada não roda o `PostCompact`) apagam; marcas com mais de 10 min são ignoradas (durante a compactação nada é escrito no log; a linha `compact_boundary` só aparece no fim). Sessão encerrada (`/exit`, `/clear`, terminal fechado: o Claude Code roda o hook também nesse caso): `SessionEnd` (síncrono) cria `<session_id>.ended` com o motivo dentro (`clear`, `prompt_input_exit`...); a sessão deixa de contar como ativa (sair no meio do turno não grava o fim dele) e o pet se despede por 2,1 s (acena e desaparece; no `/clear`, que não fecha o terminal, uma vassoura passa por cima e surge um brilho de limpeza, em 2,7 s). Escrita da sessão mais de 5 s depois da marca a anula (sessão retomada; o Claude Code ainda grava umas linhas logo depois do hook); marcas com mais de 1 dia são apagadas na partida. Marca de sessão sem log é ignorada (sessões em segundo plano, como `claude -p` sem persistência, também rodam o hook). Não há evento de "aprovado": aprovado um comando longo, a marca só sai quando ele termina. A stream acorda sozinha para virar "parado". Os logs não têm a % do limite do plano: ela vem de `claude -p --no-session-persistence --settings '{"disableAllHooks":true}' /usage` (sem hooks: senão o `SessionEnd` marcaria a consulta como sessão encerrada) (o Claude Code consulta a conta com o login dele; `/usage` não manda mensagem ao modelo; sem persistência, não cria log que pareceria atividade). Consulta a cada 3 min enquanto ativo ou até 15 min depois de parar, a cada 10 min com o limite esgotado, ao abrir a página (se a última tiver mais de 1 min) e nunca parado com limite sobrando. Pensando × trabalhando vem da última linha escrita: `"type":"tool_use"` = usando ferramenta (trabalhando); resposta sem ferramenta ou linha `"type":"user"` (prompt, resultado de ferramenta) = vez do modelo (pensando); só substring, sem JSON. Página do Claude (aba Agents, 3 colunas): mascote e status; sessão e semana com %, tempo até zerar e tracinho de ritmo; tokens de hoje e barras de 7 dias. Mascote: na ilha fechada aparece pensando, trabalhando ou dormindo (limite em 100%, "z" subindo), como atividade ao vivo: ele à esquerda e, à direita, há quanto tempo o turno está aberto e os tokens de saída dele (`1m 9s · ↓ 3.1k`; do horário do prompt no log; com várias sessões, o mais antigo e a soma; âmbar esperando); na página, também parado (pisca). Com duas ou mais sessões em andamento (turno aberto, marca dos hooks ou evento recente), um slime por sessão (até 3): o tracker guarda por sessão (`Pulse`: ferramenta, fim de turno, erro, interrupção; subagentes contam para a sessão que os chamou) e o `ClaudeStats` traz `sessions`. Só anima enquanto está na tela.
 - **Mixer**: o mesmo `pactl subscribe` também reage a `on sink-input #`; `pactl list sink-inputs` é agrupado por `application.name` (ícone de `application.icon_name`). Rajadas de eventos são descartadas após o debounce. Mudo via `set-sink-mute`/`set-sink-input-mute toggle`.
 - **Desbalanço do fone (Fuxi-H3)**: o PipeWire, ao mudar o volume do sistema, mexe só no controle `PCM` (índice 0) da placa; o `PCM 1` fica para trás e o fone desbalanceia. Com "Manter PCM e PCM 1 iguais" (ligado por padrão; preferência em `~/.config/ilha/sync-hardware`, `0` = desligado), a cada mudança da saída padrão a ilha roda `alsa::equalize`: todos os canais dos controles com o mesmo nome recebem o valor do primeiro canal do índice 0.
 - **Microfone**: o mesmo `pactl subscribe` reage a `on source #`; `pactl list sources` (sem `.monitor`) + `get-default-source`. `set-default-source`, `set-source-volume`, `set-source-mute @DEFAULT_SOURCE@ toggle`. O menu suspenso é o mesmo das saídas (`MenuKind::Input`).
@@ -119,3 +122,75 @@ Sem rede, sem root. Única escrita em disco: `~/.config/ilha/sync-hardware` (pre
 
 Arrastar arquivos (`text/uri-list`) para a ilha: a superfície inteira é um `dnd_destination` (libcosmic) e a região de input dela é a ilha, então até fechada ela recebe o arrasto. Ao entrar, abre na página Bandeja (`drag_opened`); se o arrasto sai sem soltar, fecha depois de 350 ms (abrir muda a região e pode gerar um sai/entra em seguida). Ao soltar, guarda só os caminhos (pede `Copy`: "mover" deixaria a origem apagar o arquivo) e a ilha fecha quando o mouse sai (aberta sem clique, não tem o foco que a fecharia). Cada item é um `dnd_source` com `text/uri-list`: quem copia ou move é o destino. Solto num destino, o item sai da bandeja (arrasto cancelado não conta); itens cujo arquivo sumiu saem ao carregar a lista.
 
+
+
+## Integração Codex
+
+`codex::watch` observa sessões e eventos via inotify, com debounce de 300 ms.
+A leitura inicial considera arquivos modificados nos últimos oito dias.
+Cada arquivo mantém offset e cauda incompleta em bytes, inclusive se uma
+escrita dividir um caractere UTF-8. Reiniciar a ilha não comemora eventos
+antigos; truncamento reinicia a leitura e IDs de resposta evitam duplicação.
+
+`token_usage_record` fornece uso por resposta; o campo `thread_id` identifica
+o proprietário original mesmo em cópias de histórico. Logs antigos usam
+incrementos de `total_token_usage`, ignorando repetições. Cache é parte da
+entrada e raciocínio é parte da saída. `rate_limits` fornece percentuais,
+duração e reset das janelas; uma janela vencida fica indisponível até nova
+atualização, sem inventar consumo zero nem continuar mostrando esgotamento.
+
+`task_started`, `task_complete` e `turn_aborted` controlam turnos. Há um teto
+de segurança de 30 min sem atividade. Subagentes identificados por
+`source.subagent.thread_spawn.parent_thread_id` não criam mascotes extras;
+seus tokens continuam no histórico. O vínculo inclui sua saída no turno do
+pai. Logs sem esse metadado não permitem inferir o vínculo com segurança.
+
+`scripts/codex-hooks.py` instala handlers em `$CODEX_HOME/hooks.json`, com
+backup e escrita atômica, sem modificar hooks de outros aplicativos. Cada
+handler registra uma linha JSONL em `$XDG_CACHE_HOME/ilha/codex/<sessão>.jsonl`,
+com sessão, evento, instante, pasta e nome da ferramenta. O arquivo usa
+permissão 0600. Hooks síncronos mantêm ordem entre eventos do agente; não
+produzem contexto, decisões de aprovação nem bloqueios. Eventos mais antigos
+não substituem estados novos vindos de outro arquivo. Aprovação é limpa no
+resultado da ferramenta, próximo prompt, interrupção, fim de turno ou sessão;
+sem evento de resolução, um comando longo pode manter o aviso até terminar.
+
+A aba Agents seleciona provedor para mascotes, totais e limites. Fora dela,
+`agents::combine` prioriza pedidos de aprovação e reúne sessões dos dois
+provedores, até o limite visual existente de três mascotes. Os avisos mantêm
+provedor e destino: terminal para CLI; janela Codex/ChatGPT para Desktop.
+Logs e hooks são interfaces distintas: o formato dos rollouts é interno;
+hooks seguem a documentação oficial em https://learn.chatgpt.com/docs/hooks.
+
+
+## Claude Desktop local
+
+O adaptador Claude continua lendo apenas os JSONL de `~/.claude/projects`.
+`entrypoint` classifica origens `claude-desktop`, `claude-desktop-3p`,
+`local-agent` e `local_agent` como Desktop. O `SessionStart` dos hooks também
+mantém `<session_id>.desktop` em `~/.cache/ilha/claude`, observada por inotify.
+A marca é removida ao retomar a sessão com um entrypoint de CLI. Não lê
+bancos do navegador, cookies nem texto do chat comum.
+
+O destino de foco usa `Option<Provider>`: `None` indica terminal; `Some`
+identifica qual aplicativo Desktop ativar. Isso também controla supressão de
+avisos quando a janela correspondente já está focada. `com.anthropic.Claude`
+é o app_id registrado pelo launcher instalado. Codex/ChatGPT mantêm a
+classificação anterior e são excluídos da lista de terminais.
+
+O chat comum do Claude.ai e sessões cloud não disponibilizam, nesta
+integração local, o mesmo fluxo de eventos e contadores. Sua atividade não
+é estimada a partir do foco da janela. O suporte local da aba Code segue a
+documentação https://code.claude.com/docs/en/desktop; origem de log e app_id
+foram conferidos também no runtime/launcher instalado.
+
+
+### Revisão automática e avisos de aprovação no Codex
+
+`PermissionRequest` também ocorre para revisão automática. O adaptador lê
+`turn_context.approvals_reviewer` e não sinaliza espera pelo usuário quando
+seu valor é `auto_review`. Com revisão manual (ou modo desconhecido), mantém
+o aviso. A ordem dos eventos de aprovação usa um relógio separado da
+atividade: um `PostToolUse` atrasado limpa o pedido correspondente mesmo se
+um evento mais novo do rollout já tiver sido lido. Eventos anteriores a um
+pedido novo ou pertencentes a outro turno não limpam esse pedido.

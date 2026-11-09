@@ -43,8 +43,19 @@ ENDED = (
     f'{{ read -r s r; mkdir -p {MARKS} && printf %s "$r" > {MARKS}/"$s".ended; }}'
 )
 
+# A origem também identifica sessões retomadas pela interface desktop. O CLI
+# remove a marca ao retomar a mesma sessão, sem depender do texto do log.
+SOURCE = (
+    "jq -r .session_id | "
+    f'{{ read -r s; mkdir -p {MARKS} && '
+    'case "${CLAUDE_CODE_ENTRYPOINT:-}" in '
+    f'claude-desktop|claude-desktop-3p|local-agent|local_agent) touch {MARKS}/"$s".desktop ;; '
+    f'*) rm -f {MARKS}/"$s".desktop ;; esac; }}'
+)
+
 # (evento, comando, assíncrono)
 HOOKS = [
+    ("SessionStart", SOURCE, False),
     ("PermissionRequest", touch("waiting"), True),
     *[
         (event, remove("waiting"), True)

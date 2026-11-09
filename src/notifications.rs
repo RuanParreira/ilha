@@ -33,6 +33,7 @@ pub struct Notification {
     /// Avisos do Claude: título da sessão, para focar o terminal dela ao
     /// clicar.
     pub session_title: Option<String>,
+    pub session_desktop: Option<crate::agents::Provider>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,8 +42,9 @@ pub enum Icon {
     Image(image::Handle),
     /// Nome de ícone do tema.
     Named(String),
-    /// Mascote do Claude (avisos da própria ilha).
-    Mascot(crate::mascot::Pose),
+    /// Pet de uma sessão (avisos da própria ilha), com a cor dela (índice
+    /// em `pets::tint`).
+    Mascot(crate::mascot::Pose, crate::agents::Provider, usize),
     None,
 }
 
@@ -140,6 +142,7 @@ fn parse((_, _, app_icon, summary, body, _, hints, _): NotifyArgs) -> Notificati
         icon,
         desktop_entry,
         session_title: None,
+        session_desktop: None,
     }
 }
 

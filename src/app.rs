@@ -1,6 +1,6 @@
 //! A ilha: superfície layer-shell no topo da tela que muda de forma.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
@@ -29,17 +29,20 @@ use cosmic::{Application, Apply, Element};
 use futures::SinkExt;
 
 use crate::agenda::{self, Agenda, Reminder};
+use crate::agents::{self, AgentStats, Provider};
 use crate::alsa;
 use crate::anim::{IslandAnim, Motion, smoothstep};
 use crate::battery::{self, Battery};
 use crate::calendar;
 use crate::camera;
-use crate::claude::{self, ClaudeStats, Limits, fmt_tokens};
+use crate::claude::{self, Limits, fmt_tokens};
+use crate::codex;
 use crate::fullscreen;
 use crate::mascot::{self, Mascot, Pose};
 use crate::media::{self, Command, Media};
 use crate::meter::{self, Meter};
 use crate::notifications::{self, Notification};
+use crate::pets::{self, Busy, Pets};
 use crate::shape::IslandShape;
 use crate::timer::{self, Ring};
 use crate::tray::{self, DragFiles, DropZone, Tray};
@@ -95,19 +98,11 @@ const TREND_HEIGHT: f32 = 40.0;
 const WAVE_FRAME: Duration = Duration::from_millis(50);
 const WAVE_DEFAULT: Color = Color::from_rgb(0.35, 0.7, 1.0);
 /// Laranja do Claude, para o indicador de atividade.
-const CLAUDE_ORANGE: Color = Color::from_rgb(0.85, 0.47, 0.34);
+const CLAUDE_ORANGE: Color = mascot::body_color(Provider::Claude);
 /// Tamanho do pixel de arte do mascote na ilha fechada e na página do Claude.
 const MASCOT_SMALL: f32 = 2.0;
 /// Com várias sessões, cada slime no card "Agora".
 const MASCOT_MULTI: f32 = 3.0;
-/// Quantos slimes cabem lado a lado.
-const MAX_SLIMES: usize = 3;
-/// Tons de laranja para distinguir as sessões, pela ordem delas.
-const SLIME_TINTS: [Color; MAX_SLIMES] = [
-    CLAUDE_ORANGE,
-    Color::from_rgb(0.93, 0.62, 0.3),
-    Color::from_rgb(0.78, 0.36, 0.4),
-];
 const MASCOT_BIG: f32 = 4.0;
 /// Arrasto que saiu da ilha aberta por ele: espera isso antes de fechar
 /// (abrir muda a região da superfície e pode gerar um sai/entra).
@@ -118,8 +113,6 @@ const TRAY_SHOWN: usize = 5;
 const TRAY_TILE: f32 = 72.0;
 /// Quanto dura o carinho depois de um clique no mascote.
 const PETTED: Duration = Duration::from_millis(1500);
-/// Quanto dura o achatado quando a pose muda (um quadro e pouco).
-const SQUASH: Duration = Duration::from_millis(200);
 /// Parado há este tempo, o mascote senta e boceja; depois, cochila.
 const BORED_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
 const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
@@ -403,7 +396,13 @@ struct Ilha {
     /// Página da ilha expandida quando há mídia.
     page: Page,
     /// Consumo do Claude Code; `None` até a primeira leitura (ou sem logs).
-    claude: Option<ClaudeStats>,
+    agents: Option<AgentStats>,
+    claude_only: Option<AgentStats>,
+    codex: Option<AgentStats>,
+    codex_limits: Option<Limits>,
+    selected_agent: Provider,
+    /// Você escolheu a aba do agente: a ilha não troca mais sozinha.
+    agent_chosen: bool,
     /// Limites do plano (via `claude /usage`), quando foram consultados por
     /// último e se há uma consulta rodando.
     limits: Option<Limits>,
@@ -429,10 +428,9 @@ struct Ilha {
     drag_opened: bool,
     /// Série da checagem de "o arrasto saiu mesmo".
     drag_seq: u64,
-    /// Poses na tela no último quadro (uma por slime).
-    seen_poses: Vec<Pose>,
-    /// Poses que acabaram de entrar e quando (para o achatado da troca).
-    pose_changes: Vec<(Pose, Instant)>,
+    /// Pose atual de cada pet (pela chave dele; `""` é o pet único) e
+    /// quando começou, para o susto animar desde o começo.
+    pose_changes: HashMap<String, (Pose, Instant)>,
     /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
     debug_pose: Option<Pose>,
     /// Debug: `ILHA_DEBUG_MASCOT=tour` passa por todas as poses, a partir
@@ -440,6 +438,8 @@ struct Ilha {
     debug_tour: Option<Instant>,
     /// Debug: sessões fingidas, uma por pose (`ILHA_DEBUG_SESSIONS`).
     debug_sessions: Vec<Pose>,
+    /// Cor e lugar de cada pet, estáveis enquanto a sessão existir.
+    pets: Pets,
     /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
     debug_tired: bool,
     /// Debug: touquinha de noite (`ILHA_DEBUG_NIGHT`).
@@ -498,7 +498,7 @@ pub enum Message {
     TrayClear,
     PetMascot,
     /// Foca o terminal da sessão com esse título.
-    FocusSession(Option<String>),
+    FocusSession(Option<String>, Option<Provider>),
     LimitsFetched(Option<Limits>),
     ArtLoaded(PathBuf, Option<Art>),
     /// Arrastando a linha do tempo (fração 0–1).
@@ -526,7 +526,9 @@ pub enum Message {
     ToggleMute(MixerTarget),
     Position(Option<Duration>),
     BatteryChanged(Battery),
-    ClaudeChanged(ClaudeStats),
+    ClaudeChanged(AgentStats),
+    CodexChanged(codex::Update),
+    SelectAgent(Provider),
     ShowPage(Page),
     /// Começa um timer (pomodoro: foco, depois pausa).
     TimerStart(timer::Kind, Duration),
@@ -586,7 +588,7 @@ impl Ilha {
         } else if self.open {
             match self.page {
                 Page::Player => Mode::Expanded,
-                Page::Claude if self.claude.is_some() => Mode::Claude,
+                Page::Claude if self.agents.is_some() => Mode::Claude,
                 Page::Mixer if self.volume.is_some() => Mode::Mixer,
                 Page::Hardware if self.volume.is_some() => Mode::Hardware,
                 Page::AudioSettings if self.volume.is_some() => Mode::AudioSettings,
@@ -897,7 +899,14 @@ impl Ilha {
         let icon: Element<'_, Message> = match &n.icon {
             notifications::Icon::Image(handle) => album_art(handle, 36.0, 8.0, alpha),
             notifications::Icon::Named(name) => faded_icon(name.as_str(), 28, alpha).into(),
-            notifications::Icon::Mascot(pose) => self.mascot(*pose, MASCOT_SMALL, alpha),
+            notifications::Icon::Mascot(pose, provider, tint) => self.tinted_mascot(
+                *pose,
+                MASCOT_MULTI,
+                alpha,
+                (*provider, pets::tint(*provider, *tint)),
+                None,
+                "",
+            ),
             notifications::Icon::None => {
                 faded_icon("preferences-system-notifications-symbolic", 24, alpha).into()
             }
@@ -921,9 +930,15 @@ impl Ilha {
             );
         }
 
+        // O pet reserva espaço à direita para os acessórios (o "!", a
+        // ferramenta): ocupa a largura toda dele, alinhado à esquerda.
+        let icon_w = match n.icon {
+            notifications::Icon::Mascot(..) => mascot::size(MASCOT_MULTI).0,
+            _ => 36.0,
+        };
         let row = widget::row::with_children(vec![
             container(icon)
-                .width(Length::Fixed(36.0))
+                .width(Length::Fixed(icon_w))
                 .align_x(Alignment::Center)
                 .into(),
             widget::column::with_children(lines)
@@ -957,32 +972,60 @@ impl Ilha {
 
     /// Aviso quando o Claude termina o turno ou pede aprovação com você em
     /// outra janela (no terminal você já está vendo).
-    fn claude_notice(&self, stats: &ClaudeStats) -> Option<Notification> {
-        let before = self.claude.as_ref()?;
+    /// Vem com a chave do pet: a cor dele só é conhecida depois de
+    /// `rebuild_agents` (sessão nova), então `pet_tinted` a põe depois.
+    fn agent_notice(&self, stats: &AgentStats) -> Option<(Notification, String)> {
+        let before = self.stats_for(stats.provider)?;
         // Por sessão: uma terminar enquanto outra trabalha também avisa.
         let was = |id: &str| before.sessions.iter().find(|s| s.id == id);
         let (summary, pose, session) = stats.sessions.iter().find_map(|s| {
             let prev = was(&s.id);
             if s.waiting && !prev.is_some_and(|p| p.waiting) {
-                Some(("Claude precisa de você", Pose::Waiting, s))
+                Some((
+                    format!("{} precisa de você", stats.provider.label()),
+                    Pose::Waiting,
+                    s,
+                ))
             } else if s.celebrating && !s.waiting && !prev.is_some_and(|p| p.celebrating) {
-                Some(("Claude terminou", Pose::Celebrating, s))
+                Some((
+                    format!("{} terminou", stats.provider.label()),
+                    Pose::Celebrating,
+                    s,
+                ))
             } else {
                 None
             }
         })?;
-        if self.focused.as_deref().is_some_and(fullscreen::is_terminal)
-            || notifications::do_not_disturb()
+        if self.focused.as_deref().is_some_and(|id| {
+            if session.desktop {
+                fullscreen::is_agent_desktop(stats.provider, id)
+            } else {
+                fullscreen::is_terminal(id)
+            }
+        }) || notifications::do_not_disturb()
         {
             return None;
         }
-        Some(Notification {
-            summary: summary.to_owned(),
-            body: session.project.clone(),
-            session_title: session.title.clone(),
-            icon: notifications::Icon::Mascot(pose),
-            desktop_entry: None,
-        })
+        let key = pets::key(session).to_owned();
+        Some((
+            Notification {
+                summary: summary.to_owned(),
+                body: session.project.clone(),
+                session_title: session.title.clone(),
+                session_desktop: session.desktop.then_some(session.provider),
+                icon: notifications::Icon::Mascot(pose, stats.provider, 0),
+                desktop_entry: None,
+            },
+            key,
+        ))
+    }
+
+    /// Notificação de agente com a cor do pet da sessão.
+    fn pet_tinted(&self, (mut n, key): (Notification, String)) -> Notification {
+        if let notifications::Icon::Mascot(_, _, tint) = &mut n.icon {
+            *tint = self.pets.tint(&key).unwrap_or_default();
+        }
+        n
     }
 
     /// Agenda o fim da notificação da frente da fila.
@@ -1008,18 +1051,58 @@ impl Ilha {
             let color = if poses.contains(&Pose::Waiting) {
                 WAITING_AMBER
             } else {
-                CLAUDE_ORANGE
+                mascot::body_color(self.mascot_provider())
             };
             let mut items: Vec<Element<'_, Message>> = if slimes.is_empty() {
                 vec![self.mascot(poses[0], MASCOT_SMALL, alpha)]
             } else {
                 slimes
                     .iter()
-                    .map(|s| self.tinted_mascot(s.pose, MASCOT_SMALL, alpha, s.tint, s.ended))
+                    .map(|s| {
+                        self.tinted_mascot(
+                            s.pose,
+                            MASCOT_SMALL,
+                            alpha,
+                            (s.provider, s.tint),
+                            s.ended,
+                            &s.key,
+                        )
+                    })
                     .collect()
             };
             items.push(widget::Space::new().width(Length::Fill).into());
-            if let Some(since) = self.turn_since() {
+            // Dois ou mais trabalhando: bolinhas em onda nas cores dos
+            // agentes, em vez de um tempo e uns tokens que não diriam de quem
+            // são (o detalhe fica embaixo de cada pet, na página Agents).
+            // Todas as sessões (não só os 3 pets que cabem); no debug, os
+            // pets fingidos.
+            let poses: Vec<(Provider, Pose)> = if self.debug_sessions.is_empty() {
+                self.mascot_stats()
+                    .into_iter()
+                    .flat_map(|s| &s.sessions)
+                    .map(|s| (s.provider, pets::session_pose(s)))
+                    .collect()
+            } else {
+                slimes.iter().map(|s| (s.provider, s.pose)).collect()
+            };
+            let working: Vec<(Provider, bool)> = poses
+                .into_iter()
+                .filter(|(_, pose)| is_working(*pose))
+                .map(|(provider, pose)| (provider, pose == Pose::Waiting))
+                .collect();
+            if let Some(colors) = pets::dot_colors(&working, WAITING_AMBER) {
+                let (w, h) = mascot::dots_size();
+                items.push(
+                    canvas(mascot::Dots {
+                        colors,
+                        t: self.mascot_t,
+                        alpha,
+                    })
+                    .width(Length::Fixed(w))
+                    .height(Length::Fixed(h))
+                    .into(),
+                );
+            } else if let Some(since) = self.turn_since() {
                 let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
                 let label = match self.turn_output() {
                     0 => elapsed,
@@ -1055,9 +1138,62 @@ impl Ilha {
         widget::Space::new().into()
     }
 
+    fn stats_for(&self, provider: Provider) -> Option<&AgentStats> {
+        match provider {
+            Provider::Claude => self.claude_only.as_ref(),
+            Provider::Codex => self.codex.as_ref(),
+        }
+    }
+
+    fn limits_for(&self, provider: Provider) -> Option<&Limits> {
+        match provider {
+            Provider::Claude => self.limits.as_ref(),
+            Provider::Codex => self.codex_limits.as_ref(),
+        }
+    }
+
+    fn mascot_stats(&self) -> Option<&AgentStats> {
+        if self.shown == Mode::Claude {
+            self.stats_for(self.selected_agent)
+        } else {
+            self.agents.as_ref()
+        }
+    }
+
+    fn mascot_provider(&self) -> Provider {
+        self.mascot_stats().map(|s| s.provider).unwrap_or_default()
+    }
+
+    fn rebuild_agents(&mut self) {
+        // Sem escolha sua, o Claude volta a ser o padrão assim que os dados
+        // dele chegam (o Codex pode chegar antes, na partida).
+        if !self.agent_chosen && self.claude_only.is_some() {
+            self.selected_agent = Provider::Claude;
+        } else if self.stats_for(self.selected_agent).is_none() {
+            self.selected_agent = if self.claude_only.is_some() {
+                Provider::Claude
+            } else {
+                Provider::Codex
+            };
+        }
+        self.agents = agents::combine(self.claude_only.as_ref(), self.codex.as_ref());
+        self.assign_tints();
+    }
+
+    fn assign_tints(&mut self) {
+        let groups = [&self.claude_only, &self.codex].map(|stats| {
+            stats
+                .iter()
+                .flat_map(|s| &s.sessions)
+                .map(pets::key)
+                .collect()
+        });
+        self.pets.update(groups, Instant::now());
+    }
+
     /// Início do turno em andamento; com várias sessões, o mais antigo.
     fn turn_since(&self) -> Option<SystemTime> {
-        self.claude
+        self.agents
             .iter()
             .flat_map(|s| &s.sessions)
             .filter(|s| s.active || s.waiting || s.compacting)
@@ -1067,7 +1203,7 @@ impl Ilha {
 
     /// Tokens de saída dos turnos em andamento.
     fn turn_output(&self) -> u64 {
-        self.claude
+        self.agents
             .iter()
             .flat_map(|s| &s.sessions)
             .filter(|s| s.active || s.waiting || s.compacting)
@@ -1077,7 +1213,7 @@ impl Ilha {
 
     /// Pose do mascote; `None` sem logs do Claude Code.
     fn mascot_pose(&self) -> Option<Pose> {
-        let stats = self.claude.as_ref()?;
+        let stats = self.mascot_stats()?;
         if let Some(start) = self.debug_tour {
             return Some(tour_at(start.elapsed()).0);
         }
@@ -1095,68 +1231,79 @@ impl Ilha {
                 Pose::Leaving
             });
         }
-        // Pedido de aprovação passa na frente: é o que precisa de você.
-        Some(if stats.waiting {
-            Pose::Waiting
-        } else if stats.compacting {
-            Pose::Sweeping
-        } else if stats.oops {
-            Pose::Oops
-        } else if stats.active {
-            match stats.doing {
-                claude::Doing::Thinking => Pose::Thinking,
-                claude::Doing::Tool(tool) => Pose::Working(tool),
-            }
-        } else if stats.startled {
-            Pose::Startled
-        } else if stats.celebrating {
-            Pose::Celebrating
-        } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
-            Pose::Sleeping
-        } else {
-            // Parado há quanto tempo (só muda a cada minuto, com `now`).
-            let quiet = stats.last_activity.map(|t| self.now - t);
-            if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
-                Pose::Napping
-            } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
-                Pose::Bored
+        if let Some(pose) = Busy::of_stats(stats).pose() {
+            return Some(pose);
+        }
+        Some(
+            if self
+                .limits_for(stats.provider)
+                .is_some_and(Limits::exhausted)
+            {
+                Pose::Sleeping
             } else {
-                Pose::Idle
-            }
-        })
+                // Parado há quanto tempo (só muda a cada minuto, com `now`).
+                let quiet = stats.last_activity.map(|t| self.now - t);
+                if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
+                    Pose::Napping
+                } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
+                    Pose::Bored
+                } else {
+                    Pose::Idle
+                }
+            },
+        )
     }
 
     /// Com duas ou mais sessões em andamento, um slime para cada (pose,
     /// projeto, cor); senão, vazio e vale o mascote único.
     fn slimes(&self) -> Vec<Slime> {
-        type Entry = (Pose, String, Option<String>, Option<SystemTime>);
-        let list: Vec<Entry> = if self.debug_sessions.is_empty() {
-            self.claude
-                .iter()
+        let mut list: Vec<Slime> = if self.debug_sessions.is_empty() {
+            self.mascot_stats()
+                .into_iter()
                 .flat_map(|s| &s.sessions)
-                .map(|s| (session_pose(s), s.project.clone(), s.title.clone(), s.ended))
+                .enumerate()
+                .map(|(i, session)| Slime {
+                    key: pets::key(session).to_owned(),
+                    pose: pets::session_pose(session),
+                    since: session.since,
+                    output: session.turn_output,
+                    provider: session.provider,
+                    project: format!("{} · {}", session.provider.label(), session.project),
+                    title: session.title.clone(),
+                    ended: session.ended,
+                    desktop: session.desktop.then_some(session.provider),
+                    tint: pets::tint(
+                        session.provider,
+                        self.pets.tint(pets::key(session)).unwrap_or(i),
+                    ),
+                })
                 .collect()
         } else {
             self.debug_sessions
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (*p, format!("sessão {}", i + 1), None, None))
+                .map(|(i, pose)| Slime {
+                    key: format!("debug-{i}"),
+                    pose: *pose,
+                    since: is_working(*pose)
+                        .then(|| SystemTime::now() - Duration::from_secs(60 * (i as u64 + 1))),
+                    output: 0,
+                    provider: self.selected_agent,
+                    project: format!("sessão {}", i + 1),
+                    title: None,
+                    ended: None,
+                    desktop: None,
+                    tint: pets::tint(self.selected_agent, i),
+                })
                 .collect()
         };
         if list.len() < 2 {
             return Vec::new();
         }
-        list.into_iter()
-            .take(MAX_SLIMES)
-            .zip(SLIME_TINTS)
-            .map(|((pose, project, title, ended), tint)| Slime {
-                pose,
-                project,
-                title,
-                ended,
-                tint,
-            })
-            .collect()
+        // Cada pet no lugar em que chegou (não pula quando outro passa a
+        // esperar); quem espera aprovação nunca fica de fora.
+        list.sort_by_key(|s| self.pets.order(&s.key));
+        pets::visible(list, pets::MAX_SLIMES, |s| s.pose == Pose::Waiting)
     }
 
     /// Na ilha fechada o mascote só aparece quando não está parado.
@@ -1166,8 +1313,18 @@ impl Ilha {
     }
 
     fn mascot(&self, pose: Pose, scale: f32, alpha: f32) -> Element<'static, Message> {
-        let ended = self.claude.as_ref().and_then(|s| s.leaving);
-        self.tinted_mascot(pose, scale, alpha, CLAUDE_ORANGE, ended)
+        let ended = self.mascot_stats().and_then(|s| s.leaving);
+        self.tinted_mascot(
+            pose,
+            scale,
+            alpha,
+            (
+                self.mascot_provider(),
+                mascot::body_color(self.mascot_provider()),
+            ),
+            ended,
+            "",
+        )
     }
 
     /// `ended`: quando a sessão encerrou, para a despedida contar dali.
@@ -1176,11 +1333,14 @@ impl Ilha {
         pose: Pose,
         scale: f32,
         alpha: f32,
-        body: Color,
+        appearance: (Provider, Color),
         ended: Option<SystemTime>,
+        key: &str,
     ) -> Element<'static, Message> {
+        let (provider, body) = appearance;
         let (w, h) = mascot::size(scale);
         canvas(Mascot {
+            provider,
             pose,
             // O carinho conta do clique: o coração sempre sobe do começo.
             t: match (self.petted, ended) {
@@ -1192,15 +1352,16 @@ impl Ilha {
                 (_, Some(at)) if matches!(pose, Pose::Leaving | Pose::Cleared) => {
                     at.elapsed().unwrap_or_default().as_secs_f32()
                 }
+                _ if pose == Pose::Startled => self
+                    .pose_changes
+                    .get(key)
+                    .filter(|(p, _)| *p == pose)
+                    .map_or(0.0, |(_, at)| at.elapsed().as_secs_f32()),
                 _ => self.mascot_t,
             },
             body,
             alpha,
-            tired: self.debug_tired || self.limits.as_ref().is_some_and(Limits::nearly_out),
-            squash: self
-                .pose_changes
-                .iter()
-                .any(|(p, at)| *p == pose && at.elapsed() < SQUASH),
+            tired: self.debug_tired || self.limits_for(provider).is_some_and(Limits::nearly_out),
             night: self.debug_night || is_night(self.now),
         })
         .width(Length::Fixed(w))
@@ -1212,7 +1373,7 @@ impl Ilha {
     /// `max_age` (ou, sem ela, que o intervalo da situação atual). Parado há
     /// muito tempo e com limite sobrando, não consulta.
     fn refresh_limits(&mut self, max_age: Option<Duration>) -> Task<Message> {
-        let Some(stats) = &self.claude else {
+        let Some(stats) = &self.claude_only else {
             return Task::none();
         };
         if self.limits_fetching {
@@ -1243,28 +1404,47 @@ impl Ilha {
     }
 
     fn view_claude(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(stats) = &self.claude else {
+        let Some(stats) = self.stats_for(self.selected_agent) else {
             return self.view_calendar(alpha);
         };
+        let limits = self.limits_for(self.selected_agent);
         let today = self.now.date_naive();
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
         let orange = Color {
             a: alpha,
-            ..CLAUDE_ORANGE
+            ..mascot::body_color(self.selected_agent)
         };
         let caption = |t: String| text::caption(t).class(cosmic::theme::Text::Color(dim));
 
         // Plano: sessão e semana, com o tracinho do ritmo.
-        let exhausted = self.limits.as_ref().filter(|l| l.exhausted());
+        let exhausted = limits.filter(|l| l.exhausted());
         let badge = exhausted.map(|_| pill("esgotado", Color::from_rgb(0.95, 0.38, 0.33), alpha));
         let mut plan: Vec<Element<'_, Message>> = badge.into_iter().collect();
-        match &self.limits {
+        match limits {
             Some(limits) => {
-                plan.push(self.limit_meter("Sessão", limits.session.as_ref(), alpha));
-                plan.push(self.limit_meter("Semana", limits.week.as_ref(), alpha));
+                plan.push(self.limit_meter(
+                    if self.selected_agent == Provider::Codex {
+                        "Principal"
+                    } else {
+                        "Sessão"
+                    },
+                    limits.session.as_ref(),
+                    alpha,
+                ));
+                plan.push(self.limit_meter(
+                    if self.selected_agent == Provider::Codex {
+                        "Adicional"
+                    } else {
+                        "Semana"
+                    },
+                    limits.week.as_ref(),
+                    alpha,
+                ));
             }
             None => {
-                let note = if self.limits_fetching || self.limits_at.is_none() {
+                let note = if self.selected_agent == Provider::Claude
+                    && (self.limits_fetching || self.limits_at.is_none())
+                {
                     "consultando os limites…"
                 } else {
                     "limites indisponíveis"
@@ -1273,7 +1453,7 @@ impl Ilha {
             }
         }
         let plan = widget::column::with_children(plan)
-            .spacing(14)
+            .spacing(if exhausted.is_some() { 4 } else { 14 })
             .width(Length::Fill);
 
         // Agora: o mascote e o que ele está fazendo.
@@ -1363,21 +1543,38 @@ impl Ilha {
                         } else {
                             label
                         };
-                        let column = widget::column::with_children(vec![
+                        let mut column = vec![
                             self.tinted_mascot(
                                 slime.pose,
                                 MASCOT_MULTI,
                                 alpha,
-                                slime.tint,
+                                (slime.provider, slime.tint),
                                 slime.ended,
+                                &slime.key,
                             ),
                             label.into(),
-                        ])
-                        .spacing(4)
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center);
+                        ];
+                        // O tempo e os tokens desta sessão (na ilha fechada,
+                        // com várias, ficam só as bolinhas).
+                        if let Some(since) = slime.since {
+                            let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
+                            let turn = match slime.output {
+                                0 => elapsed,
+                                output => format!("{elapsed} · ↓ {}", fmt_tokens(output)),
+                            };
+                            column.push(
+                                caption(turn)
+                                    .font(cosmic::font::mono())
+                                    .ellipsize(ONE_LINE)
+                                    .into(),
+                            );
+                        }
+                        let column = widget::column::with_children(column)
+                            .spacing(4)
+                            .width(Length::Fill)
+                            .align_x(Alignment::Center);
                         mouse_area(column)
-                            .on_press(Message::FocusSession(slime.title))
+                            .on_press(Message::FocusSession(slime.title, slime.desktop))
                             .interaction(mouse::Interaction::Pointer)
                             .into()
                     })
@@ -1425,7 +1622,7 @@ impl Ilha {
         .spacing(10)
         .width(Length::Fill);
 
-        widget::row::with_children(vec![
+        let details = widget::row::with_children(vec![
             container(now).width(Length::Fixed(AGENTS_NOW)).into(),
             divider(HOME_DIVIDER, alpha),
             plan.into(),
@@ -1433,8 +1630,38 @@ impl Ilha {
             container(usage).width(Length::Fixed(AGENTS_USAGE)).into(),
         ])
         .spacing(14)
-        .align_y(Alignment::Center)
-        .into()
+        .align_y(Alignment::Center);
+        let selector = widget::row::with_children(
+            [Provider::Claude, Provider::Codex]
+                .into_iter()
+                .map(|provider| {
+                    let selected = provider == self.selected_agent;
+                    button::custom(text::caption(provider.label()).class(
+                        cosmic::theme::Text::Color(Color {
+                            a: if selected { alpha } else { 0.55 * alpha },
+                            ..mascot::body_color(provider)
+                        }),
+                    ))
+                    .padding([2, 8])
+                    .on_press_maybe(
+                        self.stats_for(provider)
+                            .is_some()
+                            .then_some(Message::SelectAgent(provider)),
+                    )
+                    .class(cosmic::theme::Button::Custom {
+                        active: Box::new(move |_, _| icon_button_style(alpha, selected)),
+                        disabled: Box::new(move |_| icon_button_style(0.35 * alpha, false)),
+                        hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
+                        pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
+                    })
+                    .into()
+                })
+                .collect::<Vec<Element<'_, Message>>>(),
+        )
+        .spacing(4);
+        widget::column::with_children(vec![selector.into(), details.into()])
+            .spacing(8)
+            .into()
     }
 
     /// Uma janela do plano: nome, tempo até zerar, % e a barra com o ritmo.
@@ -1446,9 +1673,28 @@ impl Ilha {
     ) -> Element<'static, Message> {
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
         let Some(window) = window else {
-            return text::caption(format!("{label} —"))
-                .class(cosmic::theme::Text::Color(dim))
-                .into();
+            let head = widget::row::with_children(vec![
+                text::body(label).into(),
+                widget::Space::new().width(Length::Fill).into(),
+                text::caption("aguardando dados")
+                    .class(cosmic::theme::Text::Color(dim))
+                    .into(),
+            ])
+            .spacing(4)
+            .align_y(Alignment::Center);
+            let bar = Meter::single(
+                0.0,
+                Color::TRANSPARENT,
+                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
+            );
+            return widget::column::with_children(vec![
+                head.into(),
+                canvas(bar)
+                    .width(Length::Fill)
+                    .height(Length::Fixed(meter::HEIGHT))
+                    .into(),
+            ])
+            .into();
         };
         let mut head = widget::row::with_capacity(4)
             .spacing(4)
@@ -1464,7 +1710,7 @@ impl Ilha {
         } else {
             Color {
                 a: alpha,
-                ..CLAUDE_ORANGE
+                ..mascot::body_color(self.selected_agent)
             }
         };
         let head = head
@@ -2325,7 +2571,7 @@ impl Ilha {
                 .into(),
                 Page::Timer,
             )
-        } else if self.claude.is_some() {
+        } else if self.agents.is_some() {
             let pose = self.mascot_pose().unwrap_or(Pose::Idle);
             (
                 widget::column::with_children(vec![
@@ -2394,7 +2640,7 @@ impl Ilha {
         let tabs = widget::row::with_children(
             [
                 tab("go-home-symbolic", "Início", Page::Player, true),
-                tab(AGENTS_ICON, "Agents", Page::Claude, self.claude.is_some()),
+                tab(AGENTS_ICON, "Agents", Page::Claude, self.agents.is_some()),
                 tab("alarm-symbolic", "Timer", Page::Timer, true),
                 tab(
                     "audio-volume-high-symbolic",
@@ -3081,11 +3327,11 @@ fn agenda_field<'a>(
 fn pose_label(pose: Pose) -> Option<&'static str> {
     Some(match pose {
         Pose::Thinking => "pensando",
-        Pose::Working(claude::Tool::Build) => "rodando comandos",
-        Pose::Working(claude::Tool::Write) => "editando",
-        Pose::Working(claude::Tool::Search) => "lendo o código",
-        Pose::Working(claude::Tool::Web) => "na internet",
-        Pose::Working(claude::Tool::Team) => "com ajudantes",
+        Pose::Working(agents::Tool::Build) => "rodando comandos",
+        Pose::Working(agents::Tool::Write) => "editando",
+        Pose::Working(agents::Tool::Search) => "lendo o código",
+        Pose::Working(agents::Tool::Web) => "na internet",
+        Pose::Working(agents::Tool::Team) => "com ajudantes",
         Pose::Waiting => "esperando você",
         Pose::Sweeping => "compactando",
         Pose::Celebrating => "pronto!",
@@ -4029,51 +4275,38 @@ fn icon_button_sized(
 /// Um slime de uma sessão, com várias rodando.
 struct Slime {
     pose: Pose,
+    provider: Provider,
     project: String,
     /// Título da sessão, para focar o terminal dela.
     title: Option<String>,
     /// Quando encerrou (despedida).
     ended: Option<SystemTime>,
     tint: Color,
+    desktop: Option<Provider>,
+    /// Identidade do pet (`pets::key`).
+    key: String,
+    /// Turno em andamento: desde quando e tokens de saída.
+    since: Option<SystemTime>,
+    output: u64,
 }
 
-/// Pose de uma sessão, na mesma ordem de prioridade do mascote único.
-fn session_pose(s: &claude::LiveSession) -> Pose {
-    if s.ended.is_some() {
-        if s.cleared {
-            Pose::Cleared
-        } else {
-            Pose::Leaving
-        }
-    } else if s.waiting {
-        Pose::Waiting
-    } else if s.compacting {
-        Pose::Sweeping
-    } else if s.oops {
-        Pose::Oops
-    } else if s.active {
-        match s.doing {
-            claude::Doing::Thinking => Pose::Thinking,
-            claude::Doing::Tool(tool) => Pose::Working(tool),
-        }
-    } else if s.startled {
-        Pose::Startled
-    } else if s.celebrating {
-        Pose::Celebrating
-    } else {
-        Pose::Idle
-    }
+/// Pose de quem está no meio de um turno (conta para as bolinhas).
+fn is_working(pose: Pose) -> bool {
+    matches!(
+        pose,
+        Pose::Thinking | Pose::Working(_) | Pose::Waiting | Pose::Sweeping | Pose::Oops
+    )
 }
 
 /// Pose pelo nome usado nas variáveis de debug.
 fn pose_named(name: &str) -> Option<Pose> {
     match name {
         "thinking" => Some(Pose::Thinking),
-        "working" => Some(Pose::Working(claude::Tool::Build)),
-        "writing" => Some(Pose::Working(claude::Tool::Write)),
-        "searching" => Some(Pose::Working(claude::Tool::Search)),
-        "web" => Some(Pose::Working(claude::Tool::Web)),
-        "team" => Some(Pose::Working(claude::Tool::Team)),
+        "working" => Some(Pose::Working(agents::Tool::Build)),
+        "writing" => Some(Pose::Working(agents::Tool::Write)),
+        "searching" => Some(Pose::Working(agents::Tool::Search)),
+        "web" => Some(Pose::Working(agents::Tool::Web)),
+        "team" => Some(Pose::Working(agents::Tool::Team)),
         "waiting" => Some(Pose::Waiting),
         "compacting" => Some(Pose::Sweeping),
         "celebrating" => Some(Pose::Celebrating),
@@ -4254,7 +4487,12 @@ impl Application for Ilha {
             draft_time: String::new(),
             draft_bad_time: false,
             reminded_until: Local::now().naive_local(),
-            claude: None,
+            agents: None,
+            claude_only: None,
+            codex: None,
+            codex_limits: None,
+            selected_agent: Provider::Claude,
+            agent_chosen: false,
             limits: None,
             limits_at: None,
             limits_fetching: false,
@@ -4280,8 +4518,7 @@ impl Application for Ilha {
             drag_over: false,
             drag_opened: false,
             drag_seq: 0,
-            seen_poses: Vec::new(),
-            pose_changes: Vec::new(),
+            pose_changes: HashMap::new(),
             // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
             // waiting|compacting|celebrating|oops|startled|petted|idle|bored|
             // napping|sleeping` fixa a pose.
@@ -4292,13 +4529,33 @@ impl Application for Ilha {
                 .and_then(|name| pose_named(&name)),
             // Debug: `ILHA_DEBUG_SESSIONS=thinking,waiting,...` finge uma
             // sessão por pose (vários slimes).
+            pets: Pets::default(),
             debug_sessions: std::env::var("ILHA_DEBUG_SESSIONS")
                 .ok()
                 .map(|v| v.split(',').filter_map(pose_named).collect())
                 .unwrap_or_default(),
             debug_tired: std::env::var_os("ILHA_DEBUG_TIRED").is_some(),
             debug_night: std::env::var_os("ILHA_DEBUG_NIGHT").is_some(),
-            notifications: VecDeque::new(),
+            // Debug: `ILHA_DEBUG_EVENT=claude|codex` fixa o aviso de "terminou"
+            // com o pet (sem expirar).
+            notifications: match std::env::var("ILHA_DEBUG_EVENT").as_deref() {
+                Ok(name @ ("claude" | "codex")) => {
+                    let provider = if name == "codex" {
+                        Provider::Codex
+                    } else {
+                        Provider::Claude
+                    };
+                    VecDeque::from([Notification {
+                        summary: format!("{} terminou", provider.label()),
+                        body: "ilha".to_owned(),
+                        icon: notifications::Icon::Mascot(Pose::Celebrating, provider, 0),
+                        desktop_entry: None,
+                        session_title: None,
+                        session_desktop: None,
+                    }])
+                }
+                _ => VecDeque::new(),
+            },
             notification_seq: 0,
             fullscreen: false,
             focused: None,
@@ -4442,8 +4699,8 @@ impl Application for Ilha {
                 self.wave_t = anim_clock(self.wave_start);
                 Task::none()
             }
-            Message::FocusSession(title) => {
-                fullscreen::focus(title);
+            Message::FocusSession(title, desktop) => {
+                fullscreen::focus(title, desktop);
                 Task::none()
             }
             Message::TrayEnter => {
@@ -4499,21 +4756,25 @@ impl Application for Ilha {
             }
             Message::MascotTick => {
                 self.mascot_t = anim_clock(self.wave_start);
-                // Pose nova em algum slime: achata um instante.
+                // Registra o começo da ação sem fazer o corpo saltar na troca.
+                // Por pet: trocar de lugar não recomeça a animação.
                 let slimes = self.slimes();
-                let poses: Vec<Pose> = if slimes.is_empty() {
-                    self.mascot_pose().into_iter().collect()
+                let poses: Vec<(String, Pose)> = if slimes.is_empty() {
+                    self.mascot_pose()
+                        .map(|p| (String::new(), p))
+                        .into_iter()
+                        .collect()
                 } else {
-                    slimes.iter().map(|s| s.pose).collect()
+                    slimes.into_iter().map(|s| (s.key, s.pose)).collect()
                 };
                 let now = Instant::now();
-                self.pose_changes.retain(|(_, at)| at.elapsed() < SQUASH);
-                for (i, pose) in poses.iter().enumerate() {
-                    if self.seen_poses.get(i) != Some(pose) {
-                        self.pose_changes.push((*pose, now));
+                self.pose_changes
+                    .retain(|key, _| poses.iter().any(|(k, _)| k == key));
+                for (key, pose) in poses {
+                    if self.pose_changes.get(&key).map(|(p, _)| *p) != Some(pose) {
+                        self.pose_changes.insert(key, (pose, now));
                     }
                 }
-                self.seen_poses = poses;
                 Task::none()
             }
             Message::LimitsFetched(limits) => {
@@ -4674,10 +4935,33 @@ impl Application for Ilha {
                 }
             }
             Message::ClaudeChanged(stats) => {
-                let notice = self.claude_notice(&stats);
-                self.claude = Some(stats);
-                let notify = notice.map_or_else(Task::none, |n| self.push_notification(n));
+                let notice = self.agent_notice(&stats);
+                self.claude_only = Some(stats);
+                self.rebuild_agents();
+                let notify = notice.map_or_else(Task::none, |n| {
+                    let n = self.pet_tinted(n);
+                    self.push_notification(n)
+                });
                 Task::batch([notify, self.refresh_limits(None)])
+            }
+            Message::CodexChanged(update) => {
+                let notice = self.agent_notice(&update.stats);
+                self.codex = Some(update.stats);
+                self.codex_limits = update.limits;
+                self.rebuild_agents();
+                notice.map_or_else(Task::none, |n| {
+                    let n = self.pet_tinted(n);
+                    self.push_notification(n)
+                })
+            }
+            Message::SelectAgent(provider) => {
+                self.selected_agent = provider;
+                self.agent_chosen = true;
+                if provider == Provider::Claude {
+                    self.refresh_limits(Some(LIMITS_PAGE))
+                } else {
+                    Task::none()
+                }
             }
             Message::ShowPage(page) => {
                 self.page = page;
@@ -4734,9 +5018,9 @@ impl Application for Ilha {
             }
             Message::NotificationClicked => {
                 if let Some(n) = self.notifications.pop_front() {
-                    if matches!(n.icon, notifications::Icon::Mascot(_)) {
+                    if matches!(n.icon, notifications::Icon::Mascot(..)) {
                         // Aviso do Claude: volta para o terminal da sessão.
-                        fullscreen::focus(n.session_title);
+                        fullscreen::focus(n.session_title, n.session_desktop);
                     } else if let Some(entry) = n.desktop_entry {
                         launch_app(&entry);
                     }
@@ -4864,6 +5148,7 @@ impl Application for Ilha {
             Subscription::run(fullscreen::watch).map(Message::Fullscreen),
             Subscription::run(notifications::watch).map(Message::NotificationReceived),
             Subscription::run(claude::watch).map(Message::ClaudeChanged),
+            Subscription::run(codex::watch).map(Message::CodexChanged),
             // A região de input da superfície é exatamente a ilha, então
             // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
             // do iced não detecta a saída quando o cursor deixa a superfície.)
@@ -4895,12 +5180,12 @@ impl Application for Ilha {
         let mascot_shown = match self.shown {
             Mode::Claude => self.mascot_pose().is_some(),
             // Círculo do canto da tela inicial.
-            Mode::Expanded => self.timer.is_none() && self.claude.is_some(),
+            Mode::Expanded => self.timer.is_none() && self.agents.is_some(),
             Mode::Compact => self.badge_pose().is_some() || !self.slimes().is_empty(),
             Mode::Notification => self
                 .notifications
                 .front()
-                .is_some_and(|n| matches!(n.icon, notifications::Icon::Mascot(_))),
+                .is_some_and(|n| matches!(n.icon, notifications::Icon::Mascot(..))),
             _ => false,
         };
         if mascot_shown {

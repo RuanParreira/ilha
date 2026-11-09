@@ -5,6 +5,7 @@
 //! `zcosmic_toplevel_info` (estado das janelas) e `ext_workspace` (qual área
 //! de trabalho está ativa). O compositor avisa a cada mudança; não há polling.
 
+use crate::agents::Provider;
 use cosmic::cctk::sctk::output::{OutputHandler, OutputState};
 use std::sync::OnceLock;
 
@@ -40,18 +41,21 @@ pub struct Windows {
 }
 
 /// Pedidos para focar um terminal, atendidos pela thread das janelas.
-static FOCUS: OnceLock<channel::Sender<Option<String>>> = OnceLock::new();
+static FOCUS: OnceLock<channel::Sender<(Option<String>, Option<Provider>)>> = OnceLock::new();
 
 /// Foca a janela de terminal cujo título contém `title` (o Claude Code põe
 /// o título da sessão no terminal); sem ela, algum terminal.
-pub fn focus(title: Option<String>) {
+pub fn focus(title: Option<String>, desktop: Option<Provider>) {
     if let Some(tx) = FOCUS.get() {
-        let _ = tx.send(title);
+        let _ = tx.send((title, desktop));
     }
 }
 
 /// A janela é de um terminal (ou editor com terminal), onde o Claude roda.
 pub fn is_terminal(app_id: &str) -> bool {
+    if is_agent_desktop(Provider::Claude, app_id) || is_agent_desktop(Provider::Codex, app_id) {
+        return false;
+    }
     let id = app_id.to_lowercase();
     [
         "term",
@@ -65,6 +69,17 @@ pub fn is_terminal(app_id: &str) -> bool {
     ]
     .iter()
     .any(|k| id.contains(k))
+}
+
+/// Janela do Codex/ChatGPT desktop; não confunde o editor VS Code.
+pub fn is_agent_desktop(provider: Provider, app_id: &str) -> bool {
+    let id = app_id.to_lowercase();
+    match provider {
+        Provider::Claude => {
+            id == "com.anthropic.claude" || id == "claude" || id == "claude-desktop"
+        }
+        Provider::Codex => id.contains("codex") || id.contains("chatgpt"),
+    }
 }
 
 /// Stream que emite o estado das janelas sempre que ele muda.
@@ -97,8 +112,8 @@ fn run(tx: Sender<Windows>) -> anyhow::Result<()> {
     event_loop
         .handle()
         .insert_source(focus_rx, |command, _, state: &mut State| {
-            if let Command::Msg(title) = command {
-                state.focus(title.as_deref());
+            if let Command::Msg((title, desktop)) = command {
+                state.focus(title.as_deref(), desktop);
             }
         })
         .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -157,7 +172,7 @@ impl State {
         })
     }
 
-    fn focus(&self, title: Option<&str>) {
+    fn focus(&self, title: Option<&str>, desktop: Option<Provider>) {
         let (Some(manager), Some(seat)) = (
             self.toplevel_manager_state.as_ref(),
             self.seat_state.seats().next(),
@@ -167,7 +182,12 @@ impl State {
         let terminals: Vec<_> = self
             .toplevel_info_state
             .toplevels()
-            .filter(|t| is_terminal(&t.app_id))
+            .filter(|t| {
+                desktop.map_or_else(
+                    || is_terminal(&t.app_id),
+                    |provider| is_agent_desktop(provider, &t.app_id),
+                )
+            })
             .collect();
         let target = title
             .and_then(|title| terminals.iter().find(|t| t.title.contains(title)))
@@ -309,3 +329,20 @@ sctk::delegate_seat!(State);
 delegate_workspace!(State);
 sctk::delegate_output!(State);
 sctk::delegate_registry!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_focus_does_not_mix_providers_or_the_code_editor() {
+        assert!(is_agent_desktop(Provider::Claude, "com.anthropic.Claude"));
+        assert!(!is_agent_desktop(Provider::Codex, "com.anthropic.Claude"));
+        assert!(is_agent_desktop(Provider::Codex, "com.openai.chatgpt"));
+        assert!(!is_agent_desktop(Provider::Claude, "com.openai.chatgpt"));
+        assert!(!is_agent_desktop(Provider::Codex, "code"));
+        assert!(is_terminal("code"));
+        assert!(!is_terminal("com.openai.codex"));
+        assert!(!is_terminal("com.anthropic.Claude"));
+    }
+}

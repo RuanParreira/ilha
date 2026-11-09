@@ -1,617 +1,547 @@
-//! Mascote do Claude Code em pixel art: um slime laranja com um brotinho na
-//! cabeça (desenho próprio). Pensando, olha para um balão com bolinhas que
-//! acendem; usando ferramentas, cada família tem um adereço (notebook nos
-//! comandos, lápis ao editar, lupa ao ler/buscar, globo na web,
-//! ajudantes nos subagentes); esperando aprovação, acena com um "!";
-//! compactando o contexto, varre com uma vassourinha levantando poeira; ao
-//! terminar um turno, pula com estrelinhas; quando uma ferramenta falha, toma
-//! um susto (olhos arregalados, tremendo, gota de suor); interrompido, cai
-//! sentado (achatado, boca aberta, poeirinha); clicado, pula corado com um
-//! coração subindo; parado, pisca de vez em quando; parado há muito tempo,
-//! senta e boceja e, depois de horas, cochila sentado; dorme (olhos fechados,
-//! "z" subindo) quando o limite do plano acaba. Com o limite quase no fim fica
-//! cansado em qualquer pose: olheiras, pálpebras pesadas, suando e tudo mais
-//! devagar. De noite usa touquinha. Quando a sessão encerra (`/exit`), acena
-//! e afunda no chão numa nuvem de poeira; no `/clear`, uma vassoura passa
-//! por cima dele, ele brilha de limpo e dá pulinhos.
-//!
-//! A animação é por quadros (`FRAME`), como pixel art de verdade: só redesenha
-//! uns 7 quadros por segundo, e só enquanto o mascote está na tela.
+//! Pets em pixel art aprovados na prévia: Claude com broto e Codex com visor.
+//! Cada atividade anima seu adereço; apenas comemoração e carinho fazem pular.
+//! A grade inclui margens para a touca, os saltos e os acessórios separados.
 
-use std::time::Duration;
-
+use crate::agents::{Provider, Tool};
 use cosmic::iced::widget::canvas::{self, Frame, Geometry, Path};
 use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
 use cosmic::{Renderer, Theme};
+use std::time::Duration;
 
-use crate::claude::Tool;
-
-/// Duração de um quadro da animação.
 pub const FRAME: Duration = Duration::from_millis(150);
+pub const COLS: i32 = 20;
+pub const ROWS: i32 = 13;
+const BODY: u32 = 0x1000000;
+/// Olheiras do Claude cansado (escurecem junto com o tom da sessão).
+const TIRED_BAGS: u32 = 0x975f51;
 
-/// Grade total, em pixels de arte: o corpo à esquerda, espaço à direita para
-/// o balão, o notebook e os "z".
-pub const COLS: i32 = 17;
-pub const ROWS: i32 = 11;
-
-/// Linhas 0–1: brotinho; 2–8: corpo. `o` corpo, `h` brilho. Os olhos são
-/// desenhados à parte (mudam com a pose).
-const SPROUT_UP: [&str; 2] = ["...gg.gg...", ".....g....."];
-/// Dormindo, as folhas caem.
-const SPROUT_DOWN: [&str; 2] = [".....g.....", "...gg.gg..."];
-const BODY: [&str; 7] = [
-    "...ooooo...",
-    "..ohooooo..",
-    ".ooooooooo.",
-    ".ooooooooo.",
-    "ooooooooooo",
-    "ooooooooooo",
-    ".ooooooooo.",
-];
-/// Sentado depois do tombo: uma linha mais baixo e mais largo.
-const SQUASHED: [&str; 6] = [
-    "..ohooooo..",
-    ".ooooooooo.",
-    "ooooooooooo",
-    "ooooooooooo",
-    "ooooooooooo",
-    ".ooooooooo.",
-];
-/// Touquinha de dormir no lugar do brotinho, a ponta caída para a direita
-/// com um pompom; a faixa `w` cobre o topo do corpo.
-const NIGHTCAP: [&str; 3] = ["....bbbb...", "...bbbbbbbw", "..wwwwwww.."];
-/// `/clear`, em quadros: a vassoura atravessa o slime, um brilho passa pelo
-/// corpo e ele dá pulinhos de alegria.
-const CLEAR_SWEEP: u32 = 8;
-const CLEAR_SHINE: u32 = 10;
-/// Altura de cada quadro dos pulinhos depois do brilho.
-const CLEAR_HOPS: [i32; 5] = [-2, -2, 0, -1, 0];
-/// Quadros acenando antes de afundar na despedida.
-const LEAVE_WAVE: u32 = 4;
-/// Coração 5×4 do carinho.
-const HEART: [&str; 4] = ["hh.hh", "hhhhh", ".hhh.", "..h.."];
-/// Linha (na grade) onde o sprite começa: sobra espaço em cima para pular.
-const TOP: i32 = 2;
-/// Colunas dos olhos (esquerdo, direito) e a linha de cima deles, no sprite.
-const EYES: [i32; 2] = [3, 7];
-const EYE_ROW: i32 = 5;
-/// Balão de pensamento (canto de cima à direita); `d` são as bolinhas.
-const CLOUD: [&str; 4] = [".wwwww.", "wwwwwww", "wdwdwdw", ".wwwww."];
-const CLOUD_AT: (i32, i32) = (10, 0);
-/// Bolinha que liga a cabeça ao balão.
-const BUBBLE: (i32, i32) = (9, 4);
-/// "z" de 4×4 dos sonhos.
-const ZED: [&str; 4] = ["zzzz", "..z.", ".z..", "zzzz"];
-
-/// Notebook de perfil no chão, à direita, aberto para o slime: só o traço
-/// cinza da tampa inclinada para trás e da base (`m`), com o brilho na
-/// quina (`h`). De frente para a câmera, ele parecia digitar num notebook
-/// virado para a gente; com tela colorida, parecia outra coisa; de perfil na
-/// altura da boca, um cigarro.
-const LAPTOP: [&str; 6] = [
-    "......h", "......m", ".....hm", ".....m.", ".....m.", ".mmmmm.",
-];
-const LAPTOP_AT: (i32, i32) = (10, 5);
-/// Patinha (2 px) ligada ao corpo: batendo, fica sobre o teclado; entre uma
-/// tecla e outra, levanta uma linha.
-const PAW_X: i32 = 11;
-const KEYS_ROW: i32 = LAPTOP_AT.1 + 4;
-/// Digitação em rajadas: `TYPE_BURST` quadros batendo, o resto parado.
-const TYPE_CYCLE: u32 = 8;
-const TYPE_BURST: u32 = 6;
-/// Globo da web em traço, como o ícone de "internet": contorno, equador e
-/// meridianos. Fica parado (girar só os meridianos parecia o miolo
-/// escorregando); quem se mexe é o slime, olhando para ele.
-const GLOBE: [&str; 7] = [
-    "..###..", ".#.#.#.", "#..#..#", "#######", "#..#..#", ".#.#.#.", "..###..",
-];
-const GLOBE_AT: (i32, i32) = (10, 0);
-/// Lugares do globo onde um pontinho "achado" acende, um por vez.
-const PINGS: [(i32, i32); 4] = [(2, 2), (4, 4), (5, 2), (1, 4)];
-/// Ajudante (subagente): mini slime 3×3 com um olho.
-const BUDDY: [&str; 3] = [".m.", "mem", "mmm"];
+/// Cor principal do corpo de cada agente (o pet sem tom de sessão).
+pub const fn body_color(provider: Provider) -> Color {
+    match provider {
+        Provider::Claude => Color::from_rgb8(0xd6, 0x85, 0x65),
+        Provider::Codex => Color::from_rgb8(0x76, 0x8d, 0xf6),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pose {
-    /// Vez do modelo: pensando ou escrevendo.
     Thinking,
-    /// Usando uma ferramenta; cada família tem seu adereço.
     Working(Tool),
-    /// Esperando você aprovar algo.
     Waiting,
-    /// Compactando o contexto (`/compact`): varrendo.
     Sweeping,
-    /// Acabou um turno.
     Celebrating,
-    /// Uma ferramenta acabou de falhar.
     Oops,
-    /// Você interrompeu o turno: cai sentado.
     Startled,
-    /// Clicaram nele.
     Petted,
-    /// A sessão encerrou: acena e afunda (o quadro conta do encerramento).
     Leaving,
-    /// `/clear`: uma vassoura passa por cima, ele brilha de limpo e dá
-    /// pulinhos (o quadro conta do encerramento).
     Cleared,
     Idle,
-    /// Parado há um tempo: sentado, bocejando de vez em quando.
     Bored,
-    /// Parado há horas: cochilando sentado (sem o "z", que é do limite).
     Napping,
-    /// Limite do plano esgotado.
     Sleeping,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ink {
-    Body,
-    Shine,
-    Eye,
-    Sprout,
-    Yellow,
-    Handle,
-    Metal,
-    Cloud,
-    /// Bolinha do balão ainda apagada; texto no papel.
-    Dot,
-    /// Poeirinha e os "z".
-    Mark,
-    /// Exclamação e estrelinhas.
-    Alert,
-    /// Ajudante azul (o outro é verde, `Sprout`).
-    Buddy,
-    /// Gota de suor.
-    Sweat,
-    /// Olheiras.
-    Bags,
-    /// Coração e bochechas coradas.
-    Heart,
-    /// Touquinha de dormir.
-    Cap,
+struct Palette {
+    body: u32,
+    shade: u32,
+    shine: u32,
+    leaf: u32,
+    eye: u32,
+    pink: u32,
+    white: u32,
+    mark: u32,
+}
+impl Palette {
+    fn new(provider: Provider) -> Self {
+        match provider {
+            Provider::Claude => Self {
+                body: BODY,
+                shade: 0xb6624c,
+                shine: 0xf2b495,
+                leaf: 0x99b77d,
+                eye: 0x352725,
+                pink: 0xce6c60,
+                white: 0xefe8db,
+                mark: 0xffd47d,
+            },
+            Provider::Codex => Self {
+                body: BODY,
+                shade: 0x4d60bd,
+                shine: 0xadbdff,
+                leaf: 0xc6e8fa,
+                eye: 0x14274c,
+                pink: 0xe7a1c7,
+                white: 0xc7d7ff,
+                mark: 0xffd47d,
+            },
+        }
+    }
 }
 
-/// Desenha `art` com o canto em (`x0`, `y0`); `.` é vazio.
-fn stamp(out: &mut Vec<(i32, i32, Ink)>, art: &[&str], x0: i32, y0: i32, ink: fn(char) -> Ink) {
-    for (y, row) in art.iter().enumerate() {
-        for (x, c) in row.chars().enumerate() {
-            if c != '.' {
-                out.push((x0 + x as i32, y0 + y as i32, ink(c)));
+struct Pixels {
+    cells: Vec<(i32, i32, u32)>,
+    startled: bool,
+}
+impl Pixels {
+    fn p(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let y = if self.startled && y < 8 { y + 1 } else { y };
+        for py in y + 2..y + 2 + h {
+            for px in x + 1..x + 1 + w {
+                debug_assert!(
+                    (0..COLS).contains(&px) && (0..ROWS).contains(&py),
+                    "pixel fora da grade: {px}, {py}"
+                );
+                self.cells.push((px, py, color));
+            }
+        }
+    }
+    fn stamp(&mut self, rows: &[&str], x: i32, y: i32, color: u32) {
+        for (j, row) in rows.iter().enumerate() {
+            for (i, ch) in row.chars().enumerate() {
+                if ch != '.' {
+                    self.p(x + i as i32, y + j as i32, 1, 1, color);
+                }
             }
         }
     }
 }
 
-/// Pixels (coluna, linha, tinta) da `pose` no quadro `frame`; `tired` com o
-/// limite do plano quase no fim; `night` de noite (touquinha); `squash` no
-/// quadro em que a pose acabou de mudar (achata, como quem toma impulso).
-fn pixels(pose: Pose, frame: u32, tired: bool, night: bool, squash: bool) -> Vec<(i32, i32, Ink)> {
-    let mut out = Vec::with_capacity(128);
-    // Cansado, tudo anda na metade da velocidade.
-    // Menos as de duração fixa (despedida, limpeza, carinho), que a ilha
-    // tira da tela no tempo delas.
-    let slow = tired && !matches!(pose, Pose::Petted | Pose::Leaving | Pose::Cleared);
-    let frame = if slow { frame / 2 } else { frame };
-    let phase = |every: u32| (frame / every) % 2 == 1;
-    // Quanto o corpo sobe neste quadro.
-    let dy = match pose {
-        Pose::Waiting if phase(4) => -1,
-        // Pulos de alegria.
-        Pose::Celebrating if phase(2) => -2,
-        Pose::Petted if phase(2) => -1,
-        // Na web: lê um tempo e dá um pulinho curioso olhando para o globo.
-        Pose::Working(Tool::Web) if frame % 8 == 4 || frame % 8 == 5 => -1,
-        // Depois de acenar, afunda duas linhas por quadro.
-        Pose::Leaving if frame >= LEAVE_WAVE => 2 * (frame - LEAVE_WAVE + 1) as i32,
-        Pose::Cleared if frame >= CLEAR_SHINE => CLEAR_HOPS
-            .get((frame - CLEAR_SHINE) as usize)
-            .copied()
-            .unwrap_or(0),
+fn pixels(
+    provider: Provider,
+    pose: Pose,
+    frame: u32,
+    tired: bool,
+    night: bool,
+) -> Vec<(i32, i32, u32)> {
+    if pose == Pose::Leaving && frame >= 14 {
+        return Vec::new();
+    }
+    let mut out = Pixels {
+        cells: Vec::with_capacity(240),
+        startled: pose == Pose::Startled,
+    };
+    let f = if tired
+        && !matches!(
+            pose,
+            Pose::Startled | Pose::Leaving | Pose::Cleared | Pose::Petted
+        ) {
+        frame / 2
+    } else {
+        frame
+    } as i32;
+    let c = Palette::new(provider);
+    let claude = provider == Provider::Claude;
+    let inset = i32::from(!claude);
+    let (paper, edge, ink, glint) = if claude {
+        (c.white, c.shade, c.eye, c.shine)
+    } else {
+        (0xe2e2d9, 0x87989d, 0x31434b, 0xf2eee2)
+    };
+    let alternate = (f / 3) % 2;
+    let jump = match pose {
+        Pose::Celebrating => [0, -1, -1, -1, 0, 0][(f % 6) as usize],
+        Pose::Petted => -alternate,
         _ => 0,
     };
-    // Tremendo de susto, em rajadas, de um lado para o outro.
-    let dx = match pose {
-        Pose::Oops if !phase(4) => [0, 1, 0, -1][(frame % 4) as usize],
-        _ => 0,
+    let error = if pose == Pose::Oops {
+        [0, 1, 0, 0][(f % 4) as usize]
+    } else {
+        0
     };
-    let first = out.len();
-
-    // Sentado no chão: corpo e brotinho uma linha abaixo (os olhos ficam).
-    let sit = i32::from(squash || matches!(pose, Pose::Startled | Pose::Bored | Pose::Napping));
-    // Bocejo: uns 2 s a cada 6.
-    let yawn = pose == Pose::Bored && frame % 40 >= 26;
-    // Cabeça: touquinha ou brotinho (murcho dormindo).
-    match pose {
-        _ if night => {}
-        Pose::Sleeping | Pose::Napping => {
-            stamp(&mut out, &SPROUT_DOWN, 0, TOP + sit + dy, |_| Ink::Sprout)
+    let asleep = matches!(pose, Pose::Sleeping | Pose::Napping);
+    let waiting = pose == Pose::Waiting;
+    let yawn = pose == Pose::Bored && (25..35).contains(&(f % 40));
+    let cozy = (pose == Pose::Idle && f % 28 >= 26) || yawn || (pose == Pose::Startled && f >= 4);
+    if claude {
+        let (x, y) = (error, jump);
+        if !night {
+            out.stamp(&["..oo.oo..", "....o...."], x + 1, y, c.leaf);
         }
-        _ => stamp(&mut out, &SPROUT_UP, 0, TOP + sit + dy, |_| Ink::Sprout),
-    }
-    let body: &[&str] = if sit == 1 { &SQUASHED } else { &BODY };
-    stamp(&mut out, body, 0, TOP + 2 + sit + dy, |c| match c {
-        'h' => Ink::Shine,
-        _ => Ink::Body,
-    });
-    if night {
-        stamp(&mut out, &NIGHTCAP, 0, TOP + sit + dy, |c| match c {
-            'w' => Ink::Cloud,
-            _ => Ink::Cap,
-        });
-    }
-    // Olhos: abertos têm 2 pixels de altura; fechados, 2 de largura na linha
-    // de baixo (piscando ou dormindo); felizes, um "^".
-    let blink = matches!(pose, Pose::Idle | Pose::Thinking) && frame % 27 == 26;
-    let closed = blink || yawn || matches!(pose, Pose::Sleeping | Pose::Napping);
-    // Olha para o adereço à direita.
-    let look = match pose {
-        Pose::Thinking | Pose::Working(_) | Pose::Sweeping => 1,
-        _ => 0,
-    };
-    for (i, col) in EYES.into_iter().enumerate() {
-        let x = col + look;
-        // Na web, olha para cima, para o globo, no pulinho.
-        let up = i32::from(pose == Pose::Working(Tool::Web) && frame % 8 >= 4);
-        let y = TOP + EYE_ROW + dy - up;
-        if matches!(pose, Pose::Petted | Pose::Leaving)
-            || (pose == Pose::Cleared && frame >= CLEAR_SWEEP)
+        out.stamp(
+            &[
+                "..ooooooo..",
+                ".ooooooooo.",
+                "ooooooooooo",
+                "ooooooooooo",
+                "ooooooooooo",
+                ".ooooooooo.",
+                "..ooooooo..",
+            ],
+            x,
+            2 + y,
+            c.body,
+        );
+        out.stamp(
+            &[
+                ".........s.",
+                "..........s",
+                "..........s",
+                "..........s",
+                ".........s.",
+                "..sssssss..",
+            ],
+            x,
+            3 + y,
+            c.shade,
+        );
+        out.p(x + 3, 2 + y, 4, 1, c.shine);
+        out.p(x + 2, 3 + y, 1, 1, c.shine);
+        if night {
+            out.stamp(
+                &["..cccc.....", ".ccccccc...", "cc.cccccc..", "c..ccccccc."],
+                x - 1,
+                -1 + y,
+                0x536b99,
+            );
+            out.p(x + 2, -1 + y, 2, 1, 0x7891b9);
+            out.p(x + 4, y, 2, 1, 0x7891b9);
+            out.p(x - 1, 2 + y, 1, 1, c.white);
+            out.p(x + 1, 3 + y, 9, 1, c.white);
+        }
+        out.p(x + 2, 9 + y, 2, 1, c.shade);
+        out.p(x + 5, 9 + y, 1, 1, c.shade);
+        out.p(x + 7, 9 + y, 2, 1, c.shade);
+        if asleep || cozy {
+            out.p(x + 3, 5 + y, 2, 1, c.eye);
+            out.p(x + 7, 5 + y, 2, 1, c.eye);
+        } else if matches!(pose, Pose::Celebrating | Pose::Petted)
+            || (pose == Pose::Cleared && f >= 10)
         {
-            // Felizes (^) e corados por fora.
-            let outer = if i == 0 { x - 1 } else { x + 1 };
-            out.extend([
-                (x - 1, y + 1, Ink::Eye),
-                (x, y, Ink::Eye),
-                (x + 1, y + 1, Ink::Eye),
-                (outer, y + 2, Ink::Heart),
-            ]);
-        } else if pose == Pose::Oops {
-            // Arregalados: 2×2.
-            let inner = if i == 0 { x + 1 } else { x - 1 };
-            out.extend([
-                (x, y, Ink::Eye),
-                (x, y + 1, Ink::Eye),
-                (inner, y, Ink::Eye),
-                (inner, y + 1, Ink::Eye),
-            ]);
-        } else if pose == Pose::Celebrating {
-            out.extend([
-                (x - 1, y + 1, Ink::Eye),
-                (x, y, Ink::Eye),
-                (x + 1, y + 1, Ink::Eye),
-            ]);
-        } else if closed || (tired && pose != Pose::Waiting) {
-            // Fechados, ou pálpebras pesadas de cansaço.
-            // Fechados crescem para fora, para continuar simétricos.
-            if !closed {
-                out.push((x, y + 1, Ink::Eye));
-                continue;
-            }
-            let outer = if i == 0 { x - 1 } else { x + 1 };
-            out.push((outer, y + 1, Ink::Eye));
-            out.push((x, y + 1, Ink::Eye));
+            out.stamp(&[".e...e.", "e.e.e.e"], x + 2, 4 + y, c.eye);
+        } else if matches!(pose, Pose::Oops | Pose::Startled) {
+            out.p(x + 3, 4 + y, 2, 2, c.eye);
+            out.p(x + 7, 4 + y, 2, 2, c.eye);
         } else {
-            out.push((x, y, Ink::Eye));
-            out.push((x, y + 1, Ink::Eye));
+            let look = match pose {
+                Pose::Thinking => (f / 4) % 2,
+                Pose::Working(_) => 1,
+                _ => 0,
+            };
+            out.p(x + 3 + look, 4 + y, 1, 2, c.eye);
+            out.p(x + 7 + look, 4 + y, 1, 2, c.eye);
+        }
+        out.p(x + 2, 6 + y, 1, 1, c.pink);
+        out.p(x + 8, 6 + y, 1, 1, c.pink);
+        if waiting || (pose == Pose::Leaving && f < 6) {
+            out.p(10, 3 - alternate, 1, 3, c.body);
+            out.p(11, 2 - alternate, 1, 2, c.shine);
+        }
+        if pose == Pose::Sweeping {
+            out.p(12 + alternate, 4, 1, 4, c.white);
+            out.p(11 + alternate, 8, 3, 1, c.mark);
+            out.p(10, 9, 1, 1, c.shade);
+        }
+    } else {
+        let (x, y) = (error - 1, jump);
+        out.stamp(
+            &[
+                "..bbbbbbb..",
+                ".bbbbbbbbb.",
+                "bbbbbbbbbbb",
+                "bbbbbbbbbbb",
+                "bbbbbbbbbbb",
+                "bbbbbbbbbbb",
+                ".bbbbbbbbb.",
+            ],
+            x + 1,
+            1 + y,
+            c.shade,
+        );
+        out.stamp(
+            &[
+                "..bbbbbbb..",
+                ".bbbbbbbbb.",
+                "bbbbbbbbbb.",
+                "bbbbbbbbbb.",
+                "bbbbbbbbbb.",
+                "bbbbbbbbbb.",
+                ".bbbbbbbb..",
+            ],
+            x + 1,
+            1 + y,
+            c.body,
+        );
+        out.p(x + 3, 1 + y, 4, 1, c.shine);
+        out.p(x + 2, 2 + y, 1, 1, c.shine);
+        out.p(x + 3, 2 + y, 7, 5, c.shade);
+        out.p(x + 3, 2 + y, 7, 1, c.shine);
+        out.p(x + 2, 3 + y, 1, 3, c.shine);
+        out.p(x + 3, 3 + y, 7, 3, c.eye);
+        out.p(x + 4, 6 + y, 5, 1, c.eye);
+        if yawn {
+            out.p(x + 4, 3 + y, 2, 1, c.leaf);
+            out.p(x + 7, 3 + y, 2, 1, c.leaf);
+            out.p(x + 5, 5 + y, 2, 2, c.leaf);
+        } else if asleep || cozy {
+            out.p(x + 4, 5 + y, 2, 1, c.leaf);
+            out.p(x + 7, 5 + y, 2, 1, c.leaf);
+        } else if pose == Pose::Oops {
+            out.stamp(&["e.e.e.e", ".e...e.", "e.e.e.e"], x + 3, 3 + y, c.mark);
+        } else if pose == Pose::Petted {
+            if alternate == 1 {
+                out.stamp(&["ee.ee", "eeeee", ".eee."], x + 4, 3 + y, c.pink);
+                out.p(x + 6, 6 + y, 1, 1, c.pink);
+            } else {
+                out.stamp(&["e.e", "eee", ".e."], x + 5, 3 + y, c.pink);
+            }
+        } else if pose == Pose::Celebrating || (pose == Pose::Cleared && f >= 10) {
+            out.stamp(&[".e.", "e.e"], x + 3, 4 + y, c.leaf);
+            out.stamp(&[".e.", "e.e"], x + 7, 4 + y, c.leaf);
+        } else if pose == Pose::Thinking {
+            let glance = [0, 0, 1, 1, 0, 0][((f / 3) % 6) as usize];
+            out.stamp(&["e.e.e.e", ".e...e."], x + 3 + glance, 4 + y, c.leaf);
+        } else if waiting && alternate == 1 {
+            out.p(x + 4, 5 + y, 1, 1, c.leaf);
+            out.p(x + 8, 4 + y, 1, 2, c.leaf);
+        } else {
+            out.p(x + 4, 4 + y, 1, 2, c.leaf);
+            out.p(x + 8, 4 + y, 1, 2, c.leaf);
+        }
+        out.p(x + 4, 8 + y, 5, 1, c.body);
+        out.p(x + 3, 8 + y, 1, 1, c.body);
+        out.p(x + 9, 8 + y, 1, 1, c.body);
+        out.p(x + 4, 9 + y, 2, 1, c.shade);
+        out.p(x + 7, 9 + y, 2, 1, c.shade);
+        out.p(x + 5, 8 + y, 1, 1, c.white);
+        out.p(x + 7, 8 + y, 1, 1, c.white);
+        if night {
+            // A máscara desce sobre os olhos somente ao dormir.
+            let mask_y = if asleep { 3 } else { 0 } + y;
+            out.p(x + 1, mask_y + 1, 10, 1, 0x615b91);
+            out.stamp(&[".mm.mm.", "mmmmmmm", ".mm.mm."], x + 3, mask_y, 0xb8afe4);
+            out.p(x + 4, mask_y + 1, 2, 1, 0x615b91);
+            out.p(x + 7, mask_y + 1, 2, 1, 0x615b91);
+        }
+        if waiting {
+            out.p(10, 7 - alternate, 1, 2, c.body);
+            out.p(9, 8 - alternate, 1, 1, c.body);
+        }
+        if pose == Pose::Leaving && f < 6 {
+            out.p(10, 8, 2, 1, c.body);
+            out.p(11, 6 - alternate, 1, 2, c.body);
+        }
+        if pose == Pose::Sweeping {
+            out.p(x + 3, 3 + y, 7, 3, c.eye);
+            out.p(x + 4 + f % 4, 4 + y, 2, 1, c.leaf);
+            out.p(x + 4, 5 + y, 5, 1, c.shade);
         }
     }
-
-    for p in &mut out[first..] {
-        p.0 += dx;
-    }
-    if tired && pose != Pose::Sleeping {
-        // Olheiras embaixo dos olhos e uma gota de suor na testa.
-        let y = TOP + EYE_ROW + 2 + dy;
-        out.extend(EYES.map(|x| (x + dx, y, Ink::Bags)));
-        if pose != Pose::Oops {
-            out.extend([
-                (1 + dx, TOP + 3 + dy, Ink::Sweat),
-                (1 + dx, TOP + 4 + dy, Ink::Sweat),
-            ]);
-        }
-    }
-
     match pose {
-        // Bolinhas do balão acendendo uma por vez (e apagando juntas).
-        Pose::Thinking => {
-            let lit = ((frame / 2) % 4) as usize;
-            let mut dots = 0;
-            for (y, row) in CLOUD.iter().enumerate() {
-                for (x, c) in row.chars().enumerate() {
-                    let ink = match c {
-                        'w' => Ink::Cloud,
-                        'd' => {
-                            dots += 1;
-                            if dots <= lit { Ink::Eye } else { Ink::Dot }
-                        }
-                        _ => continue,
-                    };
-                    out.push((CLOUD_AT.0 + x as i32, CLOUD_AT.1 + y as i32, ink));
-                }
-            }
-            out.push((BUBBLE.0, BUBBLE.1, Ink::Cloud));
-        }
-        // Programando: a patinha bate no teclado em rajadas.
         Pose::Working(Tool::Build) => {
-            stamp(&mut out, &LAPTOP, LAPTOP_AT.0, LAPTOP_AT.1, |c| match c {
-                'h' => Ink::Cloud,
-                _ => Ink::Metal,
-            });
-            let pressing = frame % TYPE_CYCLE < TYPE_BURST && frame % 2 == 0;
-            let y = if pressing { KEYS_ROW } else { KEYS_ROW - 1 };
-            out.extend([(PAW_X, y, Ink::Body), (PAW_X + 1, y, Ink::Body)]);
+            out.p(12 + inset, 5, 5, 3, paper);
+            out.p(13 + inset, 6, 3, 1, ink);
+            out.p(
+                13 + inset,
+                6,
+                1 + alternate,
+                1,
+                if claude { 0x99b77d } else { 0x9cbdad },
+            );
+            out.p(11 + inset, 8, 6, 1, if claude { 0xa5aba9 } else { edge });
+            out.p(10, 7, 1, 1, c.body);
+            out.p(11 + alternate, 7 - alternate, 1, 1, c.body);
         }
-        // Lápis escrevendo uma linha num papel.
         Pose::Working(Tool::Write) => {
-            for x in 11..COLS {
-                for y in 8..ROWS {
-                    out.push((x, y, Ink::Cloud));
-                }
-            }
-            let x = 12 + ((frame / 2) % 4) as i32;
-            out.extend((12..x).map(|lx| (lx, 9, Ink::Dot)));
-            out.extend([
-                (x, 9, Ink::Eye),
-                (x, 8, Ink::Yellow),
-                (x + 1, 7, Ink::Yellow),
-                (x + 1, 6, Ink::Shine),
-            ]);
+            let stroke = (f / 2) % 3;
+            out.p(11 + inset, 6, 5, 4, paper);
+            out.p(12 + inset, 7, 1 + stroke, 1, edge);
+            out.p(12 + inset, 8, 2, 1, edge);
+            out.p(12 + inset + stroke, 4 + alternate, 1, 2, c.mark);
+            out.p(11 + inset + stroke, 6 + alternate, 1, 1, ink);
+            out.p(10, 6 + alternate, 1, 1, c.body);
         }
-        // Lupa passeando de um lado para o outro.
         Pose::Working(Tool::Search) => {
-            let cx = 13 + [0, 1, 0, -1][((frame / 3) % 4) as usize];
-            let cy = 4;
-            out.extend([
-                (cx, cy - 1, Ink::Metal),
-                (cx - 1, cy, Ink::Metal),
-                (cx + 1, cy, Ink::Metal),
-                (cx, cy + 1, Ink::Metal),
-                (cx, cy, Ink::Cloud),
-                (cx - 1, cy + 1, Ink::Handle),
-                (cx - 2, cy + 2, Ink::Handle),
-            ]);
+            let top = 1 - (f / 3) % 2;
+            out.p(
+                12 + inset,
+                top + 1,
+                3,
+                3,
+                if claude { 0x354a45 } else { ink },
+            );
+            out.stamp(
+                &[".www.", "w...w", "w...w", "w...w", ".www."],
+                11 + inset,
+                top,
+                paper,
+            );
+            out.p(12 + inset, top + 1, 1, 1, glint);
+            out.p(15 + inset, top + 5, 1, 1, paper);
+            out.p(16 + inset, top + 6, 1, 1, edge);
+            out.p(10, 6, 1, 1, c.body);
         }
-        // Globo parado; um pontinho acende em um lugar diferente a cada
-        // pulinho do slime, como quem achou alguma coisa.
+        Pose::Thinking if claude => {
+            out.stamp(&[".www.", "wwwww", ".www."], 12, 1, c.white);
+            out.p(12 + f % 3, 2, 1, 1, c.eye);
+            out.p(11, 4, 1, 1, c.white);
+        }
         Pose::Working(Tool::Web) => {
-            stamp(&mut out, &GLOBE, GLOBE_AT.0, GLOBE_AT.1, |_| Ink::Cloud);
-            if frame % 8 >= 4 {
-                let (x, y) = PINGS[(frame / 8) as usize % PINGS.len()];
-                out.push((GLOBE_AT.0 + x, GLOBE_AT.1 + y, Ink::Alert));
-            }
+            out.stamp(
+                &[".www.", "w.w.w", "wwwww", "w.w.w", ".www."],
+                12,
+                0,
+                c.white,
+            );
+            let ping = [(13, 1), (15, 2), (14, 3), (12, 2)][((f / 2) % 4) as usize];
+            out.p(
+                ping.0,
+                ping.1,
+                1,
+                1,
+                if claude { 0x99b77d } else { 0x8ba8ef },
+            );
+            out.p(14, 2, 1, 1, if alternate == 1 { c.shade } else { c.white });
         }
-        // Dois ajudantes pulando alternados.
         Pose::Working(Tool::Team) => {
-            for (i, (x, ink)) in [(11, Ink::Buddy), (14, Ink::Sprout)]
-                .into_iter()
-                .enumerate()
-            {
-                let hop = -i32::from((frame / 2 + i as u32) % 2 == 1);
-                for (y, row) in BUDDY.iter().enumerate() {
-                    for (dx, c) in row.chars().enumerate() {
-                        let pixel = match c {
-                            'm' => ink,
-                            'e' => Ink::Eye,
-                            _ => continue,
-                        };
-                        out.push((x + dx as i32, 8 + y as i32 + hop, pixel));
-                    }
-                }
-            }
-        }
-        // Braço levantado acenando e um "!" piscando.
-        Pose::Waiting => {
-            let hand = if phase(3) { (11, 5) } else { (12, 5) };
-            out.extend([
-                (10, 7 + dy, Ink::Body),
-                (11, 6 + dy, Ink::Body),
-                (hand.0, hand.1 + dy, Ink::Body),
-            ]);
-            if frame % 4 != 3 {
-                out.extend([
-                    (14, 0, Ink::Alert),
-                    (14, 1, Ink::Alert),
-                    (14, 2, Ink::Alert),
-                ]);
-                out.push((14, 4, Ink::Alert));
-            }
-        }
-        // Estrelinhas piscando em volta.
-        Pose::Celebrating => {
-            let stars: [(i32, i32); 3] = if phase(2) {
-                [(12, 1), (15, 4), (11, 7)]
+            if claude {
+                out.p(13, 4, 2, 1, c.leaf);
+                out.stamp(&[".bbb.", "bbbbb", ".bbb."], 12, 5, c.body);
+                out.p(13, 8, 1, 1, c.shade);
+                out.p(15, 8, 1, 1, c.shade);
+                out.p(13, 6, 1, 1, c.eye);
+                out.p(15, 6, 1, 1, c.eye);
             } else {
-                [(14, 0), (12, 5), (16, 8)]
-            };
-            out.extend(stars.map(|(x, y)| (x, y, Ink::Alert)));
-        }
-        // Vassoura de pé atravessando da direita para a esquerda, poeira
-        // atrás; depois um brilho em diagonal cruza o corpo; nos pulinhos,
-        // estrelinhas como na comemoração.
-        Pose::Cleared => {
-            if frame < CLEAR_SWEEP {
-                let x = 13 - 2 * frame as i32;
-                out.extend((2..=7).map(|y| (x, y, Ink::Handle)));
-                out.extend((x - 1..=x + 1).map(|bx| (bx, 8, Ink::Yellow)));
-                out.extend((x - 2..=x + 2).map(|bx| (bx, 9, Ink::Yellow)));
-                out.extend([(x + 3, 9, Ink::Dot), (x + 4, 8, Ink::Dot)]);
-            } else if frame < CLEAR_SHINE {
-                let x0 = if frame == CLEAR_SWEEP { 2 } else { 6 };
-                out.extend((0..3).map(|i| (x0 + i, TOP + 6 - i, Ink::Cloud)));
-                out.extend([
-                    (12, 2, Ink::Cloud),
-                    (11, 3, Ink::Alert),
-                    (13, 3, Ink::Alert),
-                ]);
-            } else {
-                let stars: [(i32, i32); 3] = if phase(1) {
-                    [(12, 1), (15, 4), (11, 7)]
-                } else {
-                    [(14, 0), (12, 5), (16, 8)]
-                };
-                out.extend(stars.map(|(x, y)| (x, y, Ink::Alert)));
+                out.stamp(&[".bbb.", "bbbbb", ".bbb."], 13, 5, c.shine);
+                out.p(14, 6, 3, 1, c.eye);
+                out.p(14, 8, 3, 1, c.shine);
+                out.p(14, 9, 1, 1, c.shade);
+                out.p(16, 9, 1, 1, c.shade);
+                out.p(14, 6, 1, 1, c.leaf);
+                out.p(16, 6, 1, 1, c.leaf);
             }
+            out.p(
+                11 + inset,
+                7,
+                1,
+                1,
+                if alternate == 1 { c.mark } else { edge },
+            );
+            out.p(14, 3, 1, 1, if alternate == 1 { c.white } else { c.shade });
         }
-        // Acena e, afundando, levanta poeira no chão.
-        Pose::Leaving => {
-            if frame < LEAVE_WAVE {
-                let hand = if phase(1) { (11, 5) } else { (12, 5) };
-                out.extend([
-                    (10, 7, Ink::Body),
-                    (11, 6, Ink::Body),
-                    (hand.0, hand.1, Ink::Body),
-                ]);
-            } else {
-                let puff = i32::from(phase(1));
-                out.extend([
-                    (11 + puff, ROWS - 1, Ink::Cloud),
-                    (13 - puff, ROWS - 2, Ink::Mark),
-                    (14, ROWS - 1, Ink::Dot),
-                ]);
-            }
+        Pose::Celebrating => out.stamp(&[".m.", "mmm", ".m."], 13, 1, c.mark),
+        Pose::Oops if claude => out.stamp(&["d.", "dd", ".d"], 10, 2 + alternate, 0x8ac1cf),
+        Pose::Petted if claude => {
+            out.stamp(&["m.m", "mmm", ".m."], 13, 0.max(3 - (f / 3) % 3), c.pink)
         }
-        // Coração subindo devagar a partir do clique.
-        Pose::Petted => {
-            let y = 4 - (frame / 2).min(4) as i32;
-            stamp(&mut out, &HEART, 11, y, |_| Ink::Heart);
-        }
-        // Vassoura indo e voltando rente ao chão, poeira do lado oposto.
-        Pose::Sweeping => {
-            let s = if phase(2) { 2 } else { 0 };
-            out.extend([
-                (11 + s, 5, Ink::Handle),
-                (11 + s, 6, Ink::Handle),
-                (12 + s, 7, Ink::Handle),
-                (12 + s, 8, Ink::Handle),
-            ]);
-            out.extend((11 + s..=13 + s).map(|x| (x, 9, Ink::Yellow)));
-            out.extend((10 + s..=14 + s).map(|x| (x, 10, Ink::Yellow)));
-            let dust: [(i32, i32); 2] = if s == 0 {
-                [(16, 9), (15, 7)]
-            } else {
-                [(10, 8), (11, 7)]
-            };
-            out.extend(dust.map(|(x, y)| (x, y, Ink::Dot)));
-        }
-        // Bocejo: boca bem aberta.
-        Pose::Bored if yawn => {
-            out.extend([
-                (5, TOP + EYE_ROW + 2, Ink::Eye),
-                (4, TOP + EYE_ROW + 2, Ink::Eye),
-                (6, TOP + EYE_ROW + 2, Ink::Eye),
-                (5, TOP + EYE_ROW + 3, Ink::Eye),
-            ]);
-        }
-        Pose::Bored | Pose::Napping => {}
-        // Boca aberta, "!" piscando e poeirinha do tombo.
-        Pose::Startled => {
-            out.push((5, TOP + EYE_ROW + 2, Ink::Eye));
-            if frame % 4 != 3 {
-                out.extend([
-                    (14, 0, Ink::Alert),
-                    (14, 1, Ink::Alert),
-                    (14, 3, Ink::Alert),
-                ]);
-            }
-            let puff = i32::from(phase(2));
-            out.extend([
-                (12 + puff, ROWS - 1, Ink::Cloud),
-                (13 + puff, ROWS - 2, Ink::Mark),
-            ]);
-        }
-        // Gota de suor escorrendo do lado da cabeça e um "!" curto.
-        Pose::Oops => {
-            let drop = ((frame / 2) % 4) as i32;
-            out.extend([
-                (11 + dx, 3 + drop, Ink::Sweat),
-                (11 + dx, 4 + drop, Ink::Sweat),
-                (12 + dx, 4 + drop, Ink::Sweat),
-            ]);
-            if !phase(4) {
-                out.extend([
-                    (14, 0, Ink::Alert),
-                    (14, 1, Ink::Alert),
-                    (14, 3, Ink::Alert),
-                ]);
-            }
-        }
-        // Um "z" subindo devagar (um passo a cada 3 quadros).
         Pose::Sleeping => {
-            let y0 = 5 - ((frame / 3) % 5) as i32;
-            stamp(&mut out, &ZED, 11, y0 - 3, |_| Ink::Mark);
+            let drift = (f / 4) % 3;
+            out.stamp(
+                &["mmm", "..m", ".m.", "mmm"],
+                13,
+                2 - drift,
+                if drift == 2 { c.shade } else { c.white },
+            );
         }
-        Pose::Idle => {}
+        Pose::Napping => {
+            if (f / 5) % 2 == 1 {
+                out.stamp(&[".bb.", "b..b", ".bb."], 12, 3, paper);
+            } else {
+                out.p(14, 4, 1, 1, paper);
+            }
+        }
+        Pose::Startled => {
+            out.p(13, 3, 1, 3, c.mark);
+            out.p(15, 3, 1, 3, c.mark);
+        }
+        Pose::Cleared => {
+            let progress = f.min(10);
+            if progress < 10 {
+                let sweep = progress + 1;
+                out.p(sweep, 6, 1, 3, paper);
+                out.p(sweep - 1, 9, 3, 1, c.mark);
+            } else {
+                out.stamp(&[".s.", "sss", ".s."], 13, 2, c.white);
+            }
+        }
+        _ => {}
     }
-    // O "z" sai por cima da grade antes de recomeçar.
-    out.retain(|&(x, y, _)| (0..COLS).contains(&x) && (0..ROWS).contains(&y));
-    out
+    if waiting {
+        out.p(14, 1 + alternate, 1, 3, c.mark);
+        out.p(14, 5 + alternate, 1, 1, c.mark);
+    }
+    if yawn && claude {
+        out.p(5, 7, 2, 2, c.eye);
+    }
+    if tired {
+        if claude {
+            out.p(3, 6, 2, 1, TIRED_BAGS);
+            out.p(7, 6, 2, 1, TIRED_BAGS);
+        } else {
+            out.p(2, 4, 7, 1, c.eye);
+            out.p(4, 8, 1, 1, c.mark);
+            out.p(6, 8, 1, 1, c.mark);
+        }
+    }
+    out.cells
 }
 
-/// Tamanho do mascote com pixels de arte de `scale` px.
-/// Recuo à esquerda que centraliza o corpo: a grade sobra só à direita.
+/// Recuo que centraliza o corpo, reservando espaço à direita aos acessórios.
 pub fn center_inset(scale: f32) -> f32 {
-    (COLS - BODY[0].len() as i32) as f32 * scale
+    7.0 * scale
 }
-
 pub fn size(scale: f32) -> (f32, f32) {
     (COLS as f32 * scale, ROWS as f32 * scale)
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Mascot {
+    pub provider: Provider,
     pub pose: Pose,
-    /// Tempo da animação, em segundos.
     pub t: f32,
     pub body: Color,
     pub alpha: f32,
-    /// Limite do plano quase no fim.
     pub tired: bool,
-    /// De noite: touquinha.
     pub night: bool,
-    /// A pose acabou de mudar.
-    pub squash: bool,
 }
 
+fn unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
 impl Mascot {
-    fn color(&self, ink: Ink) -> Color {
-        let rgb = match ink {
-            Ink::Body => self.body,
-            Ink::Shine => Color::from_rgb(1.0, 0.86, 0.76),
-            Ink::Eye => Color::from_rgb(0.16, 0.1, 0.08),
-            Ink::Sprout => Color::from_rgb(0.45, 0.78, 0.42),
-            Ink::Yellow => Color::from_rgb(0.98, 0.76, 0.18),
-            Ink::Handle => Color::from_rgb(0.58, 0.38, 0.22),
-            Ink::Metal => Color::from_rgb(0.7, 0.73, 0.78),
-            Ink::Cloud => Color::from_rgb(0.95, 0.95, 0.95),
-            Ink::Dot => Color::from_rgb(0.72, 0.72, 0.74),
-            Ink::Mark => Color::from_rgb(0.92, 0.92, 0.92),
-            Ink::Alert => Color::from_rgb(1.0, 0.74, 0.22),
-            Ink::Buddy => Color::from_rgb(0.45, 0.56, 0.96),
-            Ink::Sweat => Color::from_rgb(0.55, 0.8, 1.0),
-            Ink::Bags => Color::from_rgb(0.5, 0.22, 0.2),
-            Ink::Heart => Color::from_rgb(1.0, 0.42, 0.55),
-            Ink::Cap => Color::from_rgb(0.38, 0.48, 0.9),
+    fn color(&self, rgb: u32, index: u32) -> Color {
+        let rgb8 = |c: u32| Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8);
+        let palette = Palette::new(self.provider);
+        // Com o tom de outra sessão, sombra e brilho acompanham o corpo
+        // (senão um pet verde ficaria com a sombra laranja).
+        let tinted = self.body != body_color(self.provider);
+        let mix = |k: f32, to: f32| Color {
+            r: self.body.r + (to - self.body.r) * k,
+            g: self.body.g + (to - self.body.g) * k,
+            b: self.body.b + (to - self.body.b) * k,
+            a: 1.0,
         };
-        // O tiny-skia entra em pânico com canal fora de 0..1 (ou NaN): o
-        // alpha vem do fade da ilha, e a cor do corpo, de mistura de tons.
-        let unit = |v: f32| {
-            if v.is_finite() {
-                v.clamp(0.0, 1.0)
-            } else {
-                0.0
-            }
+        let mut color = if rgb == BODY {
+            self.body
+        } else if tinted && rgb == palette.shade {
+            mix(0.22, 0.0)
+        } else if tinted && rgb == palette.shine {
+            mix(0.45, 1.0)
+        } else if tinted && rgb == TIRED_BAGS {
+            mix(0.3, 0.0)
+        } else {
+            rgb8(rgb)
         };
+        if self.pose == Pose::Leaving {
+            let depart = ((index as f32 - 5.0) / 9.0).clamp(0.0, 1.0);
+            // Mesmo desaparecimento sobre o fundo usado na prévia aprovada.
+            color.r = ((unit(color.r) * 255.0 * (1.0 - depart) + 9.0 * depart).round()) / 255.0;
+            color.g = ((unit(color.g) * 255.0 * (1.0 - depart) + 11.0 * depart).round()) / 255.0;
+            color.b = ((unit(color.b) * 255.0 * (1.0 - depart) + 13.0 * depart).round()) / 255.0;
+        }
         Color {
-            r: unit(rgb.r),
-            g: unit(rgb.g),
-            b: unit(rgb.b),
+            r: unit(color.r),
+            g: unit(color.g),
+            b: unit(color.b),
             a: unit(self.alpha),
         }
     }
 }
-
 impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
     type State = ();
-
     fn draw(
         &self,
         _state: &(),
@@ -621,15 +551,80 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
-        // Pixel inteiro: pixel art borrada perde a graça.
         let scale = (bounds.width / COLS as f32).floor().max(1.0);
         let index = (self.t / FRAME.as_secs_f32()) as u32;
-        for (x, y, ink) in pixels(self.pose, index, self.tired, self.night, self.squash) {
-            let px = Path::rectangle(
-                Point::new(x as f32 * scale, y as f32 * scale),
-                Size::new(scale, scale),
+        // Um caminho por cor: com o pet numa posição de meio pixel, um
+        // retângulo por pixel deixava frestas (listras) entre as linhas.
+        let mut by_color: Vec<(u32, Vec<(i32, i32)>)> = Vec::new();
+        for (x, y, rgb) in pixels(self.provider, self.pose, index, self.tired, self.night) {
+            match by_color.iter_mut().find(|(c, _)| *c == rgb) {
+                Some((_, cells)) => cells.push((x, y)),
+                None => by_color.push((rgb, vec![(x, y)])),
+            }
+        }
+        for (rgb, cells) in by_color {
+            let path = Path::new(|b| {
+                for (x, y) in cells {
+                    b.rectangle(
+                        Point::new(x as f32 * scale, y as f32 * scale),
+                        Size::new(scale, scale),
+                    );
+                }
+            });
+            frame.fill(&path, self.color(rgb, index));
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+/// Lado de cada bolinha e espaço entre elas (px); a onda sobe até `DOT`.
+const DOT: f32 = 4.0;
+const DOT_GAP: f32 = 4.0;
+
+/// Tamanho das bolinhas de "vários trabalhando".
+pub fn dots_size() -> (f32, f32) {
+    (3.0 * DOT + 2.0 * DOT_GAP, 2.0 * DOT)
+}
+
+/// Três bolinhas em onda: vários agentes trabalhando ao mesmo tempo. Cada
+/// uma na cor de um deles (âmbar se espera aprovação).
+#[derive(Debug, Clone, Copy)]
+pub struct Dots {
+    pub colors: [Color; 3],
+    pub t: f32,
+    pub alpha: f32,
+}
+
+/// Altura da bolinha `i` no quadro `frame` (0 = no chão): sobe e desce em
+/// pixels inteiros, uma atrás da outra.
+fn dot_lift(frame: u32, i: u32) -> f32 {
+    const WAVE: [f32; 8] = [0.0, 2.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0];
+    WAVE[((frame + 8 - i * 2) % 8) as usize]
+}
+
+impl<Message> canvas::Program<Message, Theme, Renderer> for Dots {
+    type State = ();
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let index = (self.t / FRAME.as_secs_f32()) as u32;
+        for (i, color) in self.colors.into_iter().enumerate() {
+            let x = i as f32 * (DOT + DOT_GAP);
+            let y = DOT - dot_lift(index, i as u32);
+            frame.fill_rectangle(
+                Point::new(x, y),
+                Size::new(DOT, DOT),
+                Color {
+                    a: unit(self.alpha),
+                    ..color
+                },
             );
-            frame.fill(&px, self.color(ink));
         }
         vec![frame.into_geometry()]
     }
@@ -638,7 +633,6 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const POSES: [Pose; 18] = [
         Pose::Thinking,
         Pose::Working(Tool::Build),
@@ -650,23 +644,115 @@ mod tests {
         Pose::Sweeping,
         Pose::Celebrating,
         Pose::Oops,
-        Pose::Startled,
         Pose::Petted,
-        Pose::Leaving,
-        Pose::Cleared,
+        Pose::Sleeping,
         Pose::Idle,
         Pose::Bored,
         Pose::Napping,
-        Pose::Sleeping,
+        Pose::Startled,
+        Pose::Leaving,
+        Pose::Cleared,
+    ];
+    // FNV-1a dos pixels finais de 40 quadros (ou até o fim da ação), extraídos
+    // da prévia aprovada em 09/11/2026: provedor, pose e combinações cansado/noite.
+    const APPROVED: [u32; 144] = [
+        0x2b6be7b5, 0xe86a61c5, 0xfe9c7495, 0x4e137295, 0x06e78bb8, 0x2bba9c65, 0xc256fd10,
+        0x99b65335, 0xf4c668d9, 0x6fc7e505, 0x5ea83555, 0x9904e59d, 0x34a58f4d, 0xadc79105,
+        0x82789359, 0x5ea7edcd, 0x44ec398d, 0x6a3664a5, 0xd60509e9, 0xfd98cff9, 0xa7e5b757,
+        0xa8cfbdd1, 0xbc4b5827, 0x4f4539b9, 0x84c1e0a4, 0xf752914d, 0xbda4fa5c, 0x1e467b29,
+        0xea2a0a15, 0x710e4a85, 0xd04a9655, 0x18f7e1a5, 0x193dfb55, 0x0402c3f5, 0x63635a91,
+        0x0af92675, 0x2424ac9c, 0xb20607bd, 0xbbbfb89c, 0x3feafe71, 0xd0ec4cdd, 0x3d5808d3,
+        0x2656f1bd, 0x1417c8b3, 0x86522ce5, 0xcadd40c5, 0x9abbc555, 0xa71f95b5, 0x52eb5c25,
+        0x89a5eae5, 0x11b858c5, 0xf7f0b815, 0xe8ba8a3d, 0x89a5eae5, 0xc6b9b765, 0xf7f0b815,
+        0x3a163035, 0xff3a31d5, 0xf3c87f25, 0xee746755, 0xe897bb2f, 0x68ac0011, 0xeb865a54,
+        0x0b7e280a, 0x3bb01c18, 0x771e5288, 0x138c3748, 0x1e8cad98, 0x1e090782, 0xa12faa2a,
+        0xf7f2ffc1, 0x4b887739, 0x39c7ed85, 0x44b4261d, 0xb0f31e25, 0xfd6fe33d, 0x4784db00,
+        0x34ecf289, 0xf51aa408, 0xa7ab50fd, 0xfb8a717b, 0x16f40059, 0x0fdd6bf7, 0x63f880a9,
+        0xdb915979, 0xb1349815, 0x91ecbcad, 0x9f006cf5, 0x0807c518, 0x2c9faf71, 0xf6a301a0,
+        0xf1324ef1, 0x12820068, 0x78a16819, 0x30a3b110, 0xc61b47f1, 0xdd1b9f40, 0x1f17981d,
+        0x6e5ebd40, 0xa6b366ad, 0x3918b1c5, 0xd962c5e5, 0x36ffb025, 0x88a8c785, 0x8324a4a5,
+        0xb57981b5, 0xd3392705, 0xbe1b9ac5, 0x1de8bdd5, 0x4ed70409, 0x74f1ae75, 0xc6622939,
+        0xc8e8fc83, 0xb7817e13, 0xefb665cb, 0x1ac080db, 0xd7846765, 0xbbae8335, 0xea88a2c5,
+        0xd2476985, 0x8daf0635, 0x09714cb5, 0xf093a1b5, 0x16601cf5, 0x8a7f06c5, 0x09714cb5,
+        0xcaf5e9d5, 0x16601cf5, 0xb5f8f485, 0x993bb84d, 0x56908ec5, 0x9ccbf8fd, 0x938dc09e,
+        0x80513c9a, 0x5c5942dc, 0xf4a28340, 0xf48ab021, 0xfa3be251, 0xa7ea1f7b, 0x89442f03,
+        0xadc34466, 0xe98ddd92, 0x2094a700, 0x4d550e3c,
     ];
 
     #[test]
-    fn every_frame_stays_inside_the_grid() {
-        for pose in POSES {
-            for frame in 0..200 {
+    fn frames_match_the_approved_preview() {
+        let mut reference = 0;
+        for provider in [Provider::Claude, Provider::Codex] {
+            for pose in POSES {
                 for (tired, night) in [(false, false), (true, false), (false, true), (true, true)] {
-                    for (x, y, _) in pixels(pose, frame, tired, night, false) {
-                        assert!((0..COLS).contains(&x) && (0..ROWS).contains(&y));
+                    let mascot = Mascot {
+                        provider,
+                        pose,
+                        t: 0.0,
+                        body: body_color(provider),
+                        alpha: 1.0,
+                        tired,
+                        night,
+                    };
+                    let end = match pose {
+                        Pose::Startled => 12,
+                        Pose::Leaving => 14,
+                        Pose::Cleared => 18,
+                        _ => 39,
+                    };
+                    let mut hash = 2166136261u32;
+                    for f in 0..=end {
+                        let mut cells = [0u32; (COLS * ROWS) as usize];
+                        for (x, y, ink) in pixels(provider, pose, f, tired, night) {
+                            let color = mascot.color(ink, f);
+                            cells[(y * COLS + x) as usize] = 0xff000000
+                                | ((color.r * 255.0).round() as u32) << 16
+                                | ((color.g * 255.0).round() as u32) << 8
+                                | (color.b * 255.0).round() as u32;
+                        }
+                        for cell in cells {
+                            for byte in cell.to_le_bytes() {
+                                hash = (hash ^ u32::from(byte)).wrapping_mul(16777619);
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        hash, APPROVED[reference],
+                        "{provider:?}, {pose:?}, tired={tired}, night={night}"
+                    );
+                    reference += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dots_wave_one_after_another_inside_the_box() {
+        let (_, h) = dots_size();
+        for f in 0..16 {
+            for i in 0..3 {
+                let lift = dot_lift(f, i);
+                assert!(lift >= 0.0 && lift + DOT <= h && lift.fract() == 0.0);
+            }
+        }
+        // Cada bolinha chega ao topo num quadro diferente.
+        let peaks: Vec<u32> = (0..3)
+            .map(|i| (0..8).find(|&f| dot_lift(f, i) == DOT).unwrap())
+            .collect();
+        assert_eq!(peaks, vec![2, 4, 6]);
+    }
+
+    #[test]
+    fn every_frame_fits_without_clipping() {
+        for provider in [Provider::Claude, Provider::Codex] {
+            for pose in POSES {
+                for frame in 0..200 {
+                    for (tired, night) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        for (x, y, _) in pixels(provider, pose, frame, tired, night) {
+                            assert!((0..COLS).contains(&x) && (0..ROWS).contains(&y));
+                        }
                     }
                 }
             }
@@ -674,247 +760,24 @@ mod tests {
     }
 
     #[test]
-    fn resting_sprite_is_symmetric() {
-        let px = pixels(Pose::Idle, 0, false, false, false);
-        for &(x, y, ink) in &px {
-            if ink == Ink::Shine {
-                continue;
-            }
-            let mirror = 10 - x;
-            assert!(
-                px.iter().any(|&(mx, my, mi)| mx == mirror
-                    && my == y
-                    && (mi == ink || mi == Ink::Shine)),
-                "sem espelho para ({x}, {y})"
-            );
-        }
-    }
-
-    #[test]
-    fn sleeping_has_closed_eyes_and_a_z() {
-        let px = pixels(Pose::Sleeping, 0, false, false, false);
-        let eyes: Vec<_> = px.iter().filter(|p| p.2 == Ink::Eye).collect();
-        assert_eq!(eyes.len(), 4);
-        assert!(eyes.iter().all(|p| p.1 == TOP + EYE_ROW + 1));
-        assert!(px.iter().any(|p| p.2 == Ink::Mark));
-    }
-
-    #[test]
-    fn thinking_lights_the_dots_one_by_one() {
-        let lit = |frame| {
-            pixels(Pose::Thinking, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Eye && p.1 == CLOUD_AT.1 + 2)
-                .count()
+    fn colors_remain_safe_during_fades() {
+        let mascot = Mascot {
+            provider: Provider::Codex,
+            pose: Pose::Leaving,
+            t: 0.0,
+            body: Color {
+                r: f32::NAN,
+                g: 2.0,
+                b: -1.0,
+                a: 1.0,
+            },
+            alpha: f32::NAN,
+            tired: false,
+            night: false,
         };
-        assert_eq!([lit(0), lit(2), lit(4), lit(6), lit(8)], [0, 1, 2, 3, 0]);
-    }
-
-    #[test]
-    fn every_pose_has_its_own_look() {
-        let frames: Vec<_> = POSES
-            .iter()
-            .map(|p| pixels(*p, 4, false, false, false))
-            .collect();
-        for (i, a) in frames.iter().enumerate() {
-            for b in &frames[i + 1..] {
-                assert_ne!(a, b);
-            }
-        }
-    }
-
-    #[test]
-    fn working_types_on_the_notebook() {
-        let at = |frame| pixels(Pose::Working(Tool::Build), frame, false, false, false);
-        // A patinha bate digitando e descansa entre as rajadas.
-        let down = |frame| at(frame).contains(&(PAW_X, KEYS_ROW, Ink::Body));
-        assert!(down(0) && !down(1) && down(2));
-        assert!(!down(TYPE_BURST));
-        // Tampa e base não mudam.
-        let metal = |frame| {
-            at(frame)
-                .into_iter()
-                .filter(|p| matches!(p.2, Ink::Metal | Ink::Cloud))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(metal(0), metal(5));
-    }
-
-    #[test]
-    fn web_looks_up_at_the_still_globe() {
-        let at = |frame| pixels(Pose::Working(Tool::Web), frame, false, false, false);
-        let globe = |frame: u32| -> Vec<_> {
-            at(frame)
-                .into_iter()
-                .filter(|p| p.0 >= GLOBE_AT.0 && p.2 == Ink::Cloud)
-                .collect()
-        };
-        // O globo não mexe; o pontinho acende e muda de lugar.
-        assert_eq!(globe(0), globe(5));
-        let ping = |frame| at(frame).into_iter().find(|p| p.2 == Ink::Alert);
-        assert!(ping(0).is_none());
-        assert!(ping(4).is_some() && ping(4) != ping(12));
-        // No pulinho, o corpo sobe e os olhos olham para cima.
-        let top_eye = |frame| {
-            at(frame)
-                .into_iter()
-                .filter(|p| p.2 == Ink::Eye)
-                .map(|p| p.1)
-                .min()
-        };
-        assert!(top_eye(4) < top_eye(0));
-    }
-
-    #[test]
-    fn tired_has_bags_and_heavy_eyes() {
-        let px = pixels(Pose::Thinking, 0, true, false, false);
-        assert_eq!(px.iter().filter(|p| p.2 == Ink::Bags).count(), 2);
-        assert!(px.iter().any(|p| p.2 == Ink::Sweat));
-        let eyes: Vec<_> = px.iter().filter(|p| p.2 == Ink::Eye && p.0 < 10).collect();
-        assert_eq!(eyes.len(), 2);
-        assert!(eyes.iter().all(|p| p.1 == TOP + EYE_ROW + 1));
-        // Metade da velocidade: as bolinhas do balão acendem a cada 4 quadros.
-        let lit = |frame| {
-            pixels(Pose::Thinking, frame, true, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Eye && p.1 == CLOUD_AT.1 + 2)
-                .count()
-        };
-        assert_eq!([lit(0), lit(4), lit(8), lit(12)], [0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn oops_has_wide_eyes_and_sweat() {
-        let px = pixels(Pose::Oops, 0, false, false, false);
-        assert_eq!(px.iter().filter(|p| p.2 == Ink::Eye).count(), 8);
-        assert!(px.iter().any(|p| p.2 == Ink::Sweat));
-    }
-
-    #[test]
-    fn startled_sits_lower_with_an_open_mouth() {
-        let top =
-            |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).min();
-        let idle = pixels(Pose::Idle, 0, false, false, false);
-        let sat = pixels(Pose::Startled, 0, false, false, false);
-        assert!(top(&sat) > top(&idle));
-        assert_eq!(sat.iter().filter(|p| p.2 == Ink::Eye).count(), 5);
-    }
-
-    #[test]
-    fn petted_heart_rises() {
-        let heart_top = |frame| {
-            pixels(Pose::Petted, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Heart && p.0 > 10)
-                .map(|p| p.1)
-                .min()
-        };
-        assert!(heart_top(8) < heart_top(0));
-    }
-
-    #[test]
-    fn bored_sits_and_yawns_now_and_then() {
-        let mouth = |frame| {
-            pixels(Pose::Bored, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Eye && p.1 >= TOP + EYE_ROW + 2)
-                .count()
-        };
-        assert_eq!(mouth(0), 0);
-        assert_eq!(mouth(30), 4);
-        let top =
-            |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).min();
-        assert!(
-            top(&pixels(Pose::Bored, 0, false, false, false))
-                > top(&pixels(Pose::Idle, 0, false, false, false))
-        );
-    }
-
-    #[test]
-    fn night_swaps_the_sprout_for_a_cap() {
-        let px = pixels(Pose::Idle, 0, false, true, false);
-        assert!(px.iter().any(|p| p.2 == Ink::Cap));
-        assert!(px.iter().all(|p| p.2 != Ink::Sprout));
-    }
-
-    #[test]
-    fn sweeping_moves_the_broom() {
-        let bristles = |frame| {
-            pixels(Pose::Sweeping, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Yellow)
-                .map(|p| p.0)
-                .min()
-        };
-        assert_ne!(bristles(0), bristles(2));
-    }
-
-    #[test]
-    fn squash_flattens_without_leaving_the_grid() {
-        let top =
-            |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).min();
-        let bottom =
-            |px: &[(i32, i32, Ink)]| px.iter().filter(|p| p.2 == Ink::Body).map(|p| p.1).max();
-        for pose in POSES {
-            let normal = pixels(pose, 0, false, false, false);
-            let squashed = pixels(pose, 0, false, false, true);
-            assert!(top(&squashed) >= top(&normal));
-            // Sentado ou achatado, o corpo continua inteiro na grade.
-            assert_eq!(bottom(&squashed), Some(ROWS - 1));
-        }
-    }
-
-    #[test]
-    fn leaving_waves_then_sinks_out_of_sight() {
-        let body = |frame| {
-            pixels(Pose::Leaving, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Body)
-                .count()
-        };
-        assert!(body(0) > 0);
-        assert!(body(LEAVE_WAVE + 2) < body(0));
-        assert_eq!(body(LEAVE_WAVE + 6), 0);
-    }
-
-    #[test]
-    fn clear_sweeps_the_broom_across() {
-        let broom = |frame| {
-            pixels(Pose::Cleared, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Handle)
-                .map(|p| p.0)
-                .min()
-        };
-        assert!(broom(6) < broom(0));
-        assert_eq!(broom(CLEAR_SWEEP), None);
-        // Brilho no corpo e, depois, um pulinho.
-        let shine = pixels(Pose::Cleared, CLEAR_SWEEP, false, false, false);
-        assert!(shine.iter().any(|p| p.2 == Ink::Cloud && p.0 < 10));
-        let top = |frame| {
-            pixels(Pose::Cleared, frame, false, false, false)
-                .iter()
-                .filter(|p| p.2 == Ink::Body)
-                .map(|p| p.1)
-                .min()
-        };
-        assert!(top(CLEAR_SHINE) < top(CLEAR_SWEEP));
-    }
-
-    #[test]
-    fn timed_animations_keep_their_pace_when_tired() {
-        for pose in [Pose::Leaving, Pose::Cleared, Pose::Petted] {
-            for frame in [0, 3, 9, 12] {
-                let strip = |px: Vec<(i32, i32, Ink)>| -> Vec<_> {
-                    px.into_iter()
-                        .filter(|p| !matches!(p.2, Ink::Bags | Ink::Sweat | Ink::Eye))
-                        .collect()
-                };
-                assert_eq!(
-                    strip(pixels(pose, frame, true, false, false)),
-                    strip(pixels(pose, frame, false, false, false))
-                );
-            }
+        let c = mascot.color(BODY, 8);
+        for channel in [c.r, c.g, c.b, c.a] {
+            assert!(channel.is_finite() && (0.0..=1.0).contains(&channel));
         }
     }
 }
