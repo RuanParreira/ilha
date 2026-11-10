@@ -199,9 +199,10 @@ fn pixels(
             out.p(x - 1, 2 + y, 1, 1, c.white);
             out.p(x + 1, 3 + y, 9, 1, c.white);
         }
-        out.p(x + 2, 9 + y, 2, 1, c.shade);
-        out.p(x + 5, 9 + y, 1, 1, c.shade);
-        out.p(x + 7, 9 + y, 2, 1, c.shade);
+        // Quatro patinhas.
+        for leg in [2, 4, 6, 8] {
+            out.p(x + leg, 9 + y, 1, 1, c.shade);
+        }
         if asleep || cozy {
             out.p(x + 3, 5 + y, 2, 1, c.eye);
             out.p(x + 7, 5 + y, 2, 1, c.eye);
@@ -372,9 +373,13 @@ fn pixels(
             out.p(10, 6, 1, 1, c.body);
         }
         Pose::Thinking if claude => {
-            out.stamp(&[".www.", "wwwww", ".www."], 12, 1, c.white);
-            out.p(14, 2, 1, 1, if alternate == 0 { c.eye } else { c.shade });
-            out.p(11, 4, 1, 1, c.white);
+            // Balão de pensamento: rastro de bolinhas e reticências que
+            // aparecem uma a uma.
+            out.stamp(&[".wwwww.", "wwwwwww", ".wwwww."], 12, 0, c.white);
+            out.p(11, 3, 1, 1, c.white);
+            for dot in 0..(f / 3) % 4 {
+                out.p(13 + dot * 2, 1, 1, 1, c.eye);
+            }
         }
         Pose::Working(Tool::Web) => {
             out.stamp(
@@ -673,19 +678,19 @@ mod tests {
     ];
     // FNV-1a dos pixels finais de 40 quadros (ou até o fim da ação), extraídos
     // da prévia aprovada em 09/11/2026: provedor, pose e combinações cansado/noite.
-    // Thinking/Claude atualizado em 10/11/2026 para manter o ponto no centro.
+    // Claude atualizado em 10/11/2026: quatro patinhas e reticências no balão.
     const APPROVED: [u32; 144] = [
-        0xb0cc8ed8, 0xee4ea821, 0xb78c6c10, 0x5a0b0855, 0x06e78bb8, 0x2bba9c65, 0xc256fd10,
-        0x99b65335, 0xf4c668d9, 0x6fc7e505, 0x5ea83555, 0x9904e59d, 0x34a58f4d, 0xadc79105,
-        0x82789359, 0x5ea7edcd, 0x44ec398d, 0x6a3664a5, 0xd60509e9, 0xfd98cff9, 0xa7e5b757,
-        0xa8cfbdd1, 0xbc4b5827, 0x4f4539b9, 0x84c1e0a4, 0xf752914d, 0xbda4fa5c, 0x1e467b29,
-        0xea2a0a15, 0x710e4a85, 0xd04a9655, 0x18f7e1a5, 0x193dfb55, 0x0402c3f5, 0x63635a91,
-        0x0af92675, 0x2424ac9c, 0xb20607bd, 0xbbbfb89c, 0x3feafe71, 0xd0ec4cdd, 0x3d5808d3,
-        0x2656f1bd, 0x1417c8b3, 0x86522ce5, 0xcadd40c5, 0x9abbc555, 0xa71f95b5, 0x52eb5c25,
-        0x89a5eae5, 0x11b858c5, 0xf7f0b815, 0xe8ba8a3d, 0x89a5eae5, 0xc6b9b765, 0xf7f0b815,
-        0x3a163035, 0xff3a31d5, 0xf3c87f25, 0xee746755, 0xe897bb2f, 0x68ac0011, 0xeb865a54,
-        0x0b7e280a, 0x3bb01c18, 0x771e5288, 0x138c3748, 0x1e8cad98, 0x1e090782, 0xa12faa2a,
-        0xf7f2ffc1, 0x4b887739, 0x39c7ed85, 0x44b4261d, 0xb0f31e25, 0xfd6fe33d, 0x4784db00,
+        0x0f83e390, 0xef1de709, 0x1f99135c, 0x85d7da39, 0xa2a33ffc, 0x81912089, 0x835d6104,
+        0x3e7818e9, 0xe6fd878d, 0xcfa84d85, 0x922cd601, 0x90e5074d, 0x46934435, 0x3fb3a255,
+        0xbb602481, 0x1b8983fd, 0x9fa4da5d, 0x309cd231, 0x4eb4e279, 0x47e10c05, 0x5f47fd63,
+        0x8011f80d, 0x2c2905eb, 0x4b9d41ed, 0x5bd2e644, 0x0e288005, 0x2188d04c, 0xf4999e91,
+        0x54e42015, 0x15f887c5, 0xb7675425, 0xca37a795, 0xf5ba06f5, 0x9c9fd185, 0xbc9d4981,
+        0xcfe58675, 0x5479d054, 0xff98ee95, 0x23852bec, 0xc1e13bed, 0x554fe4ad, 0xb06e5b93,
+        0x07d9072d, 0x2c3d3af3, 0xc0c27a05, 0x1d0e6a45, 0x079991d5, 0xf46e4cc5, 0x43ea0ed5,
+        0xfcbf36c5, 0x618abb35, 0x6552b745, 0x3f201815, 0xfcbf36c5, 0x68ab442d, 0x6552b745,
+        0x1c8484f5, 0x81edb6ed, 0xd5861805, 0x8aa6571d, 0xe5042ef2, 0x83936088, 0x0e4577f1,
+        0x4ad7b60b, 0x258b91c8, 0xe75aeffc, 0x3b5aeebc, 0x5d90f638, 0xb08b1f8a, 0x95ab1cda,
+        0x976c949d, 0x3bf1c46d, 0x39c7ed85, 0x44b4261d, 0xb0f31e25, 0xfd6fe33d, 0x4784db00,
         0x34ecf289, 0xf51aa408, 0xa7ab50fd, 0xfb8a717b, 0x16f40059, 0x0fdd6bf7, 0x63f880a9,
         0xdb915979, 0xb1349815, 0x91ecbcad, 0x9f006cf5, 0x0807c518, 0x2c9faf71, 0xf6a301a0,
         0xf1324ef1, 0x12820068, 0x78a16819, 0x30a3b110, 0xc61b47f1, 0xdd1b9f40, 0x1f17981d,
