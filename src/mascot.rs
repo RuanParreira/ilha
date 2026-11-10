@@ -6,6 +6,7 @@ use crate::agents::{Provider, Tool};
 use cosmic::iced::widget::canvas::{self, Frame, Geometry, Path};
 use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
 use cosmic::{Renderer, Theme};
+use std::collections::HashMap;
 use std::time::Duration;
 
 pub const FRAME: Duration = Duration::from_millis(150);
@@ -555,8 +556,18 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
         let index = (self.t / FRAME.as_secs_f32()) as u32;
         // Um caminho por cor: com o pet numa posição de meio pixel, um
         // retângulo por pixel deixava frestas (listras) entre as linhas.
-        let mut by_color: Vec<(u32, Vec<(i32, i32)>)> = Vec::new();
+        // Detalhes (bolinhas do balão, teclas) vêm depois e cobrem o fundo:
+        // vale só o último pixel de cada célula, senão a ordem das cores
+        // apagaria o detalhe.
+        let mut last: HashMap<(i32, i32), u32> = HashMap::new();
+        let mut order: Vec<(i32, i32)> = Vec::new();
         for (x, y, rgb) in pixels(self.provider, self.pose, index, self.tired, self.night) {
+            if last.insert((x, y), rgb).is_none() {
+                order.push((x, y));
+            }
+        }
+        let mut by_color: Vec<(u32, Vec<(i32, i32)>)> = Vec::new();
+        for (x, y, rgb) in order.into_iter().map(|p| (p.0, p.1, last[&p])) {
             match by_color.iter_mut().find(|(c, _)| *c == rgb) {
                 Some((_, cells)) => cells.push((x, y)),
                 None => by_color.push((rgb, vec![(x, y)])),
