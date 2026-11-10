@@ -4,7 +4,7 @@
 
 use crate::agents::{Provider, Tool};
 use cosmic::iced::widget::canvas::{self, Frame, Geometry, Path};
-use cosmic::iced::{Color, Point, Rectangle, Size, mouse};
+use cosmic::iced::{Color, Point, Rectangle, Size, Vector, mouse};
 use cosmic::{Renderer, Theme};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -373,7 +373,7 @@ fn pixels(
         }
         Pose::Thinking if claude => {
             out.stamp(&[".www.", "wwwww", ".www."], 12, 1, c.white);
-            out.p(12 + f % 3, 2, 1, 1, c.eye);
+            out.p(14, 2, 1, 1, if alternate == 0 { c.eye } else { c.shade });
             out.p(11, 4, 1, 1, c.white);
         }
         Pose::Working(Tool::Web) => {
@@ -552,6 +552,13 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
+        // Centralizado, o pet pode cair em meio pixel: cada borda entre duas
+        // cores vira duas meias coberturas sobre o fundo e escurece (uma
+        // grade). Encaixa no pixel inteiro mais próximo.
+        frame.translate(Vector::new(
+            bounds.x.round() - bounds.x,
+            bounds.y.round() - bounds.y,
+        ));
         let scale = (bounds.width / COLS as f32).floor().max(1.0);
         let index = (self.t / FRAME.as_secs_f32()) as u32;
         // Um caminho por cor: com o pet numa posição de meio pixel, um
@@ -666,8 +673,9 @@ mod tests {
     ];
     // FNV-1a dos pixels finais de 40 quadros (ou até o fim da ação), extraídos
     // da prévia aprovada em 09/11/2026: provedor, pose e combinações cansado/noite.
+    // Thinking/Claude atualizado em 10/11/2026 para manter o ponto no centro.
     const APPROVED: [u32; 144] = [
-        0x2b6be7b5, 0xe86a61c5, 0xfe9c7495, 0x4e137295, 0x06e78bb8, 0x2bba9c65, 0xc256fd10,
+        0xb0cc8ed8, 0xee4ea821, 0xb78c6c10, 0x5a0b0855, 0x06e78bb8, 0x2bba9c65, 0xc256fd10,
         0x99b65335, 0xf4c668d9, 0x6fc7e505, 0x5ea83555, 0x9904e59d, 0x34a58f4d, 0xadc79105,
         0x82789359, 0x5ea7edcd, 0x44ec398d, 0x6a3664a5, 0xd60509e9, 0xfd98cff9, 0xa7e5b757,
         0xa8cfbdd1, 0xbc4b5827, 0x4f4539b9, 0x84c1e0a4, 0xf752914d, 0xbda4fa5c, 0x1e467b29,
