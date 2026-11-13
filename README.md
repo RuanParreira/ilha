@@ -96,7 +96,9 @@ python3 scripts/claude-hooks.py
 ```
 
 Revise as alterações em `/hooks` no Claude Code CLI e abra uma nova sessão
-local na aba Code do Desktop. O instalador preserva hooks alheios e cria
+local na aba Code do Desktop. As marcas de aprovação e compactação são
+atualizadas por hooks síncronos curtos, evitando que uma marca atrasada
+reapareça depois de encerrar o turno. O instalador preserva hooks alheios e cria
 `~/.claude/settings.json.bak-ilha`. A detecção de origem também funciona pelo
 log quando os hooks não estão ativos; aprovação e compactação continuam
 precisando dos hooks. O clique foca o aplicativo, sem selecionar a conversa.

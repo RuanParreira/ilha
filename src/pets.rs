@@ -203,6 +203,26 @@ pub fn visible<T>(items: Vec<T>, max: usize, waiting: impl Fn(&T) -> bool) -> Ve
         .collect()
 }
 
+/// Evita cores repetidas do mesmo agente quando uma quarta sessão entra entre as visíveis.
+pub fn visible_colors(appearances: &[(Provider, Color)]) -> Vec<Color> {
+    let mut used = Vec::new();
+    appearances
+        .iter()
+        .map(|&(provider, original)| {
+            let color = if used.contains(&(provider, original)) {
+                (0..MAX_SLIMES)
+                    .map(|i| tint(provider, i))
+                    .find(|color| !used.contains(&(provider, *color)))
+                    .unwrap_or(original)
+            } else {
+                original
+            };
+            used.push((provider, color));
+            color
+        })
+        .collect()
+}
+
 /// Cores das 3 bolinhas de "vários trabalhando", uma cor por sessão
 /// (`provider`, esperando aprovação). Até 3 sessões, proporcional (Claude e
 /// Codex: laranja, azul, laranja); com mais, cada cor aparece ao menos uma
@@ -314,5 +334,45 @@ mod tests {
         };
         assert_eq!(session_pose(&gone), Pose::Cleared);
         assert_eq!(session_pose(&LiveSession::default()), Pose::Idle);
+    }
+    #[test]
+    fn waiting_overflow_does_not_repeat_a_visible_color() {
+        let mut pets = Pets::default();
+        pets.update([vec!["a", "b", "c", "d"]], Instant::now());
+        let shown = visible(vec!["a", "b", "c", "d"], 3, |id| *id == "d");
+        assert_eq!(shown, vec!["a", "b", "d"]);
+        let original: Vec<_> = shown
+            .iter()
+            .map(|id| {
+                (
+                    Provider::Claude,
+                    tint(Provider::Claude, pets.tint(id).unwrap()),
+                )
+            })
+            .collect();
+        let colors = visible_colors(&original);
+        assert_eq!(
+            colors,
+            vec![
+                tint(Provider::Claude, 0),
+                tint(Provider::Claude, 1),
+                tint(Provider::Claude, 2)
+            ]
+        );
+        assert_eq!(
+            visible_colors(&[
+                (Provider::Claude, colors[0]),
+                (Provider::Codex, tint(Provider::Codex, 0))
+            ]),
+            vec![colors[0], tint(Provider::Codex, 0)]
+        );
+        // Nenhuma troca quando as cores já são diferentes.
+        let unique: Vec<_> = (0..3)
+            .map(|i| (Provider::Claude, tint(Provider::Claude, i)))
+            .collect();
+        assert_eq!(
+            visible_colors(&unique),
+            unique.iter().map(|p| p.1).collect::<Vec<_>>()
+        );
     }
 }

@@ -787,24 +787,6 @@ impl Tracker {
             by_day.entry(msg.day).or_default().add(&msg.usage);
         }
 
-        // A sessão inteira, mesmo com um subagente escrevendo por último.
-        let session = self.current.as_ref().map(|path| {
-            let id = session_id(path);
-            let mut usage = Usage::default();
-            for msg in self.messages.values().filter(|m| m.session == id) {
-                usage.add(&msg.usage);
-            }
-            let main = self.main_file(&id);
-            Session {
-                project: main
-                    .and_then(|f| f.project.clone())
-                    .or_else(|| self.files.get(path).and_then(|f| f.project.clone()))
-                    .unwrap_or_else(|| "?".to_owned()),
-                title: main.and_then(|f| f.title.clone()),
-                usage,
-            }
-        });
-
         let ended = self.ended();
         let active = self.active(&ended);
         let mut waiting = self.marked("waiting", WAITING_CAP);
@@ -823,8 +805,45 @@ impl Tracker {
             .filter(|(id, at)| self.farewell_left(id, *at).is_some())
             .collect();
         let sessions = self.sessions(&active, &waiting, &compacting, &leaving);
-        // Visão geral: o que faz a sessão escrita por último; os eventos
-        // valem de qualquer sessão.
+        // Pose e metadados vêm da mesma sessão; um log parado não substitui trabalho ativo.
+        let representative = sessions.iter().max_by_key(|s| {
+            (
+                s.waiting,
+                s.compacting,
+                s.oops,
+                s.active,
+                s.ended.is_some(),
+                s.startled,
+                s.celebrating,
+                self.main_file(&s.id).and_then(|f| f.live_write),
+                &s.id,
+            )
+        });
+        let selected = representative
+            .map(|s| s.id.clone())
+            .or_else(|| self.current.as_ref().map(|path| session_id(path)));
+        let session = selected.as_ref().map(|id| {
+            let mut usage = Usage::default();
+            for msg in self.messages.values().filter(|m| &m.session == id) {
+                usage.add(&msg.usage);
+            }
+            let main = self.main_file(id);
+            Session {
+                project: main
+                    .and_then(|f| f.project.clone())
+                    .or_else(|| {
+                        self.current
+                            .as_ref()
+                            .filter(|path| session_id(path) == *id)
+                            .and_then(|path| self.files.get(path))
+                            .and_then(|f| f.project.clone())
+                    })
+                    .or_else(|| representative.map(|s| s.project.clone()))
+                    .unwrap_or_else(|| "?".to_owned()),
+                title: main.and_then(|f| f.title.clone()),
+                usage,
+            }
+        });
         let latest = |f: fn(&Pulse) -> Option<Instant>| self.pulses.values().filter_map(f).max();
         let recent = |at: Option<Instant>, d: Duration| at.is_some_and(|at| at.elapsed() < d);
         ClaudeStats {
@@ -832,12 +851,7 @@ impl Tracker {
             by_day,
             session,
             active: !active.is_empty(),
-            doing: self
-                .current
-                .as_ref()
-                .and_then(|path| self.pulses.get(&session_id(path)))
-                .map(|p| p.doing)
-                .unwrap_or_default(),
+            doing: representative.map(|s| s.doing).unwrap_or_default(),
             waiting: !waiting.is_empty(),
             compacting: !compacting.is_empty(),
             // Comemora só se nada recomeçou depois do fim do turno.
@@ -957,6 +971,11 @@ pub struct Window {
 }
 
 impl Window {
+    /// Sem horário conhecido, mantém o dado; uma janela vencida precisa de nova leitura.
+    pub fn is_current(&self, now: DateTime<Local>) -> bool {
+        self.resets.is_none_or(|reset| reset > now)
+    }
+
     /// Quanto falta para zerar.
     pub fn left(&self, now: DateTime<Local>) -> Option<TimeDelta> {
         self.resets.map(|r| (r - now).max(TimeDelta::zero()))
@@ -984,17 +1003,21 @@ pub struct Limits {
 impl Limits {
     /// Alguma janela passou de 90% sem ter acabado: o Claude fica cansado.
     pub fn nearly_out(&self) -> bool {
+        let now = Local::now();
         !self.exhausted()
-            && [&self.session, &self.week]
-                .iter()
-                .any(|w| w.as_ref().is_some_and(|w| w.percent >= 90))
+            && [&self.session, &self.week].iter().any(|w| {
+                w.as_ref()
+                    .is_some_and(|w| w.is_current(now) && w.percent >= 90)
+            })
     }
 
     /// Alguma janela chegou a 100%: o Claude não responde até zerar.
     pub fn exhausted(&self) -> bool {
-        [&self.session, &self.week]
-            .iter()
-            .any(|w| w.as_ref().is_some_and(|w| w.percent >= 100))
+        let now = Local::now();
+        [&self.session, &self.week].iter().any(|w| {
+            w.as_ref()
+                .is_some_and(|w| w.is_current(now) && w.percent >= 100)
+        })
     }
 }
 
@@ -1217,7 +1240,7 @@ mod tests {
             Some(Local.with_ymd_and_hms(2026, 10, 28, 18, 19, 0).unwrap())
         );
         assert_eq!(week.percent, 100);
-        assert!(limits.exhausted());
+        assert!(week.is_current(now));
         assert_eq!(fmt_left(session.left(now).unwrap()), "2h 19m");
         assert_eq!(fmt_left(week.left(now).unwrap()), "4d 21h");
         assert_eq!(fmt_when(session.resets.unwrap(), now), "18:19");
@@ -1752,5 +1775,80 @@ mod tests {
         let stats = tracker.stats();
         assert!(!stats.active && stats.celebrating);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod state_regressions {
+    use super::*;
+    #[test]
+    fn active_session_supplies_both_pose_and_metadata() {
+        let active = PathBuf::from("/audit/active.jsonl");
+        let idle = PathBuf::from("/audit/idle.jsonl");
+        let mut tracker = Tracker::default();
+        tracker.files.insert(
+            active.clone(),
+            FileState {
+                project: Some("working-project".to_owned()),
+                turn_open: true,
+                live_write: Some(Instant::now()),
+                ..Default::default()
+            },
+        );
+        tracker.files.insert(
+            idle.clone(),
+            FileState {
+                project: Some("idle-project".to_owned()),
+                ..Default::default()
+            },
+        );
+        tracker.pulses.insert(
+            session_id(&active),
+            Pulse {
+                doing: Doing::Tool(Tool::Build),
+                ..Default::default()
+            },
+        );
+        tracker.pulses.insert(session_id(&idle), Pulse::default());
+        tracker.current = Some(idle);
+        let stats = tracker.stats();
+        assert_eq!(stats.sessions.len(), 1);
+        assert!(stats.active);
+        assert_eq!(stats.doing, Doing::Tool(Tool::Build));
+        assert_eq!(stats.session.unwrap().project, "working-project");
+        tracker.files.get_mut(&active).unwrap().turn_open = false;
+        let stats = tracker.stats();
+        assert!(!stats.active);
+        assert_eq!(stats.session.unwrap().project, "idle-project");
+    }
+    #[test]
+    fn expired_windows_do_not_keep_pet_exhausted_or_tired() {
+        let now = Local::now();
+        let mut window = Window {
+            percent: 100,
+            resets: Some(now - TimeDelta::seconds(1)),
+            span: SESSION_SPAN,
+        };
+        let limits = Limits {
+            session: Some(window.clone()),
+            week: None,
+        };
+        assert!(!limits.exhausted());
+        assert!(!limits.nearly_out());
+        assert!(!window.is_current(window.resets.unwrap()));
+        window.resets = Some(now + TimeDelta::hours(1));
+        let limits = Limits {
+            session: Some(window.clone()),
+            week: None,
+        };
+        assert!(limits.exhausted());
+        window.percent = 95;
+        let limits = Limits {
+            session: Some(window.clone()),
+            week: None,
+        };
+        assert!(limits.nearly_out());
+        window.resets = None;
+        assert!(window.is_current(now));
     }
 }

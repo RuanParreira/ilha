@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import shutil
+import tempfile
 
 MARKS = "~/.cache/ilha/claude"
 
@@ -53,12 +54,13 @@ SOURCE = (
     f'*) rm -f {MARKS}/"$s".desktop ;; esac; }}'
 )
 
+# Marcas síncronas: um pedido atrasado não pode recriar a espera após Stop.
 # (evento, comando, assíncrono)
 HOOKS = [
     ("SessionStart", SOURCE, False),
-    ("PermissionRequest", touch("waiting"), True),
+    ("PermissionRequest", touch("waiting"), False),
     *[
-        (event, remove("waiting"), True)
+        (event, remove("waiting"), False)
         for event in [
             "PostToolUse",
             "PostToolUseFailure",
@@ -68,11 +70,11 @@ HOOKS = [
             "SessionEnd",
         ]
     ],
-    ("PreCompact", touch("compacting"), True),
+    ("PreCompact", touch("compacting"), False),
     # O próximo prompt também apaga: compactação cancelada (Esc) não roda
     # o PostCompact.
     *[
-        (event, remove("compacting"), True)
+        (event, remove("compacting"), False)
         for event in ["PostCompact", "Stop", "SessionEnd", "UserPromptSubmit"]
     ],
     ("SessionEnd", ENDED, False),
@@ -127,13 +129,25 @@ def main():
             settings = json.load(f)
         shutil.copy(args.settings, args.settings + ".bak-ilha")
 
+    if not isinstance(settings, dict) or not isinstance(settings.get("hooks", {}), dict):
+        raise ValueError("configuração de hooks inválida; arquivo preservado")
     strip(settings)
     if not args.remove:
         install(settings)
 
-    with open(args.settings, "w") as f:
-        json.dump(settings, f, indent=2, ensure_ascii=False)
-        f.write("\n")
+    directory = os.path.dirname(os.path.abspath(args.settings))
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".ilha-hooks-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(settings, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, args.settings)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
     action = "removidos" if args.remove else "instalados"
     print(f"hooks da ilha {action} em {args.settings}")
 

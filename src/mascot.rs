@@ -165,8 +165,8 @@ fn pixels(
                 "ooooooooooo",
                 "ooooooooooo",
                 "ooooooooooo",
+                "ooooooooooo",
                 ".ooooooooo.",
-                "..ooooooo..",
             ],
             x,
             2 + y,
@@ -178,8 +178,8 @@ fn pixels(
                 "..........s",
                 "..........s",
                 "..........s",
-                ".........s.",
-                "..sssssss..",
+                "..........s",
+                ".sssssssss.",
             ],
             x,
             3 + y,
@@ -198,10 +198,6 @@ fn pixels(
             out.p(x + 4, y, 2, 1, 0x7891b9);
             out.p(x - 1, 2 + y, 1, 1, c.white);
             out.p(x + 1, 3 + y, 9, 1, c.white);
-        }
-        // Quatro patinhas.
-        for leg in [2, 4, 6, 8] {
-            out.p(x + leg, 9 + y, 1, 1, c.shade);
         }
         if asleep || cozy {
             out.p(x + 3, 5 + y, 2, 1, c.eye);
@@ -678,19 +674,19 @@ mod tests {
     ];
     // FNV-1a dos pixels finais de 40 quadros (ou até o fim da ação), extraídos
     // da prévia aprovada em 09/11/2026: provedor, pose e combinações cansado/noite.
-    // Claude atualizado em 10/11/2026: quatro patinhas e reticências no balão.
+    // Claude atualizado em 10/11/2026: slime arredondado com base achatada, sem alterar a escala.
     const APPROVED: [u32; 144] = [
-        0x0f83e390, 0xef1de709, 0x1f99135c, 0x85d7da39, 0xa2a33ffc, 0x81912089, 0x835d6104,
-        0x3e7818e9, 0xe6fd878d, 0xcfa84d85, 0x922cd601, 0x90e5074d, 0x46934435, 0x3fb3a255,
-        0xbb602481, 0x1b8983fd, 0x9fa4da5d, 0x309cd231, 0x4eb4e279, 0x47e10c05, 0x5f47fd63,
-        0x8011f80d, 0x2c2905eb, 0x4b9d41ed, 0x5bd2e644, 0x0e288005, 0x2188d04c, 0xf4999e91,
-        0x54e42015, 0x15f887c5, 0xb7675425, 0xca37a795, 0xf5ba06f5, 0x9c9fd185, 0xbc9d4981,
-        0xcfe58675, 0x5479d054, 0xff98ee95, 0x23852bec, 0xc1e13bed, 0x554fe4ad, 0xb06e5b93,
-        0x07d9072d, 0x2c3d3af3, 0xc0c27a05, 0x1d0e6a45, 0x079991d5, 0xf46e4cc5, 0x43ea0ed5,
-        0xfcbf36c5, 0x618abb35, 0x6552b745, 0x3f201815, 0xfcbf36c5, 0x68ab442d, 0x6552b745,
-        0x1c8484f5, 0x81edb6ed, 0xd5861805, 0x8aa6571d, 0xe5042ef2, 0x83936088, 0x0e4577f1,
-        0x4ad7b60b, 0x258b91c8, 0xe75aeffc, 0x3b5aeebc, 0x5d90f638, 0xb08b1f8a, 0x95ab1cda,
-        0x976c949d, 0x3bf1c46d, 0x39c7ed85, 0x44b4261d, 0xb0f31e25, 0xfd6fe33d, 0x4784db00,
+        0x1473d5f8, 0xf929b8e1, 0x78de5514, 0x8c764e61, 0x4e355470, 0x71a06cad, 0x014fb9c8,
+        0xe4e0fa55, 0xe149df8c, 0xd9230349, 0x9baed428, 0x1df2732d, 0x4f30df1d, 0x4c0cb495,
+        0x82e053c9, 0x88de9b5d, 0xd8dc2005, 0x11e07561, 0xb5089d01, 0x4f2da395, 0x2b90a103,
+        0xc0c1abdd, 0x22838d4b, 0x14c212cd, 0xc5dba1ec, 0xfac654ed, 0x79628934, 0x603de939,
+        0x97733995, 0xfb76efc5, 0x892c6be5, 0x90f0a395, 0x06e6fef5, 0xb545be05, 0x9e5e4b21,
+        0x3d0a2035, 0x1cef90dc, 0xcf537ce5, 0x79c49594, 0xdeee14ad, 0x2caab7ed, 0xa97d2d73,
+        0x6e52526d, 0x03352c83, 0xaa45b445, 0x0f7a2ac5, 0xdaab3355, 0x713160e5, 0xe699df75,
+        0x52e211c5, 0x9308c055, 0xcdffc1a5, 0x901f9875, 0x52e211c5, 0x35a68ded, 0xcdffc1a5,
+        0x298407b5, 0x05f872fd, 0x14a37e65, 0x431517ad, 0x8985d586, 0xde900214, 0xefbb0995,
+        0x41fba837, 0x9a6acb1c, 0x563aa828, 0x5b49b138, 0x24a2436c, 0x8a6bceab, 0xa2df73d3,
+        0x7c714cac, 0x94b6ed3c, 0x39c7ed85, 0x44b4261d, 0xb0f31e25, 0xfd6fe33d, 0x4784db00,
         0x34ecf289, 0xf51aa408, 0xa7ab50fd, 0xfb8a717b, 0x16f40059, 0x0fdd6bf7, 0x63f880a9,
         0xdb915979, 0xb1349815, 0x91ecbcad, 0x9f006cf5, 0x0807c518, 0x2c9faf71, 0xf6a301a0,
         0xf1324ef1, 0x12820068, 0x78a16819, 0x30a3b110, 0xc61b47f1, 0xdd1b9f40, 0x1f17981d,
@@ -746,6 +742,35 @@ mod tests {
                     );
                     reference += 1;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn claude_keeps_a_continuous_base_without_feet() {
+        for (tired, night) in [(false, false), (true, false), (false, true), (true, true)] {
+            let cells = pixels(Provider::Claude, Pose::Idle, 0, tired, night);
+            for x in 3..=9 {
+                assert!(cells.iter().any(|&(px, py, _)| px == x && py == 10));
+            }
+            assert!(cells.iter().all(|&(_, y, _)| y < 11));
+        }
+    }
+
+    #[test]
+    fn claude_and_codex_have_the_same_daytime_silhouette_size() {
+        for frame in 0..40 {
+            for tired in [false, true] {
+                let sizes = [Provider::Claude, Provider::Codex].map(|provider| {
+                    let cells = pixels(provider, Pose::Idle, frame, tired, false);
+                    let left = cells.iter().map(|p| p.0).min().unwrap();
+                    let right = cells.iter().map(|p| p.0).max().unwrap();
+                    let top = cells.iter().map(|p| p.1).min().unwrap();
+                    let bottom = cells.iter().map(|p| p.1).max().unwrap();
+                    (right - left + 1, bottom - top + 1)
+                });
+                assert_eq!(sizes[0], sizes[1], "frame={frame}, tired={tired}");
+                assert_eq!(sizes[0], (11, 9));
             }
         }
     }

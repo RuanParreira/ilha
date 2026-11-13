@@ -112,7 +112,7 @@ impl Tool {
         match name {
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "apply_patch" => Tool::Write,
             "Read" | "Grep" | "Glob" | "LSP" => Tool::Search,
-            "WebSearch" | "WebFetch" => Tool::Web,
+            "WebSearch" | "WebFetch" | "webrun" | "web.run" | "web__run" => Tool::Web,
             "Agent" | "Task" | "spawn_agent" | "send_message" | "wait_agent" | "followup_task" => {
                 Tool::Team
             }
@@ -229,5 +229,12 @@ mod tests {
         assert_eq!(result.sessions.len(), 2);
         assert_eq!(result.sessions[0].provider, Provider::Codex);
         assert!(combine(None, None).is_none());
+    }
+    #[test]
+    fn codex_browser_aliases_use_the_web_pose() {
+        for name in ["webrun", "web.run", "web__run", "WebFetch", "WebSearch"] {
+            assert_eq!(Tool::from_name(name), Tool::Web, "{name}");
+        }
+        assert_eq!(Tool::from_name("unknown-command"), Tool::Build);
     }
 }

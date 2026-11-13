@@ -436,6 +436,8 @@ struct Ilha {
     /// Debug: `ILHA_DEBUG_MASCOT=tour` passa por todas as poses, a partir
     /// deste instante.
     debug_tour: Option<Instant>,
+    /// Provedor fixo apenas para a demonstração (`ILHA_DEBUG_PROVIDER`).
+    debug_provider: Option<Provider>,
     /// Debug: sessões fingidas, uma por pose (`ILHA_DEBUG_SESSIONS`).
     debug_sessions: Vec<Pose>,
     /// Cor e lugar de cada pet, estáveis enquanto a sessão existir.
@@ -1022,8 +1024,14 @@ impl Ilha {
 
     /// Notificação de agente com a cor do pet da sessão.
     fn pet_tinted(&self, (mut n, key): (Notification, String)) -> Notification {
-        if let notifications::Icon::Mascot(_, _, tint) = &mut n.icon {
-            *tint = self.pets.tint(&key).unwrap_or_default();
+        if let notifications::Icon::Mascot(_, provider, tint) = &mut n.icon {
+            let visible = self.slimes().into_iter().find(|s| s.key == key);
+            *tint = visible
+                .and_then(|slime| {
+                    (0..pets::MAX_SLIMES).find(|i| pets::tint(*provider, *i) == slime.tint)
+                })
+                .or_else(|| self.pets.tint(&key))
+                .unwrap_or_default();
         }
         n
     }
@@ -1161,7 +1169,8 @@ impl Ilha {
     }
 
     fn mascot_provider(&self) -> Provider {
-        self.mascot_stats().map(|s| s.provider).unwrap_or_default()
+        self.debug_provider
+            .unwrap_or_else(|| self.mascot_stats().map(|s| s.provider).unwrap_or_default())
     }
 
     fn rebuild_agents(&mut self) {
@@ -1213,10 +1222,10 @@ impl Ilha {
 
     /// Pose do mascote; `None` sem logs do Claude Code.
     fn mascot_pose(&self) -> Option<Pose> {
-        let stats = self.mascot_stats()?;
         if let Some(start) = self.debug_tour {
             return Some(tour_at(start.elapsed()).0);
         }
+        let stats = self.mascot_stats()?;
         if self.debug_pose.is_some() {
             return self.debug_pose;
         }
@@ -1257,6 +1266,9 @@ impl Ilha {
     /// Com duas ou mais sessões em andamento, um slime para cada (pose,
     /// projeto, cor); senão, vazio e vale o mascote único.
     fn slimes(&self) -> Vec<Slime> {
+        if self.debug_tour.is_some() {
+            return Vec::new();
+        }
         let mut list: Vec<Slime> = if self.debug_sessions.is_empty() {
             self.mascot_stats()
                 .into_iter()
@@ -1303,7 +1315,17 @@ impl Ilha {
         // Cada pet no lugar em que chegou (não pula quando outro passa a
         // esperar); quem espera aprovação nunca fica de fora.
         list.sort_by_key(|s| self.pets.order(&s.key));
-        pets::visible(list, pets::MAX_SLIMES, |s| s.pose == Pose::Waiting)
+        let mut shown = pets::visible(list, pets::MAX_SLIMES, |s| s.pose == Pose::Waiting);
+        let colors = pets::visible_colors(
+            &shown
+                .iter()
+                .map(|s| (s.provider, s.tint))
+                .collect::<Vec<_>>(),
+        );
+        for (slime, color) in shown.iter_mut().zip(colors) {
+            slime.tint = color;
+        }
+        shown
     }
 
     /// Na ilha fechada o mascote só aparece quando não está parado.
@@ -1383,7 +1405,15 @@ impl Ilha {
             || stats
                 .last_activity
                 .is_some_and(|t| Local::now() - t < LIMITS_TAIL);
-        let max_age = max_age.or(if recent {
+        let expired = self.limits.as_ref().is_some_and(|limits| {
+            [&limits.session, &limits.week]
+                .into_iter()
+                .flatten()
+                .any(|window| !window.is_current(Local::now()))
+        });
+        let max_age = max_age.or(if expired {
+            Some(LIMITS_PAGE)
+        } else if recent {
             Some(LIMITS_WORKING)
         } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
             Some(LIMITS_EXHAUSTED)
@@ -1672,7 +1702,7 @@ impl Ilha {
         alpha: f32,
     ) -> Element<'static, Message> {
         let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let Some(window) = window else {
+        let Some(window) = window.filter(|window| window.is_current(Local::now())) else {
             let head = widget::row::with_children(vec![
                 text::body(label).into(),
                 widget::Space::new().width(Length::Fill).into(),
@@ -4534,6 +4564,11 @@ impl Application for Ilha {
                 .ok()
                 .map(|v| v.split(',').filter_map(pose_named).collect())
                 .unwrap_or_default(),
+            debug_provider: match std::env::var("ILHA_DEBUG_PROVIDER").as_deref() {
+                Ok("claude") => Some(Provider::Claude),
+                Ok("codex") => Some(Provider::Codex),
+                _ => None,
+            },
             debug_tired: std::env::var_os("ILHA_DEBUG_TIRED").is_some(),
             debug_night: std::env::var_os("ILHA_DEBUG_NIGHT").is_some(),
             // Debug: `ILHA_DEBUG_EVENT=claude|codex` fixa o aviso de "terminou"

@@ -373,6 +373,10 @@ impl Tracker {
                 .as_str()
                 .zip(state.turn.as_deref())
                 .is_none_or(|(event_turn, active_turn)| event_turn == active_turn);
+            // Um hook de término pode executar depois de o próximo turno começar.
+            if !same_turn && !matches!(event, "UserPromptSubmit" | "SessionStart") {
+                return;
+            }
             if same_turn && state.approval_at.is_none_or(|previous| at >= previous) {
                 match event {
                     "PermissionRequest" => {
@@ -1052,5 +1056,65 @@ mod tests {
             1,
         );
         assert!(tracker.snapshot(SystemTime::now()).stats.waiting);
+    }
+    #[test]
+    fn hooks_from_another_turn_cannot_mutate_current_activity() {
+        let mut tracker = Tracker::default();
+        let mut file = FileState::default();
+        event(
+            &mut tracker,
+            &mut file,
+            "session_meta",
+            json!({"id":"one"}),
+            20,
+        );
+        event(
+            &mut tracker,
+            &mut file,
+            "event_msg",
+            json!({"type":"task_started","turn_id":"new"}),
+            18,
+        );
+        event(
+            &mut tracker,
+            &mut file,
+            "ilha_hook",
+            json!({"event":"PermissionRequest","session_id":"one","turn_id":"new"}),
+            10,
+        );
+        for name in [
+            "Stop",
+            "Interrupt",
+            "SessionEnd",
+            "PreToolUse",
+            "PostToolUse",
+            "PermissionRequest",
+            "PreCompact",
+            "PostCompact",
+        ] {
+            event(
+                &mut tracker,
+                &mut file,
+                "ilha_hook",
+                json!({"event":name,"session_id":"one","turn_id":"old","tool_name":"Read","failed":true}),
+                1,
+            );
+            let stats = tracker.snapshot(SystemTime::now()).stats;
+            assert!(stats.active && stats.waiting, "{name}");
+            assert!(
+                !stats.celebrating && !stats.startled && !stats.compacting && !stats.oops,
+                "{name}"
+            );
+            assert_eq!(stats.doing, Doing::Thinking);
+        }
+        event(
+            &mut tracker,
+            &mut file,
+            "ilha_hook",
+            json!({"event":"Stop","session_id":"one","turn_id":"new"}),
+            0,
+        );
+        let stats = tracker.snapshot(SystemTime::now()).stats;
+        assert!(!stats.active && !stats.waiting && stats.celebrating);
     }
 }
