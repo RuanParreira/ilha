@@ -105,6 +105,18 @@ de primeiro plano. Verificado após clicar na barra, maximizar, minimizar e
 restaurar pela barra. Uma subida da barra sem troca de primeiro plano não
 é coberta.
 
+Contorno serrilhado: a silhueta vinha só do `SetWindowRgn`, binário. O
+fundo do runtime passou a ser transparente (o winit já liga
+`DwmEnableBlurBehindWindow` em janelas transparentes e o tiny-skia preserva
+o alpha no BitBlt do softbuffer), então a borda com antialias do canvas
+aparece. A região ficou 2 px maior que o contorno, só para não cortar essa
+borda; ela continua definindo onde o clique chega. Conferido ampliando a
+captura da ilha fechada e aberta.
+
+Hover igual ao COSMIC: a ilha fechada cresce (40, 6) px pelas molas de
+tamanho com `Motion::HOVER` (antes só +12 px de largura) e o cursor vira
+mão. Medido na tela: 200×38 com o mouse em cima, 160×32 depois de sair.
+
 Entregar uma versão Windows preservando o aplicativo COSMIC, sua identidade
 visual e sua instalação. Manter um repositório, compartilhar lógica quando
 houver uso real nas duas versões e distribuir instaladores separados.

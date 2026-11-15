@@ -11,6 +11,8 @@ use crate::timer::{Kind, Timer};
 
 pub const SURFACE: Size = Size::new(720.0, 340.0);
 const CLOSED: (f32, f32) = (160.0, 32.0);
+/// Como no COSMIC: com o mouse em cima, a ilha fechada cresce este tanto.
+const HOVER_GROW: (f32, f32) = (40.0, 6.0);
 pub const OPEN: (f32, f32) = (672.0, 176.0);
 /// Mesmos tempos do crossfade de `anim.rs`: entra devagar, sai rápido.
 const REVEAL_IN_SECS: f32 = 0.42;
@@ -21,7 +23,7 @@ pub fn run() -> iced::Result {
         .title("Ilha")
         .theme(|_: &Ilha, _| cosmic::Theme::dark())
         .style(|_, _| iced::theme::Style {
-            background_color: Color::BLACK,
+            background_color: Color::TRANSPARENT,
             text_color: Color::WHITE,
             icon_color: Color::WHITE,
         })
@@ -86,6 +88,7 @@ pub(crate) struct Ilha {
     native: Option<NativeWindow>,
     anim: IslandAnim,
     open: bool,
+    hovered: bool,
     /// Progresso linear do conteúdo da ilha aberta (0 = sumiu, 1 = visível).
     /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
     reveal: f32,
@@ -141,6 +144,7 @@ impl Ilha {
                 native: None,
                 anim: IslandAnim::new(CLOSED),
                 open: false,
+                hovered: false,
                 reveal: 0.0,
                 last_frame: None,
                 page: Page::Home,
@@ -188,7 +192,7 @@ impl Ilha {
             Message::Cancel => {
                 self.timer = None;
                 if !self.open {
-                    self.anim.set_target(CLOSED, Motion::SOFT);
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
                 }
                 Ok(())
             }
@@ -230,11 +234,12 @@ impl Ilha {
                 self.layout()
             }
             Message::Hover(on) => {
+                self.hovered = on;
                 if !self.open {
                     if on && let Some(native) = &mut self.native {
                         native.remember_focus();
                     }
-                    self.anim.set_hover(on);
+                    self.anim.set_target(self.target_size(), Motion::HOVER);
                 }
                 Ok(())
             }
@@ -259,18 +264,25 @@ impl Ilha {
         if open {
             self.page = Page::Home;
         }
-        self.anim.set_hover(false);
-        self.anim.set_target(
-            if open {
-                OPEN
-            } else if self.timer.is_some() {
-                (320.0, 32.0)
-            } else {
-                CLOSED
-            },
-            Motion::SNAPPY,
-        );
+        self.anim.set_target(self.target_size(), Motion::SNAPPY);
         Ok(())
+    }
+
+    /// Tamanho para onde a ilha anima; fechada, maior com o mouse em cima.
+    fn target_size(&self) -> (f32, f32) {
+        if self.open {
+            return OPEN;
+        }
+        let (w, h) = if self.timer.is_some() {
+            (320.0, 32.0)
+        } else {
+            CLOSED
+        };
+        if self.hovered {
+            (w + HOVER_GROW.0, h + HOVER_GROW.1)
+        } else {
+            (w, h)
+        }
     }
 
     fn running(&self) -> bool {
@@ -296,10 +308,7 @@ impl Ilha {
 
     fn shape(&self) -> IslandShape {
         let (width, height) = self.anim.size();
-        IslandShape {
-            width: ((width + 12.0 * self.anim.hover()) / 2.0).round() * 2.0,
-            height,
-        }
+        IslandShape { width, height }
     }
 
     fn layout(&mut self) -> Result<(), String> {
@@ -381,7 +390,10 @@ impl Ilha {
         if self.open {
             surface.into()
         } else {
-            surface.on_press(Message::Toggle).into()
+            surface
+                .on_press(Message::Toggle)
+                .interaction(mouse::Interaction::Pointer)
+                .into()
         }
     }
 }

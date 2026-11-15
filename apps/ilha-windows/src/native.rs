@@ -185,7 +185,12 @@ impl NativeWindow {
             if self.last_region == Some(key) {
                 return Ok(());
             }
-            let region = region(shape, dpi as f32 / 96.0)?;
+            // Folga para a borda com antialias do canvas; o resto é transparente.
+            let grown = IslandShape {
+                width: shape.width + 4.0,
+                height: shape.height + 2.0,
+            };
+            let region = region(grown, dpi as f32 / 96.0)?;
             // O renderer apresenta o quadro; não forçar um segundo repaint
             // nativo com erase entre a mudança do contorno e o desenho.
             if SetWindowRgn(hwnd, region, 0) == 0 {
