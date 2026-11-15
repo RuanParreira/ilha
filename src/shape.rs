@@ -29,22 +29,11 @@ pub struct IslandShape {
     pub height: f32,
 }
 
-impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &(),
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
+impl IslandShape {
+    /// Mesmo contorno usado no desenho e na região clicável do Windows.
+    pub fn path(&self, surface_width: f32) -> Path {
         let (w, h) = (self.width, self.height);
-        if h < 1.0 {
-            return vec![];
-        }
-        let x0 = ((bounds.width - w) / 2.0).round();
+        let x0 = ((surface_width - w) / 2.0).round();
         let x1 = x0 + w;
         let open = ((h - HEIGHT_CLOSED) / (HEIGHT_OPEN - HEIGHT_CLOSED)).clamp(0.0, 1.0);
         let r = (CORNER_CLOSED + (CORNER_OPEN - CORNER_CLOSED) * open) * CORNER_SPAN;
@@ -53,7 +42,7 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
         let e = EAR.min(h - r).max(0.0);
         let eh = e * EAR_HANDLE;
 
-        let path = Path::new(|p| {
+        Path::new(|p| {
             p.move_to(Point::new(x0 - e, 0.0));
             p.line_to(Point::new(x1 + e, 0.0));
             // Orelha direita: curva para dentro, da borda até a lateral.
@@ -82,7 +71,25 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
                 Point::new(x0 - e, 0.0),
             );
             p.close();
-        });
+        })
+    }
+}
+
+impl<Message> canvas::Program<Message, Theme, Renderer> for IslandShape {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        if self.height < 1.0 {
+            return vec![];
+        }
+        let path = self.path(bounds.width);
 
         let mut frame = Frame::new(renderer, bounds.size());
         frame.fill(&path, Color::BLACK);

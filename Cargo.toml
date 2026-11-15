@@ -5,6 +5,11 @@ edition = "2024"
 rust-version = "1.93"
 description = "Uma ilha dinâmica para o COSMIC desktop"
 
+[workspace]
+members = ["apps/ilha-windows"]
+default-members = ["."]
+resolver = "3"
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }

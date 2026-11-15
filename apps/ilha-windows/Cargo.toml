@@ -1,0 +1,14 @@
+[package]
+name = "ilha-windows"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "Ilha dinâmica para Windows"
+
+[target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# shortcut: a11y falha em accesskit_winit no Windows (E0782); habilitar após correção validada, antes de uma versão estável.
+libcosmic = { git = "https://github.com/pop-os/libcosmic", rev = "95236a944bfd51c63a2fc65fe50a592c47168d40", default-features = false, features = ["multi-window", "tokio", "winit"] }
+lyon_path = "1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_Performance", "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+

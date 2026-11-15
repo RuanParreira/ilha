@@ -1,0 +1,387 @@
+use std::time::{Duration, Instant, SystemTime};
+
+use cosmic::iced::widget::stack;
+use cosmic::iced::{self, Color, Event, Length, Size, Subscription, Task, keyboard, mouse, window};
+use cosmic::widget::{container, mouse_area};
+
+use crate::anim::{IslandAnim, Motion};
+use crate::native::NativeWindow;
+use crate::shape::IslandShape;
+use crate::timer::{Kind, Timer};
+
+pub const SURFACE: Size = Size::new(720.0, 340.0);
+const CLOSED: (f32, f32) = (160.0, 32.0);
+pub const OPEN: (f32, f32) = (672.0, 176.0);
+/// Mesmos tempos do crossfade de `anim.rs`: entra devagar, sai rápido.
+const REVEAL_IN_SECS: f32 = 0.42;
+const REVEAL_OUT_SECS: f32 = 0.22;
+
+pub fn run() -> iced::Result {
+    iced::daemon(Ilha::new, Ilha::update, Ilha::view)
+        .title("Ilha")
+        .theme(|_: &Ilha, _| cosmic::Theme::dark())
+        .style(|_, _| iced::theme::Style {
+            background_color: Color::BLACK,
+            text_color: Color::WHITE,
+            icon_color: Color::WHITE,
+        })
+        .subscription(Ilha::subscription)
+        .antialiasing(true)
+        .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn opening_and_closing_settle_without_continuous_animation() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        for (open, size) in [(true, OPEN), (false, CLOSED)] {
+            ilha.set_open(open).unwrap();
+            for frame in 0..180 {
+                ilha.step(start + Duration::from_millis(frame * 16));
+            }
+            assert_eq!(ilha.anim.size(), size);
+            assert!(!ilha.running());
+            ilha.set_open(open).unwrap();
+            assert!(!ilha.running());
+        }
+    }
+
+    #[test]
+    fn quick_toggles_never_jump_content_opacity() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        let mut frame = 0;
+        let mut last = ilha.reveal_alpha();
+        for toggles in 0..12 {
+            ilha.set_open(toggles % 2 == 0).unwrap();
+            for _ in 0..(3 + toggles * 2) {
+                frame += 1;
+                ilha.step(start + Duration::from_millis(frame * 16));
+                let alpha = ilha.reveal_alpha();
+                // Passo máximo de um quadro de 16 ms no fade de saída (+ folga do easing).
+                assert!((alpha - last).abs() < 0.15, "{last} -> {alpha}");
+                last = alpha;
+            }
+        }
+    }
+
+    #[test]
+    fn completed_timer_keeps_result_without_opening_or_stealing_focus() {
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert!(ilha.timer.unwrap().done(SystemTime::now()));
+        assert!(!ilha.open);
+        let _ = ilha.update(Message::Cancel);
+        assert!(ilha.timer.is_none());
+    }
+}
+
+pub(crate) struct Ilha {
+    native: Option<NativeWindow>,
+    anim: IslandAnim,
+    open: bool,
+    /// Progresso linear do conteúdo da ilha aberta (0 = sumiu, 1 = visível).
+    /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
+    reveal: f32,
+    last_frame: Option<Instant>,
+    pub page: Page,
+    pub timer: Option<Timer>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Timer,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Message {
+    Ready(Result<NativeWindow, String>),
+    Toggle,
+    Close,
+    Quit,
+    Frame,
+    Layout,
+    Hover(bool),
+    Focus(bool),
+    Page(Page),
+    Start(Kind, Duration),
+    Pause,
+    Cancel,
+    Tick,
+}
+
+impl Ilha {
+    fn new() -> (Self, Task<Message>) {
+        let (_, task) = window::open(window::Settings {
+            size: SURFACE,
+            visible: false,
+            decorations: false,
+            transparent: true,
+            resizable: false,
+            exit_on_close_request: false,
+            resize_border: 0,
+            level: window::Level::AlwaysOnTop,
+            platform_specific: window::settings::PlatformSpecific {
+                skip_taskbar: true,
+                drag_and_drop: false,
+                corner_preference: window::settings::platform::CornerPreference::DoNotRound,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        (
+            Self {
+                native: None,
+                anim: IslandAnim::new(CLOSED),
+                open: false,
+                reveal: 0.0,
+                last_frame: None,
+                page: Page::Home,
+                timer: None,
+            },
+            task.then(|id| window::run_with_handle(id, NativeWindow::new).map(Message::Ready)),
+        )
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let result = match message {
+            Message::Ready(Ok(native)) => {
+                if let Err(err) = native.position() {
+                    crate::native::show_error(&format!(
+                        "Não foi possível posicionar a ilha: {err}"
+                    ));
+                    return iced::exit();
+                }
+                self.native = Some(native);
+                let result = self.layout();
+                if result.is_ok() {
+                    self.native.as_ref().unwrap().show();
+                }
+                result
+            }
+            Message::Ready(Err(err)) => Err(err),
+            Message::Quit => return iced::exit(),
+            Message::Page(page) => {
+                if self.page != page {
+                    self.page = page;
+                    self.anim.restart_fade();
+                }
+                Ok(())
+            }
+            Message::Start(kind, duration) => {
+                self.timer = Some(Timer::start(kind, duration, SystemTime::now()));
+                Ok(())
+            }
+            Message::Pause => {
+                if let Some(timer) = &mut self.timer {
+                    timer.toggle(SystemTime::now());
+                }
+                Ok(())
+            }
+            Message::Cancel => {
+                self.timer = None;
+                if !self.open {
+                    self.anim.set_target(CLOSED, Motion::SOFT);
+                }
+                Ok(())
+            }
+            Message::Tick => {
+                let now = SystemTime::now();
+                if let Some(timer) = self.timer.filter(|timer| timer.done(now)) {
+                    self.timer = timer.next(now).or(Some(timer));
+                }
+                Ok(())
+            }
+            Message::Focus(backwards) if self.open => {
+                return if backwards {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                };
+            }
+            Message::Focus(_) => Ok(()),
+            Message::Toggle => self.set_open(!self.open),
+            Message::Close => self.set_open(false),
+            Message::Frame => {
+                if let Some(native) = &self.native {
+                    native.wait_for_compositor();
+                }
+                // Instante depois da espera: o quadro é calculado para a
+                // composição em que vai aparecer.
+                self.step(Instant::now());
+                self.layout()
+            }
+            Message::Layout => {
+                if let Some(native) = &self.native
+                    && let Err(err) = native.position()
+                {
+                    crate::native::show_error(&format!(
+                        "Não foi possível posicionar a ilha: {err}"
+                    ));
+                    return iced::exit();
+                }
+                self.layout()
+            }
+            Message::Hover(on) => {
+                if !self.open {
+                    if on && let Some(native) = &mut self.native {
+                        native.remember_focus();
+                    }
+                    self.anim.set_hover(on);
+                }
+                Ok(())
+            }
+        };
+        if let Err(err) = result {
+            crate::native::show_error(&format!(
+                "Não foi possível configurar a janela da ilha: {err}"
+            ));
+            return iced::exit();
+        }
+        Task::none()
+    }
+
+    fn set_open(&mut self, open: bool) -> Result<(), String> {
+        if self.open == open {
+            return Ok(());
+        }
+        if let Some(native) = &mut self.native {
+            native.set_open(open)?;
+        }
+        self.open = open;
+        if open {
+            self.page = Page::Home;
+        }
+        self.anim.set_hover(false);
+        self.anim.set_target(
+            if open {
+                OPEN
+            } else if self.timer.is_some() {
+                (320.0, 32.0)
+            } else {
+                CLOSED
+            },
+            Motion::SNAPPY,
+        );
+        Ok(())
+    }
+
+    fn running(&self) -> bool {
+        self.anim.running() || self.reveal != if self.open { 1.0 } else { 0.0 }
+    }
+
+    fn step(&mut self, now: Instant) {
+        let dt = self.last_frame.map_or(1.0 / 60.0, |t| {
+            now.saturating_duration_since(t).as_secs_f32().min(0.05)
+        });
+        self.anim.step(now);
+        self.reveal = if self.open {
+            (self.reveal + dt / REVEAL_IN_SECS).min(1.0)
+        } else {
+            (self.reveal - dt / REVEAL_OUT_SECS).max(0.0)
+        };
+        self.last_frame = self.running().then_some(now);
+    }
+
+    fn reveal_alpha(&self) -> f32 {
+        crate::anim::smoothstep(0.0, 1.0, self.reveal)
+    }
+
+    fn shape(&self) -> IslandShape {
+        let (width, height) = self.anim.size();
+        IslandShape {
+            width: ((width + 12.0 * self.anim.hover()) / 2.0).round() * 2.0,
+            height,
+        }
+    }
+
+    fn layout(&mut self) -> Result<(), String> {
+        let shape = self.shape();
+        if let Some(native) = &mut self.native {
+            native.layout(shape)?;
+        }
+        Ok(())
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let events = iced::event::listen_with(|event, _, _| match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Message::Close),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            }) => Some(Message::Focus(modifiers.shift())),
+            Event::Window(window::Event::Unfocused) => Some(Message::Close),
+            Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
+            Event::Window(
+                window::Event::Rescaled(_) | window::Event::Resized(_) | window::Event::Moved(_),
+            ) => Some(Message::Layout),
+            Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
+            Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
+            _ => None,
+        });
+        let mut subscriptions = vec![events];
+        if self.running() {
+            subscriptions.push(window::frames().map(|_| Message::Frame));
+        }
+        if self.timer.is_some_and(|timer| {
+            !timer.paused() && (timer.kind == Kind::Focus || !timer.done(SystemTime::now()))
+        }) {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
+        } else if self.open {
+            subscriptions.push(iced::time::every(Duration::from_secs(60)).map(|_| Message::Tick));
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    fn view(&self, _window: window::Id) -> cosmic::Element<'_, Message> {
+        let background = iced::widget::canvas(self.shape())
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
+        let (width, height) = self.anim.size();
+        let coverage = crate::anim::smoothstep(
+            0.85,
+            1.0,
+            ((width + 8.0) / OPEN.0).min((height + 8.0) / OPEN.1),
+        );
+        // fade_in só reinicia ao trocar de página com a ilha aberta.
+        let reveal = self.reveal_alpha();
+        let alpha = reveal * self.anim.fade_in() * coverage;
+        if alpha > 0.0 {
+            let content = crate::view::panel(self, alpha);
+            layers.push(
+                container(container(content).width(OPEN.0).height(OPEN.1))
+                    .width(Length::Fill)
+                    .align_x(iced::Alignment::Center)
+                    .into(),
+            );
+        }
+        if reveal < 1.0 && self.timer.is_some() {
+            layers.push(
+                container(crate::view::countdown(self, 1.0 - reveal))
+                    .width(Length::Fill)
+                    .height(32)
+                    .align_x(iced::Alignment::Center)
+                    .align_y(iced::Alignment::Center)
+                    .into(),
+            );
+        }
+        let surface = mouse_area(stack(layers));
+        if self.open {
+            surface.into()
+        } else {
+            surface.on_press(Message::Toggle).into()
+        }
+    }
+}

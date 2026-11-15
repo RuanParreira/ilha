@@ -2,6 +2,69 @@
 
 Uma ilha dinâmica para o COSMIC desktop (Rust + libcosmic, layer-shell).
 
+## Windows (protótipo)
+
+A versão Windows está em `apps/ilha-windows`, no mesmo workspace. O pacote
+`ilha` e sua instalação no Pop!_OS continuam na raiz. Alvo inicial: Windows 11 x64.
+
+Com Rust e as ferramentas C++ do Visual Studio Build Tools instalados:
+
+```powershell
+cd C:\Projetos\ilha
+.\scripts\windows.ps1 install
+```
+
+O comando compila, instala ou atualiza em `%LOCALAPPDATA%\Programs\Ilha`,
+cria o atalho **Ilha** no menu Iniciar e abre o aplicativo sem console.
+No uso diário, abra pelo atalho; não precisa manter PowerShell ou Cargo
+rodando. Depois de alterar o código, repita `install`, como a reinstalação
+seguida de restart no Linux. A atualização reinicia a ilha e zera o timer
+em memória; uma falha de compilação preserva a instalação anterior.
+
+Para iniciar automaticamente ao entrar na conta, instale com:
+
+```powershell
+.\scripts\windows.ps1 install -StartOnLogin
+```
+
+Essa opção cria um atalho na pasta Inicializar do usuário. Atualizações
+preservam a opção existente. Para desativar, remova o atalho Ilha dessa pasta.
+
+```powershell
+.\scripts\windows.ps1 start      # abrir a instalação existente
+.\scripts\windows.ps1 stop       # encerrar versões deste projeto/instalação
+.\scripts\windows.ps1 uninstall  # remover aplicativo e atalhos; manter dados
+```
+
+Para desenvolvimento, `cargo run --release -p ilha-windows --locked` ainda
+funciona, mas não instala. Ctrl+C interrompe o comando no terminal; para
+encerrar o aplicativo gráfico, use **Sair** ou Alt+F4. A ilha permite uma
+instância por usuário, inclusive entre a versão instalada e a do projeto.
+
+O protótipo mostra a ilha no topo da tela, com o contorno e as molas da versão
+COSMIC. Clique para abrir; Esc, o botão Fechar ou a perda de foco recolhem a
+ilha. Use Sair para encerrar. Não usa serviço de sistema Windows.
+A tela inicial usa a composição da versão COSMIC, com faixa de dias e timer.
+O timer local permite pausar, retomar, cancelar e usar pomodoro; ao recolher,
+a contagem permanece visível. O término ainda não tem alerta sonoro.
+Agents, pets e integrações de mídia/áudio ainda não foram portados.
+Leitores de tela ainda não têm suporte aos controles: habilitar `a11y` na
+revisão atual falha no adaptador Windows de `accesskit_winit` com `E0782`.
+Os botões podem ser percorridos por Tab; Esc recolhe a ilha.
+Use `--release` para avaliar a fluidez: o renderer em modo de desenvolvimento
+não representa o desempenho da versão distribuída.
+
+```powershell
+cargo test -p ilha-windows --locked
+cargo clippy -p ilha-windows --all-targets --locked -- -D warnings
+cargo fmt --all --check
+powershell.exe -NoProfile -File scripts/test_windows.ps1
+```
+
+Compile cada aplicativo no seu sistema, selecionando seu pacote; não use
+`cargo build --workspace` para compilar simultaneamente os aplicativos Linux
+e Windows. Etapas e critérios: [plano Windows](docs/plano-windows.md).
+
 ## Instalar / atualizar
 
 ```sh
