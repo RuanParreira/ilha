@@ -117,6 +117,73 @@ Hover igual ao COSMIC: a ilha fechada cresce (40, 6) px pelas molas de
 tamanho com `Motion::HOVER` (antes só +12 px de largura) e o cursor vira
 mão. Medido na tela: 200×38 com o mouse em cima, 160×32 depois de sair.
 
+Tela cheia: como no COSMIC, a ilha recolhe e anima para (120, 0) com a
+mola suave; com altura zero a janela é escondida (`SW_HIDE`), sem ficar uma
+topmost vazia sobre o app, e reexibida ao sair. Detecção: janela em primeiro
+plano cobrindo o monitor da ilha (fora área de trabalho e barra), conferida
+a cada troca de primeiro plano e a cada mudança de posição dela
+(`EVENT_OBJECT_LOCATIONCHANGE`, para F11). O aviso de appbar do shell
+(`ABN_FULLSCREENAPP`) foi testado e descartado: disparava pela sobreposição
+transparente de tela inteira de outro app e chegava antes da troca de
+primeiro plano. Verificado com janela sem borda do tamanho da tela e com
+redimensionamento estilo F11; a ilha voltou a 160×32 e a abrir no clique.
+
+Ao sair da tela cheia o Explorer reordena a barra de tarefas para o topo
+depois da troca de primeiro plano, e ela voltava a cobrir a ilha (só a
+folga de 2 px abaixo dos 32 px da barra recebia clique). Um hook em
+`EVENT_OBJECT_SHOW`..`EVENT_OBJECT_REORDER` sobe a ilha quando a
+`Shell_TrayWnd` muda; a barra emite o reorder como `OBJID_CLIENT`, então
+não se filtra por objeto. `unhide` também sobe a ilha. Verificado com
+`WindowFromPoint` no centro da ilha em 6 ciclos seguidos; CPU em repouso 0.
+
+Acabamento da saída/entrada de tela cheia: indo para (190, 0) com a mola
+suave, a ilha passava os últimos quadros como uma faixa larga de 1 a 4 px.
+Agora o alvo é (120, 0), encolhendo para o centro do topo, e abaixo de
+24 px de altura a silhueta esmaece junto com a altura (canvas próprio do
+Windows; `shape.rs` não mudou). O fechamento normal não é afetado: o
+balanço da mola fica perto de 30 px. Conferido em quadros capturados a cada
+~45 ms durante a saída e a entrada.
+
+Contorno claro ao sair da tela cheia do YouTube: o app ainda cobre o topo
+por alguns quadros depois do aviso, antes de a barra voltar, e a ilha
+começava a reaparecer meio transparente sobre a página branca. A volta agora
+espera 250 ms (`RESTORE_DELAY`); voltar à tela cheia nesse intervalo cancela.
+Também: transições do DWM desligadas e borda do Windows 11 sem cor
+(`DWMWA_TRANSITIONS_FORCEDISABLED`, `DWMWA_BORDER_COLOR`), porque a janela
+do winit tem `WS_CAPTION` e o `SW_SHOW` da volta podia ser animado com
+moldura. Conferido com uma janela branca saindo de tela cheia para
+maximizada: a ilha só aparece depois da barra.
+
+Ferramenta de Captura: a camada dela é topmost, cobre o monitor e fica em
+primeiro plano, então contava como tela cheia (a ilha esmaecia por cima da
+camada) e o hook de primeiro plano subia a ilha acima dela. Agora uma
+janela topmost em primeiro plano (exceto a barra de tarefas) não conta como
+tela cheia e a ilha não sobe acima dela; fica visível, embaixo da camada.
+Conferido com `ms-screenclip:`: ilha visível abaixo das duas janelas da
+captura; ao fechar, volta ao topo sobre a barra. Tela cheia comum segue
+escondendo.
+
+Revisão do app Windows (duas camadas), correções:
+
+- Gancho de posição (F11) só para o processo da janela da frente, refeito a
+  cada troca de primeiro plano. Global, recebia cada movimento do cursor:
+  78 ms de CPU em ~8 s de mouse andando; agora 0 com app nativo à frente e
+  ~31 ms em 23 s no pior caso medido (app Electron à frente). O aviso
+  `ABN_FULLSCREENAPP` foi retestado como gatilho e não chegou, nem com
+  `MarkFullscreenWindow`.
+- Bug achado no teste de partida: ao sair da tela cheia, o primeiro quadro
+  da mola tem altura < 1 e o `layout` escondia a janela de novo; escondida,
+  não recebia quadros e ficava invisível até a próxima tela cheia. Esconder
+  agora é decisão do app (`fullscreen` e altura < 1), não só da altura.
+- Partida com app já em tela cheia: a janela nasce escondida, sem piscar.
+- Contador do timer centrado na altura atual (hover de 38 px).
+- `show()`/`unhide()` removidos: a janela começa marcada como invisível e o
+  `layout` mostra.
+
+Verificado: F11, 12 ciclos de tela cheia com tempos aleatórios, partida em
+tela cheia (nenhum quadro visível, volta ao sair), Ferramenta de Captura,
+clique para abrir; 13 testes, Clippy e fmt.
+
 Entregar uma versão Windows preservando o aplicativo COSMIC, sua identidade
 visual e sua instalação. Manter um repositório, compartilhar lógica quando
 houver uso real nas duas versões e distribuir instaladores separados.

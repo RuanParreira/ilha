@@ -13,6 +13,43 @@ pub const SURFACE: Size = Size::new(720.0, 340.0);
 const CLOSED: (f32, f32) = (160.0, 32.0);
 /// Como no COSMIC: com o mouse em cima, a ilha fechada cresce este tanto.
 const HOVER_GROW: (f32, f32) = (40.0, 6.0);
+/// Escondida em tela cheia: encolhe para o centro do topo. (O COSMIC alarga
+/// para 190; aqui a ilha passava os últimos quadros como uma faixa fina.)
+const HIDDEN: (f32, f32) = (120.0, 0.0);
+/// Abaixo desta altura a ilha esmaece junto com a altura; acima do balanço
+/// da mola ao fechar (~29 px), então só a entrada/saída de tela cheia usa.
+const FADE_HEIGHT: f32 = 24.0;
+/// Espera ao sair da tela cheia antes de a ilha voltar.
+const RESTORE_DELAY: Duration = Duration::from_millis(250);
+
+/// Silhueta com opacidade: some esmaecendo em vez de virar uma linha.
+struct Island {
+    shape: IslandShape,
+    alpha: f32,
+}
+
+impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Island {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry<cosmic::Renderer>> {
+        if self.shape.height < 1.0 || self.alpha <= 0.0 {
+            return vec![];
+        }
+        let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        frame.fill(
+            &self.shape.path(bounds.width),
+            Color::from_rgba(0.0, 0.0, 0.0, self.alpha),
+        );
+        vec![frame.into_geometry()]
+    }
+}
 pub const OPEN: (f32, f32) = (672.0, 176.0);
 /// Mesmos tempos do crossfade de `anim.rs`: entra devagar, sai rápido.
 const REVEAL_IN_SECS: f32 = 0.42;
@@ -54,6 +91,36 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_closes_hides_and_restores() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        let settle = |ilha: &mut Ilha, from: u64| {
+            for frame in from..from + 300 {
+                ilha.step(start + Duration::from_millis(frame * 16));
+            }
+        };
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Hover(true));
+        let _ = ilha.update(Message::Fullscreen(true));
+        assert!(!ilha.open);
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Hover(true));
+        assert!(!ilha.open);
+        settle(&mut ilha, 0);
+        assert_eq!(ilha.anim.size(), HIDDEN);
+        let _ = ilha.update(Message::Fullscreen(false));
+        assert!(ilha.fullscreen, "a volta espera o Restore");
+        // Voltar à tela cheia antes do atraso cancela a volta.
+        let _ = ilha.update(Message::Fullscreen(true));
+        let _ = ilha.update(Message::Restore);
+        assert!(ilha.fullscreen);
+        let _ = ilha.update(Message::Fullscreen(false));
+        let _ = ilha.update(Message::Restore);
+        settle(&mut ilha, 300);
+        assert_eq!(ilha.anim.size(), CLOSED);
+    }
+
+    #[test]
     fn quick_toggles_never_jump_content_opacity() {
         let (mut ilha, _) = Ilha::new();
         let start = Instant::now();
@@ -89,6 +156,9 @@ pub(crate) struct Ilha {
     anim: IslandAnim,
     open: bool,
     hovered: bool,
+    fullscreen: bool,
+    /// Saiu da tela cheia; a ilha volta no próximo `Restore`.
+    restoring: bool,
     /// Progresso linear do conteúdo da ilha aberta (0 = sumiu, 1 = visível).
     /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
     reveal: f32,
@@ -118,6 +188,8 @@ pub(crate) enum Message {
     Pause,
     Cancel,
     Tick,
+    Fullscreen(bool),
+    Restore,
 }
 
 impl Ilha {
@@ -145,6 +217,8 @@ impl Ilha {
                 anim: IslandAnim::new(CLOSED),
                 open: false,
                 hovered: false,
+                fullscreen: false,
+                restoring: false,
                 reveal: 0.0,
                 last_frame: None,
                 page: Page::Home,
@@ -164,14 +238,44 @@ impl Ilha {
                     return iced::exit();
                 }
                 self.native = Some(native);
-                let result = self.layout();
-                if result.is_ok() {
-                    self.native.as_ref().unwrap().show();
+                // Tela cheia já avisada antes da janela existir: invisível ela
+                // não tem quadros, então nasce escondida em vez de piscar.
+                if self.fullscreen {
+                    self.anim = IslandAnim::new(HIDDEN);
                 }
-                result
+                // Mostra a janela (criada invisível), salvo se escondida.
+                self.layout()
             }
             Message::Ready(Err(err)) => Err(err),
             Message::Quit => return iced::exit(),
+            // Como no COSMIC: tela cheia recolhe e esconde a ilha.
+            Message::Fullscreen(on) => {
+                // Saindo, a volta espera `RESTORE_DELAY` (ver `Restore`).
+                self.restoring = !on && self.fullscreen;
+                if !on || self.fullscreen {
+                    return Task::none();
+                }
+                self.fullscreen = true;
+                self.hovered = false;
+                let closed = self.set_open(false);
+                self.anim.set_target(self.target_size(), Motion::SOFT);
+                closed
+            }
+            // O app que sai da tela cheia ainda cobre o topo por alguns
+            // quadros (antes de a barra voltar); voltando já, a ilha meio
+            // transparente aparecia sobre ele, com borda clara num vídeo ou
+            // página branca.
+            Message::Restore => {
+                if !self.restoring {
+                    return Task::none();
+                }
+                self.restoring = false;
+                self.fullscreen = false;
+                self.anim.set_target(self.target_size(), Motion::SOFT);
+                // Mostra já: escondida, a janela não teria quadros.
+                self.layout()
+            }
+            Message::Toggle if self.fullscreen => Ok(()),
             Message::Page(page) => {
                 if self.page != page {
                     self.page = page;
@@ -234,7 +338,8 @@ impl Ilha {
                 self.layout()
             }
             Message::Hover(on) => {
-                self.hovered = on;
+                // Encolhendo para esconder, o cursor pode cruzar a ilha.
+                self.hovered = on && !self.fullscreen;
                 if !self.open {
                     if on && let Some(native) = &mut self.native {
                         native.remember_focus();
@@ -270,6 +375,9 @@ impl Ilha {
 
     /// Tamanho para onde a ilha anima; fechada, maior com o mouse em cima.
     fn target_size(&self) -> (f32, f32) {
+        if self.fullscreen {
+            return HIDDEN;
+        }
         if self.open {
             return OPEN;
         }
@@ -313,8 +421,9 @@ impl Ilha {
 
     fn layout(&mut self) -> Result<(), String> {
         let shape = self.shape();
+        let hide = self.fullscreen && shape.height < 1.0;
         if let Some(native) = &mut self.native {
-            native.layout(shape)?;
+            native.layout(shape, hide)?;
         }
         Ok(())
     }
@@ -339,7 +448,13 @@ impl Ilha {
             Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
             _ => None,
         });
-        let mut subscriptions = vec![events];
+        let mut subscriptions = vec![
+            events,
+            Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
+        ];
+        if self.restoring {
+            subscriptions.push(iced::time::every(RESTORE_DELAY).map(|_| Message::Restore));
+        }
         if self.running() {
             subscriptions.push(window::frames().map(|_| Message::Frame));
         }
@@ -354,11 +469,14 @@ impl Ilha {
     }
 
     fn view(&self, _window: window::Id) -> cosmic::Element<'_, Message> {
-        let background = iced::widget::canvas(self.shape())
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
         let (width, height) = self.anim.size();
+        let background = iced::widget::canvas(Island {
+            shape: self.shape(),
+            alpha: crate::anim::smoothstep(0.0, FADE_HEIGHT, height),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
         let coverage = crate::anim::smoothstep(
             0.85,
             1.0,
@@ -378,12 +496,16 @@ impl Ilha {
         }
         if reveal < 1.0 && self.timer.is_some() {
             layers.push(
-                container(crate::view::countdown(self, 1.0 - reveal))
-                    .width(Length::Fill)
-                    .height(32)
-                    .align_x(iced::Alignment::Center)
-                    .align_y(iced::Alignment::Center)
-                    .into(),
+                container(crate::view::countdown(
+                    self,
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                ))
+                .width(Length::Fill)
+                // Altura atual: no hover (38 px) continua centrado.
+                .height(height)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
             );
         }
         let surface = mouse_area(stack(layers));

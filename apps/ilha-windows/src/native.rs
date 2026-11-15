@@ -1,26 +1,34 @@
 use std::mem::size_of;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+
+use cosmic::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 
 use cosmic::iced::window::raw_window_handle::{RawWindowHandle, WindowHandle};
 use lyon_path::iterator::PathIterator;
 use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
 };
-use windows_sys::Win32::Graphics::Dwm::{DWM_TIMING_INFO, DwmGetCompositionTimingInfo};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWM_TIMING_INFO, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
+    DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BLACK_BRUSH, CreatePolygonRgn, DeleteObject, GetMonitorInfoW, GetStockObject, HRGN,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SetWindowRgn, WINDING,
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsWindow, MB_ICONERROR, MB_OK, MessageBoxW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetClassLongPtrW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
-    WM_NCACTIVATE, WM_NCPAINT, WS_EX_NOACTIVATE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, MB_ICONERROR, MB_OK,
+    MessageBoxW, OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCACTIVATE, WM_NCPAINT, WS_EX_NOACTIVATE,
+    WS_EX_TOPMOST,
 };
 
 use crate::app::SURFACE;
@@ -46,6 +54,8 @@ pub struct NativeWindow {
     hwnd: isize,
     previous: isize,
     last_region: Option<(u32, u32, u32)>,
+    /// Invisível: ainda não mostrada ou com altura zero (ver `layout`).
+    hidden: bool,
 }
 
 impl NativeWindow {
@@ -57,6 +67,8 @@ impl NativeWindow {
             hwnd: handle.hwnd.get(),
             previous: 0,
             last_region: None,
+            // Criada invisível; o primeiro `layout` mostra (ou não, em tela cheia).
+            hidden: true,
         };
         // SAFETY: brush do sistema, sem transferência de propriedade. Evita
         // apagar áreas recém-expostas com uma cor diferente da ilha.
@@ -71,6 +83,26 @@ impl NativeWindow {
             {
                 return Err(error("SetClassLongPtrW"));
             }
+        }
+        // A janela do winit tem WS_CAPTION (a moldura só é escondida): o DWM
+        // anima o SW_SHOW da volta da tela cheia e desenha a borda clara do
+        // Windows 11, que às vezes aparecia como contorno branco. Falha (Windows
+        // 10 sem a borda) não impede a ilha.
+        let (off, none): (i32, u32) = (1, DWMWA_COLOR_NONE);
+        // SAFETY: ponteiros para valores locais com o tamanho informado.
+        unsafe {
+            DwmSetWindowAttribute(
+                native.hwnd as HWND,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                (&off as *const i32).cast(),
+                size_of::<i32>() as u32,
+            );
+            DwmSetWindowAttribute(
+                native.hwnd as HWND,
+                DWMWA_BORDER_COLOR as u32,
+                (&none as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
         }
         // SAFETY: mesma thread da janela; a função vive o programa todo.
         if unsafe { SetWindowSubclass(native.hwnd as HWND, Some(no_frame), 1, 0) } == 0 {
@@ -92,6 +124,23 @@ impl NativeWindow {
         if hook.is_null() {
             return Err(error("SetWinEventHook"));
         }
+        watch_foreground_process();
+        // SAFETY: igual ao hook acima.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_REORDER,
+                std::ptr::null_mut(),
+                Some(tray_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        if hook.is_null() {
+            return Err(error("SetWinEventHook"));
+        }
+        check_fullscreen();
         native.set_open(false)?;
         Ok(native)
     }
@@ -173,10 +222,24 @@ impl NativeWindow {
         Ok(())
     }
 
-    pub fn layout(&mut self, shape: IslandShape) -> Result<(), String> {
+    /// `hide`: escondida em tela cheia, some de vez, sem ficar uma janela
+    /// topmost vazia sobre o app. Decidido pelo app, não pela altura: voltando,
+    /// os primeiros quadros também têm altura < 1 e, escondida de novo, a
+    /// janela não recebia mais quadros e travava invisível.
+    pub fn layout(&mut self, shape: IslandShape, hide: bool) -> Result<(), String> {
         let hwnd = self.hwnd as HWND;
         // SAFETY: janela viva; região transferida somente após sucesso.
         unsafe {
+            if hide != self.hidden {
+                ShowWindow(hwnd, if hide { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                self.hidden = hide;
+                if !hide {
+                    raise();
+                }
+            }
+            if hide {
+                return Ok(());
+            }
             let dpi = GetDpiForWindow(hwnd);
             if dpi == 0 {
                 return Err(error("GetDpiForWindow"));
@@ -228,19 +291,147 @@ impl NativeWindow {
         let wait = (period - behind) as f64 / freq as f64;
         std::thread::sleep(std::time::Duration::from_secs_f64(wait.min(0.05)));
     }
+}
 
-    pub fn show(&self) {
-        // SAFETY: chamada uma vez, após preparar posição e região.
-        unsafe {
-            ShowWindow(self.hwnd as HWND, SW_SHOWNOACTIVATE);
+fn class_name(window: HWND) -> String {
+    let mut class = [0u16; 32];
+    // SAFETY: buffer local com o tamanho informado.
+    let len = unsafe { GetClassNameW(window, class.as_mut_ptr(), class.len() as i32) }.max(0);
+    String::from_utf16_lossy(&class[..len as usize])
+}
+
+/// Sobreposição topmost em primeiro plano (camada da Ferramenta de Captura,
+/// por exemplo): a ilha fica embaixo dela e não a trata como tela cheia.
+/// A barra de tarefas também é topmost, mas a ilha deve ficar acima dela.
+fn foreground_is_overlay(island: HWND) -> bool {
+    // SAFETY: só consultas.
+    let (window, style) = unsafe {
+        let window = GetForegroundWindow();
+        (window, GetWindowLongPtrW(window, GWL_EXSTYLE))
+    };
+    !window.is_null()
+        && window != island
+        && style & WS_EX_TOPMOST as isize != 0
+        && class_name(window) != "Shell_TrayWnd"
+}
+
+/// Tela cheia = janela em primeiro plano cobrindo o monitor da ilha. Não usa
+/// o aviso de appbar do shell (`ABN_FULLSCREENAPP`): ele também dispara por
+/// sobreposições transparentes que cobrem a tela (gravadores, automação) e
+/// chega antes de a janela nova virar primeiro plano.
+fn foreground_is_fullscreen(island: HWND) -> bool {
+    if foreground_is_overlay(island) {
+        return false;
+    }
+    // SAFETY: só consultas; structs e buffers locais.
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() || window == island {
+            return false;
+        }
+        if matches!(
+            class_name(window).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd"
+        ) {
+            return false;
+        }
+        let screen = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
+        if MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != screen {
+            return false;
+        }
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let mut rect = RECT::default();
+        if GetMonitorInfoW(screen, &mut monitor) == 0 || GetWindowRect(window, &mut rect) == 0 {
+            return false;
+        }
+        let m = monitor.rcMonitor;
+        rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+    }
+}
+
+static ISLAND: AtomicIsize = AtomicIsize::new(0);
+static LOCATION_HOOK: AtomicIsize = AtomicIsize::new(0);
+static LOCATION_PROCESS: AtomicU32 = AtomicU32::new(0);
+
+/// F11 e vídeo em tela cheia mudam o tamanho da janela da frente sem trocar
+/// o primeiro plano. O gancho de posição vale só para o processo da frente,
+/// refeito a cada troca: global, ele recebia cada movimento do cursor (~1% de
+/// CPU com o mouse andando). Ainda chegam eventos de apps Chromium/Electron
+/// à frente (~0,4%). O aviso de tela cheia do shell (`ABN_FULLSCREENAPP`)
+/// custaria zero, mas não chegou em teste nem para janela marcada com
+/// `MarkFullscreenWindow`.
+fn watch_foreground_process() {
+    let mut process = 0;
+    // SAFETY: só consulta; ponteiro para variável local.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    if process == 0
+        || process == std::process::id()
+        || LOCATION_PROCESS.swap(process, Ordering::Relaxed) == process
+    {
+        return;
+    }
+    // SAFETY: callback fora de contexto, entregue no loop desta thread; o
+    // gancho anterior, se houver, é deste mesmo código.
+    unsafe {
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_LOCATIONCHANGE,
+            std::ptr::null_mut(),
+            Some(foreground_moved),
+            process,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        let old = LOCATION_HOOK.swap(hook as isize, Ordering::Relaxed);
+        if old != 0 {
+            UnhookWinEvent(old as HWINEVENTHOOK);
         }
     }
 }
 
-/// O Windows ativa a ilha quando o app à frente é minimizado e pinta a
-/// moldura nativa (azul-clara) sobre a área sem decoração. O renderer só
-/// redesenha o que mudou, então a moldura ficava até o próximo clique.
-static ISLAND: AtomicIsize = AtomicIsize::new(0);
+unsafe extern "system" fn foreground_moved(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // SAFETY: só consulta o primeiro plano.
+    if object == OBJID_WINDOW && hwnd == unsafe { GetForegroundWindow() } {
+        check_fullscreen();
+    }
+}
+static FULLSCREEN: Mutex<Option<UnboundedSender<bool>>> = Mutex::new(None);
+static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+/// Entrada (`true`) e saída de app em tela cheia no monitor da ilha.
+pub fn fullscreen_events() -> UnboundedReceiver<bool> {
+    let (tx, rx) = unbounded();
+    if IS_FULLSCREEN.load(Ordering::Relaxed) {
+        let _ = tx.unbounded_send(true);
+    }
+    *FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// Avisa o app só quando o estado muda.
+fn check_fullscreen() {
+    let island = ISLAND.load(Ordering::Relaxed);
+    if island == 0 {
+        return;
+    }
+    let full = foreground_is_fullscreen(island as HWND);
+    if IS_FULLSCREEN.swap(full, Ordering::Relaxed) != full
+        && let Some(tx) = &*FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner())
+    {
+        let _ = tx.unbounded_send(full);
+    }
+}
 
 /// A barra de tarefas também é topmost e sobe para o topo da faixa ao ser
 /// usada; com ela no alto da tela (e transparente) a ilha continua visível,
@@ -255,8 +446,35 @@ unsafe extern "system" fn raise_island(
     _thread: u32,
     _time: u32,
 ) {
+    watch_foreground_process();
+    check_fullscreen();
+    raise();
+}
+
+/// Ao sair da tela cheia o Explorer reexibe a barra de tarefas no topo, já
+/// depois da troca de primeiro plano: sobe a ilha de novo quando a barra
+/// aparece ou muda de ordem.
+unsafe extern "system" fn tray_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // A barra reordena como OBJID_CLIENT; não filtrar por objeto.
+    if hwnd.is_null() {
+        return;
+    }
+    if class_name(hwnd) == "Shell_TrayWnd" {
+        raise();
+    }
+}
+
+fn raise() {
     let island = ISLAND.load(Ordering::Relaxed);
-    if island != 0 {
+    if island != 0 && !foreground_is_overlay(island as HWND) {
         // SAFETY: janela da ilha, viva enquanto o loop de eventos roda.
         unsafe {
             SetWindowPos(
@@ -272,6 +490,9 @@ unsafe extern "system" fn raise_island(
     }
 }
 
+/// O Windows ativa a ilha quando o app à frente é minimizado e pinta a
+/// moldura nativa (azul-clara) sobre a área sem decoração. O renderer só
+/// redesenha o que mudou, então a moldura ficava até o próximo clique.
 unsafe extern "system" fn no_frame(
     hwnd: HWND,
     msg: u32,
@@ -360,6 +581,7 @@ mod tests {
             hwnd: hwnd as isize,
             previous: 0,
             last_region: None,
+            hidden: false,
         };
         // Um fechamento anterior não pode exigir ativação externa antes do clique.
         unsafe {
@@ -373,7 +595,7 @@ mod tests {
             );
         }
         for (width, height) in [(160.0, 32.0), (160.0, 32.0), (672.0, 176.0), (672.0, 176.0)] {
-            native.layout(IslandShape { width, height }).unwrap();
+            native.layout(IslandShape { width, height }, false).unwrap();
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         }
     }
