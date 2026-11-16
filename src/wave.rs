@@ -17,6 +17,27 @@ const TEMPO: f32 = 0.75;
 
 pub const WIDTH: f32 = BARS as f32 * BAR_WIDTH + (BARS - 1) as f32 * GAP;
 pub const HEIGHT: f32 = 14.0;
+pub const DEFAULT_COLOR: Color = Color::from_rgb(0.35, 0.7, 1.0);
+
+/// Cor da capa ponderada pela saturação, clareada para o fundo preto.
+pub fn accent_color(img: &image::RgbaImage) -> Color {
+    let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
+    for px in img.pixels().step_by(5) {
+        let [r, g, b, _] = px.0.map(|c| f32::from(c) / 255.0);
+        let chroma = r.max(g).max(b) - r.min(g).min(b);
+        let w = chroma * chroma;
+        sum[0] += r * w;
+        sum[1] += g * w;
+        sum[2] += b * w;
+        weight += w;
+    }
+    if weight < 1.0 {
+        return DEFAULT_COLOR;
+    }
+    let [r, g, b] = sum.map(|c| c / weight);
+    let scale = 0.95 / r.max(g).max(b).max(0.01);
+    Color::from_rgb(r * scale, g * scale, b * scale)
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Wave {
@@ -92,5 +113,15 @@ mod tests {
             color,
         };
         assert!((0..BARS).all(|i| paused.level(i) == 0.2));
+    }
+
+    #[test]
+    fn album_accent_keeps_saturated_color_visible_and_gray_uses_default() {
+        let gray = image::RgbaImage::from_pixel(20, 20, image::Rgba([80, 80, 80, 255]));
+        assert_eq!(accent_color(&gray), DEFAULT_COLOR);
+        let red = image::RgbaImage::from_pixel(20, 20, image::Rgba([128, 32, 16, 255]));
+        let accent = accent_color(&red);
+        assert!((accent.r - 0.95).abs() < 0.001);
+        assert!(accent.r > accent.g && accent.g > accent.b);
     }
 }

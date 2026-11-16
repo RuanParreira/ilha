@@ -17,7 +17,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     BLACK_BRUSH, CreatePolygonRgn, DeleteObject, GetMonitorInfoW, GetStockObject, HRGN,
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SetWindowRgn, WINDING,
 };
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+};
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
@@ -27,12 +31,42 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, MB_ICONERROR, MB_OK,
     MessageBoxW, OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCACTIVATE, WM_NCPAINT, WS_EX_NOACTIVATE,
-    WS_EX_TOPMOST,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCACTIVATE, WM_NCPAINT,
+    WM_WTSSESSION_CHANGE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use crate::app::SURFACE;
 use crate::shape::IslandShape;
+
+pub fn animations_enabled() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+    let mut enabled = 1i32;
+    // SAFETY: a consulta escreve um BOOL de 32 bits na variável local.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+    }
+    enabled != 0
+}
+
+/// Som de timer concluído: o de lembrete do esquema de sons do Windows (no
+/// COSMIC, o alarme do freedesktop). Assíncrono; sem o alias, toca o padrão.
+pub fn alert() {
+    // SAFETY: string estática terminada em NUL; sem módulo de recursos.
+    unsafe {
+        PlaySoundW(
+            windows_sys::core::w!("Notification.Reminder"),
+            std::ptr::null_mut(),
+            SND_ALIAS | SND_ASYNC,
+        );
+    }
+}
 
 pub fn show_error(message: &str) {
     eprintln!("Ilha: {message}");
@@ -140,6 +174,11 @@ impl NativeWindow {
         if hook.is_null() {
             return Err(error("SetWinEventHook"));
         }
+        // Bloqueio da sessão: a tela de bloqueio (LockApp) é uma janela topmost
+        // comum, e a ilha, também topmost, aparecia por cima dela. Se falhar, a
+        // ilha só não se esconde ao bloquear.
+        // SAFETY: janela viva; o registro some com ela.
+        unsafe { WTSRegisterSessionNotification(native.hwnd as HWND, NOTIFY_FOR_THIS_SESSION) };
         check_fullscreen();
         native.set_open(false)?;
         Ok(native)
@@ -408,6 +447,7 @@ unsafe extern "system" fn foreground_moved(
 }
 static FULLSCREEN: Mutex<Option<UnboundedSender<bool>>> = Mutex::new(None);
 static IS_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static LOCKED: AtomicBool = AtomicBool::new(false);
 
 /// Entrada (`true`) e saída de app em tela cheia no monitor da ilha.
 pub fn fullscreen_events() -> UnboundedReceiver<bool> {
@@ -425,7 +465,8 @@ fn check_fullscreen() {
     if island == 0 {
         return;
     }
-    let full = foreground_is_fullscreen(island as HWND);
+    // Sessão bloqueada esconde como uma tela cheia.
+    let full = LOCKED.load(Ordering::Relaxed) || foreground_is_fullscreen(island as HWND);
     if IS_FULLSCREEN.swap(full, Ordering::Relaxed) != full
         && let Some(tx) = &*FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner())
     {
@@ -507,6 +548,13 @@ unsafe extern "system" fn no_frame(
             // lParam -1: atualiza o estado ativo sem repintar a moldura.
             WM_NCACTIVATE => DefSubclassProc(hwnd, msg, wparam, -1),
             WM_NCPAINT => 0,
+            WM_WTSSESSION_CHANGE
+                if matches!(wparam as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) =>
+            {
+                LOCKED.store(wparam as u32 == WTS_SESSION_LOCK, Ordering::Relaxed);
+                check_fullscreen();
+                0
+            }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),
         }
     }

@@ -47,7 +47,21 @@ ilha. Use Sair para encerrar. Não usa serviço de sistema Windows.
 A tela inicial usa a composição da versão COSMIC, com faixa de dias e timer.
 O timer local permite pausar, retomar, cancelar e usar pomodoro; ao recolher,
 a contagem permanece visível. O término ainda não tem alerta sonoro.
-Agents, pets e integrações de mídia/áudio ainda não foram portados.
+O player usa as sessões de mídia do Windows: faixa, artista, álbum, capa,
+reproduzir/pausar, anterior/próxima e barra de posição. Controles não
+oferecidos pelo aplicativo ficam desabilitados; streams sem duração não têm
+seek. Com mais de uma sessão, clique no nome do aplicativo para trocar o
+player. Na ilha recolhida, mídia tocando mostra capa e barras animadas;
+o timer continua tendo prioridade e tela cheia mantém a ilha escondida.
+Ao pausar ou avançar, o modo compacto tolera até 4 s de interrupção antes de
+recolher, como no Linux, evitando encolhidas durante seek e troca de faixa.
+No hover, a capa cresce de 24 para 28 px e a wave ganha 12% de altura,
+acompanhando a mola da ilha. A wave usa a cor de destaque da capa, com azul
+como fallback para imagens neutras. O novo hover respeita a preferência de
+animação do Windows consultada ao iniciar; o ritmo das barras não muda.
+Somente aplicativos que publicam controles de mídia no Windows aparecem.
+As capas vêm do Windows; a ilha não busca imagens na internet.
+Agents, pets e mixer de áudio ainda não foram portados.
 Leitores de tela ainda não têm suporte aos controles: habilitar `a11y` na
 revisão atual falha no adaptador Windows de `accesskit_winit` com `E0782`.
 Os botões podem ser percorridos por Tab; Esc recolhe a ilha.
@@ -59,6 +73,12 @@ cargo test -p ilha-windows --locked
 cargo clippy -p ilha-windows --all-targets --locked -- -D warnings
 cargo fmt --all --check
 powershell.exe -NoProfile -File scripts/test_windows.ps1
+```
+
+Consulta opcional às sessões reais do Windows (somente leitura):
+
+```powershell
+cargo test -p ilha-windows --locked media::tests::live_session_snapshot -- --ignored --nocapture
 ```
 
 Compile cada aplicativo no seu sistema, selecionando seu pacote; não use

@@ -96,7 +96,7 @@ const TREND_HEIGHT: f32 = 40.0;
 /// Ondinhas do modo mídia: intervalo entre quadros (~20 fps) e cor quando a
 /// capa não tem cor.
 const WAVE_FRAME: Duration = Duration::from_millis(50);
-const WAVE_DEFAULT: Color = Color::from_rgb(0.35, 0.7, 1.0);
+const WAVE_DEFAULT: Color = wave::DEFAULT_COLOR;
 /// Laranja do Claude, para o indicador de atividade.
 const CLAUDE_ORANGE: Color = mascot::body_color(Provider::Claude);
 /// Tamanho do pixel de arte do mascote na ilha fechada e na página do Claude.
@@ -732,12 +732,11 @@ impl Ilha {
 
         // Se o player sumiu durante a tolerância, continua mostrando a
         // última faixa (pausada) em vez de esvaziar a ilha.
-        let shown = match (media, &self.media) {
-            (None, Some(old)) if self.linger.is_some() => Some(Media {
-                playing: false,
-                ..old.clone()
-            }),
-            (media, _) => media,
+        // Aberta, a escolha manual de outro player pausado continua valendo.
+        let shown = if self.linger.is_some() && (!self.open || media.is_none()) {
+            media::during_linger(media, self.media.as_ref())
+        } else {
+            media
         };
         tasks.push(self.show_media(shown));
         Task::batch(tasks)
@@ -3564,7 +3563,7 @@ async fn load_art(path: PathBuf) -> Message {
                 ::image::imageops::FilterType::Triangle,
             )
             .into_rgba8();
-        let accent = accent_color(&square);
+        let accent = wave::accent_color(&square);
         Some(Art {
             handle: image::Handle::from_rgba(ART_PIXELS, ART_PIXELS, square.into_raw()),
             accent,
@@ -3574,27 +3573,6 @@ async fn load_art(path: PathBuf) -> Message {
     .ok()
     .flatten();
     Message::ArtLoaded(path, handle)
-}
-
-/// Cor de destaque da capa: média puxando para os pixels mais saturados e
-/// clareada, para aparecer sobre o preto. Capa sem cor (cinza) = azul padrão.
-fn accent_color(img: &::image::RgbaImage) -> Color {
-    let (mut sum, mut weight) = ([0.0f32; 3], 0.0f32);
-    for px in img.pixels().step_by(5) {
-        let [r, g, b, _] = px.0.map(|c| f32::from(c) / 255.0);
-        let chroma = r.max(g).max(b) - r.min(g).min(b);
-        let w = chroma * chroma;
-        sum[0] += r * w;
-        sum[1] += g * w;
-        sum[2] += b * w;
-        weight += w;
-    }
-    if weight < 1.0 {
-        return WAVE_DEFAULT;
-    }
-    let [r, g, b] = sum.map(|c| c / weight);
-    let scale = 0.95 / r.max(g).max(b).max(0.01);
-    Color::from_rgb(r * scale, g * scale, b * scale)
 }
 
 /// Capa já recortada.

@@ -5,6 +5,7 @@ use cosmic::iced::{self, Color, Event, Length, Size, Subscription, Task, keyboar
 use cosmic::widget::{container, mouse_area};
 
 use crate::anim::{IslandAnim, Motion};
+use crate::media::{self, Action, Player, Track};
 use crate::native::NativeWindow;
 use crate::shape::IslandShape;
 use crate::timer::{Kind, Timer};
@@ -21,6 +22,12 @@ const HIDDEN: (f32, f32) = (120.0, 0.0);
 const FADE_HEIGHT: f32 = 24.0;
 /// Espera ao sair da tela cheia antes de a ilha voltar.
 const RESTORE_DELAY: Duration = Duration::from_millis(250);
+/// Quanto o aviso de timer concluído fica na ilha fechada (como no COSMIC).
+const NOTICE_DURATION: Duration = Duration::from_secs(3);
+/// Depois de um seek, a barra mostra o ponto escolhido até o player confirmar
+/// (posição a menos de `SEEK_MATCH` dele) ou passar este tempo.
+const SEEK_CONFIRM: Duration = Duration::from_secs(2);
+const SEEK_MATCH: Duration = Duration::from_millis(1500);
 
 /// Silhueta com opacidade: some esmaecendo em vez de virar uma linha.
 struct Island {
@@ -73,6 +80,58 @@ pub fn run() -> iced::Result {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn manual_player_choice_applies_only_while_open() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![
+            player("a", true),
+            player("b", false),
+        ])));
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::NextPlayer);
+        assert_eq!(ilha.player().unwrap().id, "b");
+        ilha.set_open(false).unwrap();
+        assert_eq!(ilha.player().unwrap().id, "a");
+        assert!(
+            ilha.compact_media()
+                .is_some_and(|p| p.id == "a" && p.playing)
+        );
+        // Pausado, a escolha não volta ao reabrir.
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.player().unwrap().id, "a");
+    }
+
+    #[test]
+    fn released_seek_shows_the_new_position_until_the_player_confirms() {
+        use crate::media::tests::{at, player, update};
+        let (mut ilha, _) = Ilha::new();
+        let paused = player("a", false);
+        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Seek(0.5));
+        let _ = ilha.update(Message::SeekReleased);
+        let shown = |ilha: &Ilha| ilha.seek_position(ilha.player().unwrap());
+        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
+        // Leitura antiga (20 s) não desfaz o seek.
+        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
+        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
+        let _ = ilha.update(Message::Media(update(vec![at(
+            paused,
+            Duration::from_secs(60),
+        )])));
+        assert_eq!(shown(&ilha), None);
+        // Sem confirmação, o tique encerra a espera depois de SEEK_CONFIRM.
+        let _ = ilha.update(Message::Seek(0.9));
+        let _ = ilha.update(Message::SeekReleased);
+        assert!(ilha.seek_sent.is_some());
+        if let Some((.., at)) = &mut ilha.seek_sent {
+            *at -= SEEK_CONFIRM;
+        }
+        let _ = ilha.update(Message::MediaTick);
+        assert!(ilha.seek_sent.is_none());
+    }
 
     #[test]
     fn opening_and_closing_settle_without_continuous_animation() {
@@ -140,14 +199,27 @@ mod tests {
     }
 
     #[test]
-    fn completed_timer_keeps_result_without_opening_or_stealing_focus() {
+    fn finished_timer_notifies_without_opening_and_pomodoro_chains_break() {
         let (mut ilha, _) = Ilha::new();
         let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
         let _ = ilha.update(Message::Tick);
-        assert!(ilha.timer.unwrap().done(SystemTime::now()));
-        assert!(!ilha.open);
-        let _ = ilha.update(Message::Cancel);
         assert!(ilha.timer.is_none());
+        assert_eq!(ilha.notice, Some("Tempo esgotado"));
+        assert!(!ilha.open);
+        assert_eq!(ilha.target_size().0, 320.0, "o aviso usa a ilha larga");
+        let _ = ilha.update(Message::NoticeExpired);
+        assert_eq!(ilha.notice, None);
+
+        let _ = ilha.update(Message::Start(Kind::Focus, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert_eq!(ilha.timer.map(|timer| timer.kind), Some(Kind::Break));
+        assert_eq!(ilha.notice, Some("Hora da pausa"));
+
+        // Aberta, a página já mostra: sem aviso.
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert_eq!(ilha.notice, None);
     }
 }
 
@@ -165,6 +237,16 @@ pub(crate) struct Ilha {
     last_frame: Option<Instant>,
     pub page: Page,
     pub timer: Option<Timer>,
+    /// Aviso de timer concluído na ilha fechada ("Tempo esgotado"...).
+    notice: Option<&'static str>,
+    pub media: Option<media::Update>,
+    media_linger: media::Linger,
+    media_selection: media::Selection,
+    pinned: Option<String>,
+    pub seek_drag: Option<(String, Track, f32)>,
+    /// Seek enviado: sessão, faixa, posição pedida e quando.
+    seek_sent: Option<(String, Track, Duration, Instant)>,
+    pub wave_start: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,8 +270,15 @@ pub(crate) enum Message {
     Pause,
     Cancel,
     Tick,
+    NoticeExpired,
     Fullscreen(bool),
     Restore,
+    Media(media::Update),
+    MediaCommand(Action),
+    NextPlayer,
+    Seek(f32),
+    SeekReleased,
+    MediaTick,
 }
 
 impl Ilha {
@@ -223,6 +312,14 @@ impl Ilha {
                 last_frame: None,
                 page: Page::Home,
                 timer: None,
+                notice: None,
+                media: None,
+                media_linger: media::Linger::default(),
+                media_selection: media::Selection::default(),
+                pinned: None,
+                seek_drag: None,
+                seek_sent: None,
+                wave_start: Instant::now(),
             },
             task.then(|id| window::run_with_handle(id, NativeWindow::new).map(Message::Ready)),
         )
@@ -248,6 +345,118 @@ impl Ilha {
             }
             Message::Ready(Err(err)) => Err(err),
             Message::Quit => return iced::exit(),
+            Message::Media(update) => {
+                let old_size = self.target_size();
+                if let (Some(pinned), Some(old)) = (&self.pinned, &self.media)
+                    && media::other_started(&old.players, &update.players, pinned)
+                {
+                    self.pinned = None;
+                }
+                self.media = Some(update);
+                self.update_media_selection(Instant::now());
+                let player = self.player().cloned();
+                self.media_linger.update(player.as_ref(), Instant::now());
+                if self.seek_drag.as_ref().is_some_and(|(id, track, _)| {
+                    !self.player().is_some_and(|player| {
+                        player.id == *id && player.track == *track && player.seek
+                    })
+                }) {
+                    self.seek_drag = None;
+                }
+                // A leitura logo após o seek costuma vir com a posição antiga.
+                let confirmed = self.player().is_none_or(|player| {
+                    self.seek_position(player)
+                        .is_none_or(|shown| player.position().abs_diff(shown) < SEEK_MATCH)
+                });
+                if confirmed {
+                    self.seek_sent = None;
+                }
+                if old_size != self.target_size() {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
+                Ok(())
+            }
+            Message::MediaCommand(action) => {
+                if let Some(update) = &self.media
+                    && let Some(player) = self.player()
+                {
+                    let result = update.controller.send(&player.id, &player.track, action);
+                    if let Some(update) = &mut self.media {
+                        update.error = result.err();
+                    }
+                }
+                Ok(())
+            }
+            Message::NextPlayer => {
+                if let Some(update) = &self.media {
+                    let next = self
+                        .player()
+                        .and_then(|player| {
+                            update
+                                .players
+                                .iter()
+                                .position(|other| other.id == player.id)
+                        })
+                        .map_or(0, |index| (index + 1) % update.players.len());
+                    self.pinned = update.players.get(next).map(|player| player.id.clone());
+                    self.media_selection
+                        .choose(update.players.get(next).cloned());
+                    self.seek_drag = None;
+                }
+                Ok(())
+            }
+            Message::Seek(fraction) => {
+                if fraction.is_finite()
+                    && let Some(player) = self.player()
+                    && player.seek
+                {
+                    self.seek_drag = Some((
+                        player.id.clone(),
+                        player.track.clone(),
+                        fraction.clamp(0.0, 1.0),
+                    ));
+                }
+                Ok(())
+            }
+            Message::SeekReleased => {
+                if let Some((id, track, fraction)) = self.seek_drag.take()
+                    && let Some(update) = &mut self.media
+                {
+                    let result = update.controller.send(&id, &track, Action::Seek(fraction));
+                    update.error = result.as_ref().err().cloned();
+                    // Como no COSMIC: mostra já a nova posição, sem voltar à antiga.
+                    let length = self
+                        .player()
+                        .filter(|player| player.id == id && player.track == track)
+                        .and_then(|player| player.length);
+                    self.seek_sent = length.filter(|_| result.is_ok()).map(|length| {
+                        (
+                            id,
+                            track,
+                            length.mul_f64(f64::from(fraction)),
+                            Instant::now(),
+                        )
+                    });
+                }
+                Ok(())
+            }
+            Message::MediaTick => {
+                if self.media_selection.pending() {
+                    self.update_media_selection(Instant::now());
+                }
+                if self.media_linger.expire(Instant::now()) {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
+                // Sem confirmação (seek recusado, pausado): volta à posição real.
+                if self
+                    .seek_sent
+                    .as_ref()
+                    .is_some_and(|(.., at)| at.elapsed() >= SEEK_CONFIRM)
+                {
+                    self.seek_sent = None;
+                }
+                Ok(())
+            }
             // Como no COSMIC: tela cheia recolhe e esconde a ilha.
             Message::Fullscreen(on) => {
                 // Saindo, a volta espera `RESTORE_DELAY` (ver `Restore`).
@@ -300,10 +509,29 @@ impl Ilha {
                 }
                 Ok(())
             }
+            // Como no COSMIC: ao acabar, som, aviso na ilha fechada e, no
+            // pomodoro, a pausa emendada; o timer simples se encerra.
             Message::Tick => {
                 let now = SystemTime::now();
                 if let Some(timer) = self.timer.filter(|timer| timer.done(now)) {
-                    self.timer = timer.next(now).or(Some(timer));
+                    self.timer = timer.next(now);
+                    crate::native::alert();
+                    // Aberta, a página já mostra; o aviso só fecharia ela.
+                    if !self.open {
+                        self.notice = Some(match timer.kind {
+                            Kind::Plain => "Tempo esgotado",
+                            Kind::Focus => "Hora da pausa",
+                            Kind::Break => "Pausa acabou",
+                        });
+                        self.anim.set_target(self.target_size(), Motion::SOFT);
+                    }
+                }
+                Ok(())
+            }
+            Message::NoticeExpired => {
+                self.notice = None;
+                if !self.open {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
                 }
                 Ok(())
             }
@@ -366,6 +594,20 @@ impl Ilha {
             native.set_open(open)?;
         }
         self.open = open;
+        // Como no COSMIC: a escolha de um player pausado acaba ao fechar.
+        if !open && !self.player().is_some_and(|player| player.playing) {
+            self.pinned = None;
+        }
+        // A escolha manual só vale aberta: refaz já, sem esperar outro aviso do Windows.
+        self.update_media_selection(Instant::now());
+        if open {
+            // Aberta, a página do timer mostra o estado; o aviso sai.
+            self.notice = None;
+        } else {
+            self.seek_drag = None;
+            let player = self.player().cloned();
+            self.media_linger.update(player.as_ref(), Instant::now());
+        }
         if open {
             self.page = Page::Home;
         }
@@ -381,16 +623,63 @@ impl Ilha {
         if self.open {
             return OPEN;
         }
-        let (w, h) = if self.timer.is_some() {
-            (320.0, 32.0)
-        } else {
-            CLOSED
-        };
+        let (w, h) = self.closed_size();
         if self.hovered {
             (w + HOVER_GROW.0, h + HOVER_GROW.1)
         } else {
             (w, h)
         }
+    }
+
+    /// Fechada, sem o hover.
+    fn closed_size(&self) -> (f32, f32) {
+        if self.timer.is_some() || self.notice.is_some() || self.compact_media().is_some() {
+            (320.0, 32.0)
+        } else {
+            CLOSED
+        }
+    }
+
+    pub fn player(&self) -> Option<&Player> {
+        self.media_selection.player()
+    }
+
+    fn update_media_selection(&mut self, now: Instant) {
+        if let Some(update) = &self.media {
+            self.media_selection.update(
+                &update.players,
+                if self.open {
+                    self.pinned.as_deref()
+                } else {
+                    None
+                },
+                update.current.as_deref(),
+                now,
+            );
+        }
+    }
+
+    /// Posição pedida no último seek enquanto o player não confirma.
+    pub fn seek_position(&self, player: &Player) -> Option<Duration> {
+        let (id, track, target, at) = self.seek_sent.as_ref()?;
+        let elapsed = at.elapsed();
+        if *id != player.id || *track != player.track || elapsed >= SEEK_CONFIRM {
+            return None;
+        }
+        let position = if player.playing {
+            *target + elapsed
+        } else {
+            *target
+        };
+        Some(
+            player
+                .length
+                .map_or(position, |length| position.min(length)),
+        )
+    }
+
+    pub fn compact_media(&self) -> Option<&Player> {
+        self.media_linger.player()
     }
 
     fn running(&self) -> bool {
@@ -414,6 +703,9 @@ impl Ilha {
         crate::anim::smoothstep(0.0, 1.0, self.reveal)
     }
 
+    /// Pixels inteiros: com o contorno em frações de pixel, o renderer (que só
+    /// repinta o que mudou, em retângulos inteiros) deixava a linha parcial da
+    /// borda antiga sob a ilha depois de encolher.
     fn shape(&self) -> IslandShape {
         let (width, height) = self.anim.size();
         IslandShape { width, height }
@@ -451,6 +743,7 @@ impl Ilha {
         let mut subscriptions = vec![
             events,
             Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
+            Subscription::run(media::watch).map(Message::Media),
         ];
         if self.restoring {
             subscriptions.push(iced::time::every(RESTORE_DELAY).map(|_| Message::Restore));
@@ -458,9 +751,23 @@ impl Ilha {
         if self.running() {
             subscriptions.push(window::frames().map(|_| Message::Frame));
         }
-        if self.timer.is_some_and(|timer| {
-            !timer.paused() && (timer.kind == Kind::Focus || !timer.done(SystemTime::now()))
-        }) {
+        if self.media_linger.pending() || self.media_selection.pending() || self.seek_sent.is_some()
+        {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(100)).map(|_| Message::MediaTick));
+        } else if !self.fullscreen && self.player().is_some_and(|player| player.playing) {
+            let interval = if !self.open && self.timer.is_none() {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_secs(1)
+            };
+            subscriptions.push(iced::time::every(interval).map(|_| Message::MediaTick));
+        }
+        if self.notice.is_some() {
+            subscriptions.push(iced::time::every(NOTICE_DURATION).map(|_| Message::NoticeExpired));
+        }
+        // Um tique por segundo, só enquanto corre (o fim se encerra no tique).
+        if self.timer.is_some_and(|timer| !timer.paused()) {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
         } else if self.open {
             subscriptions.push(iced::time::every(Duration::from_secs(60)).map(|_| Message::Tick));
@@ -494,7 +801,20 @@ impl Ilha {
                     .into(),
             );
         }
-        if reveal < 1.0 && self.timer.is_some() {
+        // O aviso passa na frente do contador e do player, como no COSMIC.
+        if let Some(notice) = self.notice.filter(|_| reveal < 1.0) {
+            layers.push(
+                container(crate::view::timer_notice(
+                    notice,
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                ))
+                .width(Length::Fill)
+                .height(CLOSED.1)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        } else if reveal < 1.0 && self.timer.is_some() {
             layers.push(
                 container(crate::view::countdown(
                     self,
@@ -503,6 +823,25 @@ impl Ilha {
                 .width(Length::Fill)
                 // Altura atual: no hover (38 px) continua centrado.
                 .height(height)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if reveal < 1.0
+            && self.timer.is_none()
+            && self.notice.is_none()
+            && self.compact_media().is_some()
+        {
+            layers.push(
+                container(crate::view::compact_player(
+                    self,
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                ))
+                .width(Length::Fill)
+                // Faixa fixa da ilha fechada: no hover ela cresce para baixo e
+                // o conteúdo não se mexe.
+                .height(CLOSED.1)
                 .align_x(iced::Alignment::Center)
                 .align_y(iced::Alignment::Center)
                 .into(),

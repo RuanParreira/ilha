@@ -2674,8 +2674,10 @@ name = "ilha-windows"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "image",
  "libcosmic",
  "lyon_path",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
 ]
 

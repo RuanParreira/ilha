@@ -203,6 +203,27 @@ pub fn pick<'a>(players: &'a [Media], pinned: Option<&str>) -> Option<&'a Media>
         .or_else(|| players.first())
 }
 
+/// Durante a tolerância, um player antigo pausado não substitui a última faixa.
+pub fn during_linger(current: Option<Media>, previous: Option<&Media>) -> Option<Media> {
+    current
+        .filter(|media| {
+            media.playing
+                || previous.is_none_or(|old| {
+                    media.bus_name == old.bus_name
+                        && media.title == old.title
+                        && media.artist == old.artist
+                        && media.album == old.album
+                        && media.seek_id == old.seek_id
+                })
+        })
+        .or_else(|| {
+            previous.map(|old| Media {
+                playing: false,
+                ..old.clone()
+            })
+        })
+}
+
 /// Algum player além de `pinned` começou a tocar agora? Aí a escolha cai: o
 /// que acabou de começar é o que interessa. Lista antiga vazia (partida,
 /// leitura que falhou) não diz quem começou.
@@ -379,5 +400,53 @@ mod tests {
         assert_eq!(next_player(&list, "a").unwrap().bus_name, "b");
         assert_eq!(next_player(&list, "b").unwrap().bus_name, "a");
         assert!(next_player(&list, "x").is_none());
+    }
+
+    #[test]
+    fn linger_does_not_restore_a_paused_video_after_another_audio_stops() {
+        let mut audio = player("audio", true);
+        audio.title = "Áudio novo".into();
+        for bus_name in ["video", "audio"] {
+            let mut old_video = player(bus_name, false);
+            old_video.title = "Vídeo antigo".into();
+            let shown = during_linger(Some(old_video), Some(&audio)).unwrap();
+            assert_eq!(shown.bus_name, audio.bus_name);
+            assert_eq!(shown.title, audio.title);
+            assert!(!shown.playing);
+        }
+        assert_eq!(
+            during_linger(None, Some(&audio)).unwrap().title,
+            audio.title
+        );
+    }
+
+    #[test]
+    fn linger_keeps_same_track_updates_and_accepts_a_new_playing_track() {
+        let mut previous = player("browser", true);
+        previous.title = "Faixa".into();
+        previous.seek_id = Some("/track/one".into());
+        let mut paused = previous.clone();
+        paused.playing = false;
+        paused.art = Some(PathBuf::from("nova-capa.png"));
+        assert_eq!(
+            during_linger(Some(paused.clone()), Some(&previous)),
+            Some(paused.clone())
+        );
+
+        paused.seek_id = Some("/track/two".into());
+        assert_eq!(
+            during_linger(Some(paused.clone()), Some(&previous))
+                .unwrap()
+                .seek_id,
+            previous.seek_id
+        );
+        paused.playing = true;
+        assert_eq!(
+            during_linger(Some(paused.clone()), Some(&previous)),
+            Some(paused.clone())
+        );
+        paused.playing = false;
+        assert_eq!(during_linger(Some(paused.clone()), None), Some(paused));
+        assert!(during_linger(None, None).is_none());
     }
 }
