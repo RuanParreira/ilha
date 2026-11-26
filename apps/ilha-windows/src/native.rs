@@ -93,6 +93,45 @@ pub struct NativeWindow {
 }
 
 impl NativeWindow {
+    pub fn drag_file(&self, path: &std::path::Path) -> Result<bool, String> {
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize};
+        use windows::Win32::UI::Shell::SHDoDragDrop;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        if !path.is_absolute() || !(path.is_file() || path.is_dir()) {
+            return Err(
+                "Este item não está disponível. Verifique se ele foi movido ou removido.".into(),
+            );
+        }
+        // SAFETY: consulta o estado físico antes de iniciar um arrasto solicitado pelo usuário.
+        if unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON)) } >= 0 {
+            return Ok(false);
+        }
+        // SAFETY: executado no thread da janela; cada inicialização OLE bem-sucedida é balanceada abaixo.
+        unsafe { OleInitialize(None) }
+            .map_err(|_| "Não foi possível iniciar o arrasto de arquivos.".to_owned())?;
+        let result = (|| -> windows::core::Result<bool> {
+            let data = file_data_object(path)?;
+            // SAFETY: o Shell mantém os objetos vivos durante o loop modal e fornece IDropSource.
+            let effect = unsafe {
+                SHDoDragDrop(
+                    Some(windows::Win32::Foundation::HWND(self.hwnd as _)),
+                    &data,
+                    None,
+                    // Só cópia: mover tiraria o original da pasta dele sem o usuário notar.
+                    DROPEFFECT_COPY,
+                )?
+            };
+            Ok(effect == DROPEFFECT_COPY)
+        })();
+        unsafe {
+            OleUninitialize();
+        }
+        result.map_err(|err| {
+            tracing::warn!(%err, "arrasto de arquivo recusado pelo Windows");
+            "Não foi possível arrastar este item. Tente novamente.".into()
+        })
+    }
+
     pub fn new(handle: WindowHandle<'_>) -> Result<Self, String> {
         let RawWindowHandle::Win32(handle) = handle.as_raw() else {
             return Err("handle da janela não é Win32".into());
@@ -329,6 +368,26 @@ impl NativeWindow {
         let behind = (now - info.qpcVBlank as i64).rem_euclid(period);
         let wait = (period - behind) as f64 / freq as f64;
         std::thread::sleep(std::time::Duration::from_secs_f64(wait.min(0.05)));
+    }
+}
+
+fn file_data_object(
+    path: &std::path::Path,
+) -> windows::core::Result<windows::Win32::System::Com::IDataObject> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if !path.is_absolute() || wide.contains(&0) {
+        return Err(windows::core::Error::from_hresult(
+            windows::Win32::Foundation::E_INVALIDARG,
+        ));
+    }
+    let wide: Vec<u16> = wide.into_iter().chain(Some(0)).collect();
+    // SAFETY: caminho UTF-16 terminado em NUL, válido até o Shell criar seu próprio objeto.
+    unsafe {
+        let item: IShellItem =
+            SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None)?;
+        item.BindToHandler(None, &BHID_DataObject)
     }
 }
 
@@ -590,6 +649,40 @@ fn error(api: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "consulta o objeto de arquivo nativo do Shell Windows"]
+    fn shell_file_drag_exposes_hdrop_for_a_unicode_path_without_changing_the_file() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{CF_HDROP, OleInitialize, OleUninitialize};
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("ilha-arrasto-Ação com espaços-{stamp}.txt"));
+        std::fs::write(&path, "original intacto").unwrap();
+        unsafe {
+            OleInitialize(None).unwrap();
+        }
+        {
+            let data = file_data_object(&path).unwrap();
+            let format = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+                ..Default::default()
+            };
+            unsafe {
+                data.QueryGetData(&format).ok().unwrap();
+            }
+        }
+        unsafe {
+            OleUninitialize();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original intacto");
+        std::fs::remove_file(path).unwrap();
+    }
     use windows_sys::Win32::Graphics::Gdi::PtInRegion;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, IsWindowVisible, WS_POPUP,

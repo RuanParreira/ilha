@@ -1,4 +1,7 @@
+use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{Local, NaiveDate};
 
 use cosmic::iced::widget::stack;
 use cosmic::iced::{self, Color, Event, Length, Size, Subscription, Task, keyboard, mouse, window};
@@ -24,6 +27,9 @@ const FADE_HEIGHT: f32 = 24.0;
 const RESTORE_DELAY: Duration = Duration::from_millis(250);
 /// Quanto o aviso de timer concluído fica na ilha fechada (como no COSMIC).
 const NOTICE_DURATION: Duration = Duration::from_secs(3);
+/// Quanto o painel fica sendo desenhado invisível depois de iniciar.
+const WARM_UP: Duration = Duration::from_millis(500);
+const TRAY_LEAVE_DELAY: Duration = Duration::from_millis(350);
 /// Depois de um seek, a barra mostra o ponto escolhido até o player confirmar
 /// (posição a menos de `SEEK_MATCH` dele) ou passar este tempo.
 const SEEK_CONFIRM: Duration = Duration::from_secs(2);
@@ -58,6 +64,29 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
     }
 }
 pub const OPEN: (f32, f32) = (672.0, 176.0);
+pub const CALENDAR: (f32, f32) = (672.0, 296.0);
+/// Tarefas: um pouco mais alta que a ilha aberta, para respirar entre campo e lista.
+pub const TODO: (f32, f32) = (672.0, 220.0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Notice {
+    Timer(&'static str),
+    Agenda(crate::calendar_panel::Alert),
+}
+
+impl Notice {
+    /// Quanto fica na ilha fechada: o "agora" fica mais, para não passar
+    /// despercebido (com o mouse em cima, não sai; ver `NoticeExpired`).
+    fn duration(&self) -> Duration {
+        use crate::calendar_panel::Alert;
+        match self {
+            Notice::Timer(_) => NOTICE_DURATION,
+            Notice::Agenda(Alert::Soon { .. }) => Duration::from_secs(6),
+            Notice::Agenda(Alert::Today(_)) => Duration::from_secs(8),
+            Notice::Agenda(Alert::Now(_)) => Duration::from_secs(10),
+        }
+    }
+}
 /// Mesmos tempos do crossfade de `anim.rs`: entra devagar, sai rápido.
 const REVEAL_IN_SECS: f32 = 0.42;
 const REVEAL_OUT_SECS: f32 = 0.22;
@@ -80,6 +109,53 @@ pub fn run() -> iced::Result {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn opening_over_an_agenda_notice_shows_the_calendar() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.notice = Some(Notice::Agenda(crate::calendar_panel::Alert::Now(
+            "Dentista".into(),
+        )));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Calendar);
+        assert_eq!(ilha.calendar.picked, Local::now().date_naive());
+        ilha.set_open(false).unwrap();
+        ilha.set_open(true).unwrap();
+        assert_ne!(ilha.page, Page::Calendar, "sem aviso, abre como sempre");
+    }
+
+    #[test]
+    fn escape_closes_the_event_form_before_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Calendar));
+        let _ = ilha.update(Message::CalendarCompose(true));
+        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
+        let _ = ilha.update(Message::Escape);
+        assert!(ilha.open && !ilha.calendar.composing);
+        assert!(
+            ilha.calendar.draft_title.is_empty(),
+            "cancelar descarta o rascunho"
+        );
+        let _ = ilha.update(Message::Escape);
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn page_switch_crossfades_from_the_old_page_only_while_open() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Timer));
+        assert_eq!(ilha.leaving, Some(Page::Home));
+        assert_eq!(ilha.anim.fade_out(), 1.0);
+        ilha.set_open(false).unwrap();
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.leaving, None, "abrir não esmaece página antiga");
+        let _ = ilha.update(Message::Close);
+        let _ = ilha.update(Message::TrayEnter);
+        assert_eq!(ilha.page, Page::Tray);
+        assert_eq!(ilha.leaving, None, "bandeja aberta pelo arrasto");
+    }
 
     #[test]
     fn manual_player_choice_applies_only_while_open() {
@@ -204,7 +280,7 @@ mod tests {
         let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
         let _ = ilha.update(Message::Tick);
         assert!(ilha.timer.is_none());
-        assert_eq!(ilha.notice, Some("Tempo esgotado"));
+        assert_eq!(ilha.notice, Some(Notice::Timer("Tempo esgotado")));
         assert!(!ilha.open);
         assert_eq!(ilha.target_size().0, 320.0, "o aviso usa a ilha larga");
         let _ = ilha.update(Message::NoticeExpired);
@@ -213,13 +289,71 @@ mod tests {
         let _ = ilha.update(Message::Start(Kind::Focus, Duration::ZERO));
         let _ = ilha.update(Message::Tick);
         assert_eq!(ilha.timer.map(|timer| timer.kind), Some(Kind::Break));
-        assert_eq!(ilha.notice, Some("Hora da pausa"));
+        assert_eq!(ilha.notice, Some(Notice::Timer("Hora da pausa")));
 
         // Aberta, a página já mostra: sem aviso.
         ilha.set_open(true).unwrap();
         let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
         let _ = ilha.update(Message::Tick);
         assert_eq!(ilha.notice, None);
+    }
+
+    #[test]
+    fn calendar_resizes_and_navigation_preserves_the_agenda_and_draft() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let start = Instant::now();
+        for (index, page, size) in [
+            (0, Page::Calendar, CALENDAR),
+            (1, Page::Home, OPEN),
+            (2, Page::Calendar, CALENDAR),
+        ] {
+            let _ = ilha.update(Message::Page(page));
+            for frame in 0..180 {
+                ilha.step(start + Duration::from_millis((index * 180 + frame) * 16));
+            }
+            assert_eq!(ilha.anim.size(), size);
+            assert!(!ilha.running());
+        }
+        let day = Local::now().date_naive();
+        ilha.calendar.agenda.add(crate::agenda::Entry {
+            date: day,
+            time: None,
+            title: "Compromisso existente".into(),
+            lead: None,
+        });
+        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
+        let _ = ilha.update(Message::CalendarMonth(1));
+        let _ = ilha.update(Message::CalendarToday);
+        assert_eq!(ilha.calendar.picked, day);
+        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+        let _ = ilha.update(Message::Page(Page::Home));
+        let _ = ilha.update(Message::Page(Page::Calendar));
+        assert_eq!(ilha.calendar.draft_title, "Rascunho");
+        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+    }
+
+    #[test]
+    fn file_hover_opens_the_tray_without_focus_and_cancelled_drag_closes_it() {
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::TrayEnter);
+        assert!(ilha.open && ilha.tray.auto_opened && ilha.tray.hovered);
+        assert_eq!(ilha.page, Page::Tray);
+        let _ = ilha.update(Message::Close);
+        assert!(ilha.open, "o arrasto ainda está sobre a ilha");
+        let _ = ilha.update(Message::TrayLeave);
+        let _ = ilha.update(Message::TrayEnter);
+        let _ = ilha.update(Message::TrayLeaveExpired);
+        assert!(ilha.open, "reentrar cancela o fechamento atrasado");
+        let _ = ilha.update(Message::TrayLeave);
+        let _ = ilha.update(Message::TrayLeaveExpired);
+        assert!(!ilha.open);
+        ilha.tray
+            .files
+            .add([PathBuf::from(r"C:\arquivo de teste.txt")]);
+        assert_eq!(ilha.closed_size(), (320.0, 32.0));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Tray);
     }
 }
 
@@ -231,14 +365,25 @@ pub(crate) struct Ilha {
     fullscreen: bool,
     /// Saiu da tela cheia; a ilha volta no próximo `Restore`.
     restoring: bool,
+    /// Logo após iniciar, o painel é desenhado invisível uma vez: o primeiro
+    /// desenho (fontes, glifos, ícones) levava ~45 ms e engasgava a 1ª abertura.
+    warm_up: bool,
+    /// Página que sai esmaecendo na troca (ver `IslandAnim::fade_out`).
+    leaving: Option<Page>,
     /// Progresso linear do conteúdo da ilha aberta (0 = sumiu, 1 = visível).
     /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
     reveal: f32,
     last_frame: Option<Instant>,
     pub page: Page,
+    pub calendar: crate::calendar_panel::State,
+    pub tray: crate::tray::State,
+    pub todo: crate::todo::State,
     pub timer: Option<Timer>,
     /// Aviso de timer concluído na ilha fechada ("Tempo esgotado"...).
-    notice: Option<&'static str>,
+    /// Também contém lembretes de compromisso, sem substituir um aviso de timer.
+    notice: Option<Notice>,
+    /// Avisos de agenda esperando a vez (ilha aberta ou outro aviso na tela).
+    notices: std::collections::VecDeque<crate::calendar_panel::Alert>,
     pub media: Option<media::Update>,
     media_linger: media::Linger,
     media_selection: media::Selection,
@@ -252,7 +397,10 @@ pub(crate) struct Ilha {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
+    Calendar,
     Timer,
+    Todo,
+    Tray,
 }
 
 #[derive(Debug, Clone)]
@@ -266,6 +414,36 @@ pub(crate) enum Message {
     Hover(bool),
     Focus(bool),
     Page(Page),
+    CalendarMonth(i32),
+    CalendarToday,
+    CalendarPick(NaiveDate),
+    CalendarTitle(String),
+    CalendarTimeToggle,
+    CalendarCompose(bool),
+    CalendarLead,
+    CalendarScrolled(f32),
+    Escape,
+    CalendarHour(String),
+    CalendarMinute(String),
+    CalendarAdd,
+    CalendarRemove(crate::agenda::Entry),
+    TrayEnter,
+    TrayLeave,
+    TrayLeaveExpired,
+    TrayDrop(Vec<PathBuf>),
+    TrayRemove(PathBuf),
+    TrayClear,
+    TrayScrolled(f32),
+    /// Roda do mouse sobre os cartões: rola para o lado.
+    TrayWheel(f32),
+    TodoDraft(String),
+    TodoAdd,
+    TodoToggle(usize),
+    TodoRemove(usize),
+    TodoClearDone,
+    TodoClearAll,
+    TodoScrolled(f32),
+    TrayDrag(PathBuf),
     Start(Kind, Duration),
     Pause,
     Cancel,
@@ -279,6 +457,7 @@ pub(crate) enum Message {
     Seek(f32),
     SeekReleased,
     MediaTick,
+    WarmedUp,
 }
 
 impl Ilha {
@@ -294,7 +473,7 @@ impl Ilha {
             level: window::Level::AlwaysOnTop,
             platform_specific: window::settings::PlatformSpecific {
                 skip_taskbar: true,
-                drag_and_drop: false,
+                drag_and_drop: true,
                 corner_preference: window::settings::platform::CornerPreference::DoNotRound,
                 ..Default::default()
             },
@@ -308,11 +487,17 @@ impl Ilha {
                 hovered: false,
                 fullscreen: false,
                 restoring: false,
+                warm_up: true,
+                leaving: None,
                 reveal: 0.0,
                 last_frame: None,
                 page: Page::Home,
+                calendar: crate::calendar_panel::State::new(Local::now().date_naive()),
+                tray: crate::tray::State::default(),
+                todo: crate::todo::State::default(),
                 timer: None,
                 notice: None,
+                notices: Default::default(),
                 media: None,
                 media_linger: media::Linger::default(),
                 media_selection: media::Selection::default(),
@@ -326,6 +511,20 @@ impl Ilha {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Qualquer outra ação na ilha desfaz o "confirmar limpeza" pendente.
+        if matches!(
+            message,
+            Message::TodoDraft(_)
+                | Message::TodoAdd
+                | Message::TodoToggle(_)
+                | Message::TodoRemove(_)
+                | Message::TodoClearDone
+                | Message::Page(_)
+                | Message::Close
+                | Message::Escape
+        ) {
+            self.todo.confirm_clear = false;
+        }
         let result = match message {
             Message::Ready(Ok(native)) => {
                 if let Err(err) = native.position() {
@@ -335,6 +534,9 @@ impl Ilha {
                     return iced::exit();
                 }
                 self.native = Some(native);
+                self.calendar.load();
+                self.tray.load();
+                self.todo.load();
                 // Tela cheia já avisada antes da janela existir: invisível ela
                 // não tem quadros, então nasce escondida em vez de piscar.
                 if self.fullscreen {
@@ -440,6 +642,10 @@ impl Ilha {
                 }
                 Ok(())
             }
+            Message::WarmedUp => {
+                self.warm_up = false;
+                Ok(())
+            }
             Message::MediaTick => {
                 if self.media_selection.pending() {
                     self.update_media_selection(Instant::now());
@@ -486,10 +692,182 @@ impl Ilha {
             }
             Message::Toggle if self.fullscreen => Ok(()),
             Message::Page(page) => {
+                if page == Page::Tray {
+                    self.tray.prune();
+                }
+                self.tray.auto_opened = false;
+                self.tray.close_pending = false;
                 if self.page != page {
+                    self.leaving = Some(self.page);
                     self.page = page;
+                    if page == Page::Calendar {
+                        self.calendar.month =
+                            crate::calendar::month_start(Local::now().date_naive(), 0);
+                    }
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
                     self.anim.restart_fade();
                 }
+                Ok(())
+            }
+            Message::TrayEnter => {
+                if !self.fullscreen {
+                    self.tray.enter();
+                    self.tray.prune();
+                    let was_open = self.open;
+                    if !self.open {
+                        self.tray.auto_opened = true;
+                        self.open = true;
+                        self.notice = None;
+                    }
+                    if self.page != Page::Tray {
+                        // Abrindo agora, não há página antiga na tela para esmaecer.
+                        self.leaving = was_open.then_some(self.page);
+                        self.page = Page::Tray;
+                        self.anim.restart_fade();
+                    }
+                    self.anim.set_target(self.target_size(), Motion::SNAPPY);
+                }
+                Ok(())
+            }
+            Message::TrayLeave => {
+                self.tray.leave();
+                Ok(())
+            }
+            Message::TrayLeaveExpired => {
+                if self.tray.close_pending && !self.tray.hovered {
+                    self.set_open(false)
+                } else {
+                    Ok(())
+                }
+            }
+            Message::TrayDrop(paths) => {
+                self.tray.hovered = false;
+                self.tray.close_pending = false;
+                self.tray.add(paths);
+                self.anim.set_target(self.target_size(), Motion::SOFT);
+                Ok(())
+            }
+            Message::TrayRemove(path) => {
+                self.tray.remove(&path);
+                Ok(())
+            }
+            Message::TodoDraft(text) => {
+                self.todo.draft = text;
+                Ok(())
+            }
+            Message::TodoAdd => {
+                self.todo.add();
+                Ok(())
+            }
+            Message::TodoToggle(index) => {
+                self.todo.toggle(index);
+                Ok(())
+            }
+            Message::TodoRemove(index) => {
+                self.todo.remove(index);
+                Ok(())
+            }
+            Message::TodoClearDone => {
+                self.todo.clear_done();
+                Ok(())
+            }
+            Message::TodoClearAll => {
+                if self.todo.confirm_clear {
+                    self.todo.clear_all();
+                } else {
+                    self.todo.confirm_clear = true;
+                }
+                Ok(())
+            }
+            Message::TodoScrolled(offset) => {
+                self.todo.scroll = offset;
+                Ok(())
+            }
+            Message::TrayScrolled(offset) => {
+                self.tray.scroll = offset;
+                Ok(())
+            }
+            Message::TrayWheel(dx) => {
+                return cosmic::iced::widget::scrollable::scroll_by(
+                    crate::view::tray_scroll_id(),
+                    cosmic::iced::widget::scrollable::AbsoluteOffset { x: dx, y: 0.0 },
+                );
+            }
+            Message::TrayClear => {
+                self.tray.clear();
+                Ok(())
+            }
+            Message::TrayDrag(path) => {
+                if self.tray.files.items.contains(&path)
+                    && let Some(native) = &self.native
+                {
+                    match native.drag_file(&path) {
+                        Ok(true) => self.tray.remove(&path),
+                        Ok(false) => {}
+                        Err(error) => self.tray.error = Some(error),
+                    }
+                }
+                Ok(())
+            }
+            Message::CalendarMonth(delta) => {
+                self.calendar.shift(delta);
+                Ok(())
+            }
+            Message::CalendarToday => {
+                self.calendar.today(Local::now().date_naive());
+                Ok(())
+            }
+            Message::CalendarPick(day) => {
+                self.calendar.picked = day;
+                self.calendar.bad_time = false;
+                Ok(())
+            }
+            Message::CalendarTitle(title) => {
+                self.calendar.draft_title = title;
+                Ok(())
+            }
+            Message::CalendarScrolled(offset) => {
+                self.calendar.scroll = offset;
+                Ok(())
+            }
+            Message::CalendarLead => {
+                self.calendar.cycle_lead();
+                Ok(())
+            }
+            Message::CalendarCompose(on) => {
+                self.calendar.composing = on;
+                self.calendar.bad_time = false;
+                if !on {
+                    self.calendar.cancel();
+                }
+                if on {
+                    return cosmic::widget::text_input::focus(crate::calendar_panel::title_id());
+                }
+                Ok(())
+            }
+            // Esc fecha primeiro o formulário do calendário; depois, a ilha.
+            Message::Escape if self.page == Page::Calendar && self.calendar.composing => {
+                return self.update(Message::CalendarCompose(false));
+            }
+            Message::Escape => return self.update(Message::Close),
+            Message::CalendarTimeToggle => {
+                self.calendar.toggle_time(Local::now().time());
+                Ok(())
+            }
+            Message::CalendarHour(value) => {
+                self.calendar.edit_time(true, value);
+                Ok(())
+            }
+            Message::CalendarMinute(value) => {
+                self.calendar.edit_time(false, value);
+                Ok(())
+            }
+            Message::CalendarAdd => {
+                self.calendar.add();
+                Ok(())
+            }
+            Message::CalendarRemove(entry) => {
+                self.calendar.remove(&entry);
                 Ok(())
             }
             Message::Start(kind, duration) => {
@@ -518,18 +896,35 @@ impl Ilha {
                     crate::native::alert();
                     // Aberta, a página já mostra; o aviso só fecharia ela.
                     if !self.open {
-                        self.notice = Some(match timer.kind {
+                        // O timer passa na frente; o aviso de agenda volta para a fila.
+                        if let Some(Notice::Agenda(alert)) = self.notice.take() {
+                            self.notices.push_front(alert);
+                        }
+                        self.notice = Some(Notice::Timer(match timer.kind {
                             Kind::Plain => "Tempo esgotado",
                             Kind::Focus => "Hora da pausa",
                             Kind::Break => "Pausa acabou",
-                        });
+                        }));
                         self.anim.set_target(self.target_size(), Motion::SOFT);
                     }
                 }
+                let alerts = self.calendar.reminders(Local::now().naive_local());
+                if alerts
+                    .iter()
+                    .any(|alert| matches!(alert, crate::calendar_panel::Alert::Now(_)))
+                {
+                    crate::native::alert();
+                }
+                // Nenhum se perde: vão para a fila e aparecem um de cada vez.
+                self.notices.extend(alerts);
+                self.show_next_notice();
                 Ok(())
             }
+            // Com o mouse em cima o aviso fica: sai no tique seguinte ao tirar.
+            Message::NoticeExpired if self.hovered => Ok(()),
             Message::NoticeExpired => {
                 self.notice = None;
+                self.show_next_notice();
                 if !self.open {
                     self.anim.set_target(self.target_size(), Motion::SOFT);
                 }
@@ -544,6 +939,7 @@ impl Ilha {
             }
             Message::Focus(_) => Ok(()),
             Message::Toggle => self.set_open(!self.open),
+            Message::Close if self.tray.hovered => Ok(()),
             Message::Close => self.set_open(false),
             Message::Frame => {
                 if let Some(native) = &self.native {
@@ -568,6 +964,9 @@ impl Ilha {
             Message::Hover(on) => {
                 // Encolhendo para esconder, o cursor pode cruzar a ilha.
                 self.hovered = on && !self.fullscreen;
+                if !on && self.tray.auto_opened && !self.tray.hovered {
+                    self.tray.close_pending = true;
+                }
                 if !self.open {
                     if on && let Some(native) = &mut self.native {
                         native.remember_focus();
@@ -594,12 +993,19 @@ impl Ilha {
             native.set_open(open)?;
         }
         self.open = open;
+        if !open {
+            self.tray.auto_opened = false;
+            self.tray.hovered = false;
+            self.tray.close_pending = false;
+        }
         // Como no COSMIC: a escolha de um player pausado acaba ao fechar.
         if !open && !self.player().is_some_and(|player| player.playing) {
             self.pinned = None;
         }
         // A escolha manual só vale aberta: refaz já, sem esperar outro aviso do Windows.
         self.update_media_selection(Instant::now());
+        // Abrir com um aviso de compromisso na tela leva ao dia dele.
+        let agenda_notice = open && matches!(self.notice, Some(Notice::Agenda(_)));
         if open {
             // Aberta, a página do timer mostra o estado; o aviso sai.
             self.notice = None;
@@ -609,8 +1015,24 @@ impl Ilha {
             self.media_linger.update(player.as_ref(), Instant::now());
         }
         if open {
-            self.page = Page::Home;
+            self.leaving = None;
+            // Ao abrir, some da bandeja o que foi apagado ou movido pelo Explorer.
+            self.tray.prune();
+            self.page = if !self.tray.files.items.is_empty()
+                && self.timer.is_none()
+                && self.compact_media().is_none()
+            {
+                Page::Tray
+            } else {
+                Page::Home
+            };
+            if agenda_notice {
+                self.page = Page::Calendar;
+                self.calendar.today(Local::now().date_naive());
+            }
         }
+        // Fechou: avisos que chegaram com ela aberta aparecem agora.
+        self.show_next_notice();
         self.anim.set_target(self.target_size(), Motion::SNAPPY);
         Ok(())
     }
@@ -621,7 +1043,7 @@ impl Ilha {
             return HIDDEN;
         }
         if self.open {
-            return OPEN;
+            return self.panel_size();
         }
         let (w, h) = self.closed_size();
         if self.hovered {
@@ -631,9 +1053,45 @@ impl Ilha {
         }
     }
 
+    /// Mostra o próximo aviso da fila se a ilha está fechada e livre.
+    fn show_next_notice(&mut self) {
+        if self.open || self.notice.is_some() {
+            return;
+        }
+        if let Some(alert) = self.notices.pop_front() {
+            self.notice = Some(Notice::Agenda(alert));
+            self.anim.set_target(self.target_size(), Motion::SOFT);
+        }
+    }
+
+    pub fn panel_size(&self) -> (f32, f32) {
+        Self::page_size(self.page)
+    }
+
+    /// Camada do painel no tamanho da página, centrada no topo.
+    fn centered(content: cosmic::Element<'_, Message>, page: Page) -> cosmic::Element<'_, Message> {
+        let (w, h) = Self::page_size(page);
+        container(container(content).width(w).height(h))
+            .width(Length::Fill)
+            .align_x(iced::Alignment::Center)
+            .into()
+    }
+
+    pub fn page_size(page: Page) -> (f32, f32) {
+        match page {
+            Page::Calendar => CALENDAR,
+            Page::Todo => TODO,
+            _ => OPEN,
+        }
+    }
+
     /// Fechada, sem o hover.
     fn closed_size(&self) -> (f32, f32) {
-        if self.timer.is_some() || self.notice.is_some() || self.compact_media().is_some() {
+        if self.timer.is_some()
+            || self.notice.is_some()
+            || self.compact_media().is_some()
+            || !self.tray.files.items.is_empty()
+        {
             (320.0, 32.0)
         } else {
             CLOSED
@@ -725,7 +1183,7 @@ impl Ilha {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
-            }) => Some(Message::Close),
+            }) => Some(Message::Escape),
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Tab),
                 modifiers,
@@ -733,6 +1191,9 @@ impl Ilha {
             }) => Some(Message::Focus(modifiers.shift())),
             Event::Window(window::Event::Unfocused) => Some(Message::Close),
             Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
+            Event::Window(window::Event::FileHovered(_)) => Some(Message::TrayEnter),
+            Event::Window(window::Event::FilesHoveredLeft) => Some(Message::TrayLeave),
+            Event::Window(window::Event::FileDropped(paths)) => Some(Message::TrayDrop(paths)),
             Event::Window(
                 window::Event::Rescaled(_) | window::Event::Resized(_) | window::Event::Moved(_),
             ) => Some(Message::Layout),
@@ -747,6 +1208,13 @@ impl Ilha {
         ];
         if self.restoring {
             subscriptions.push(iced::time::every(RESTORE_DELAY).map(|_| Message::Restore));
+        }
+        if self.warm_up {
+            subscriptions.push(iced::time::every(WARM_UP).map(|_| Message::WarmedUp));
+        }
+        if self.tray.close_pending {
+            subscriptions
+                .push(iced::time::every(TRAY_LEAVE_DELAY).map(|_| Message::TrayLeaveExpired));
         }
         if self.running() {
             subscriptions.push(window::frames().map(|_| Message::Frame));
@@ -763,12 +1231,18 @@ impl Ilha {
             };
             subscriptions.push(iced::time::every(interval).map(|_| Message::MediaTick));
         }
-        if self.notice.is_some() {
-            subscriptions.push(iced::time::every(NOTICE_DURATION).map(|_| Message::NoticeExpired));
+        if let Some(notice) = &self.notice {
+            subscriptions
+                .push(iced::time::every(notice.duration()).map(|_| Message::NoticeExpired));
         }
         // Um tique por segundo, só enquanto corre (o fim se encerra no tique).
         if self.timer.is_some_and(|timer| !timer.paused()) {
             subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
+        } else if let Some(at) = self.calendar.next_alert(Local::now().naive_local()) {
+            // Perto do próximo aviso, um tique por segundo; longe, um por minuto.
+            let close = at - Local::now().naive_local() <= chrono::TimeDelta::seconds(61);
+            let every = Duration::from_secs(if close { 1 } else { 60 });
+            subscriptions.push(iced::time::every(every).map(|_| Message::Tick));
         } else if self.open {
             subscriptions.push(iced::time::every(Duration::from_secs(60)).map(|_| Message::Tick));
         }
@@ -784,35 +1258,54 @@ impl Ilha {
         .width(Length::Fill)
         .height(Length::Fill);
         let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
-        let coverage = crate::anim::smoothstep(
-            0.85,
-            1.0,
-            ((width + 8.0) / OPEN.0).min((height + 8.0) / OPEN.1),
-        );
-        // fade_in só reinicia ao trocar de página com a ilha aberta.
+        // Conteúdo só aparece com a ilha quase do tamanho da página.
+        let coverage = |page: Page| {
+            let (w, h) = Self::page_size(page);
+            crate::anim::smoothstep(0.85, 1.0, ((width + 8.0) / w).min((height + 8.0) / h))
+        };
         let reveal = self.reveal_alpha();
-        let alpha = reveal * self.anim.fade_in() * coverage;
+        // Fechada, a região da janela recorta o painel; 1/255 não aparece.
+        let warm = |alpha: f32| {
+            if self.warm_up && alpha == 0.0 {
+                1.0 / 255.0
+            } else {
+                alpha
+            }
+        };
+        // Troca de página como no COSMIC: a antiga sai (fade_out) enquanto a
+        // nova entra (fade_in); as abas ficam paradas.
+        if let Some(old) = self.leaving {
+            let alpha = reveal * self.anim.fade_out() * coverage(old);
+            if alpha > 0.0 {
+                layers.push(Self::centered(crate::view::page(self, old, alpha), old));
+            }
+        }
+        let alpha = warm(reveal * coverage(self.page) * self.anim.fade_in());
         if alpha > 0.0 {
-            let content = crate::view::panel(self, alpha);
-            layers.push(
-                container(container(content).width(OPEN.0).height(OPEN.1))
-                    .width(Length::Fill)
-                    .align_x(iced::Alignment::Center)
-                    .into(),
-            );
+            layers.push(Self::centered(
+                crate::view::page(self, self.page, alpha),
+                self.page,
+            ));
+        }
+        // Abas pela menor página: crescendo para o calendário, elas não somem.
+        let tabs = warm(reveal * coverage(Page::Home));
+        if tabs > 0.0 {
+            layers.push(Self::centered(crate::view::tabs(self, tabs), self.page));
         }
         // O aviso passa na frente do contador e do player, como no COSMIC.
-        if let Some(notice) = self.notice.filter(|_| reveal < 1.0) {
+        if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {
+            let opacity = (1.0 - reveal) * (height / CLOSED.1).min(1.0);
+            let content = match notice {
+                Notice::Timer(text) => crate::view::timer_notice(text, opacity),
+                Notice::Agenda(alert) => crate::view::agenda_notice(alert, opacity),
+            };
             layers.push(
-                container(crate::view::timer_notice(
-                    notice,
-                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
-                ))
-                .width(Length::Fill)
-                .height(CLOSED.1)
-                .align_x(iced::Alignment::Center)
-                .align_y(iced::Alignment::Center)
-                .into(),
+                container(content)
+                    .width(Length::Fill)
+                    .height(CLOSED.1)
+                    .align_x(iced::Alignment::Center)
+                    .align_y(iced::Alignment::Center)
+                    .into(),
             );
         } else if reveal < 1.0 && self.timer.is_some() {
             layers.push(
@@ -844,6 +1337,23 @@ impl Ilha {
                 .height(CLOSED.1)
                 .align_x(iced::Alignment::Center)
                 .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if reveal < 1.0
+            && self.timer.is_none()
+            && self.notice.is_none()
+            && self.compact_media().is_none()
+            && !self.tray.files.items.is_empty()
+        {
+            layers.push(
+                container(crate::view::compact_tray(
+                    self,
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                ))
+                .width(Length::Fill)
+                .height(CLOSED.1)
+                .align_x(iced::Alignment::Center)
                 .into(),
             );
         }

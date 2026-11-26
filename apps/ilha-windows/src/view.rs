@@ -3,7 +3,7 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{Datelike, Local, TimeDelta};
 use cosmic::Element;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Border, Color, Length};
 use cosmic::widget::{self, button, column, container, icon, row, text};
 
@@ -13,6 +13,10 @@ use crate::{calendar, media, timer, wave};
 const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
 const ORANGE: Color = Color::from_rgb(1.0, 0.58, 0.0);
 const GREEN: Color = Color::from_rgb(0.42, 0.85, 0.48);
+const TRAY_GAP: f32 = 8.0;
+/// Largura útil da fileira de cartões: painel menos os respiros laterais.
+const TRAY_VIEW: f32 = 672.0 - 32.0 - 16.0;
+const TRAY_TILE: f32 = 104.0;
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 
 fn white(alpha: f32) -> Color {
@@ -34,36 +38,52 @@ fn symbol(name: &'static str, size: u16, alpha: f32) -> Element<'static, Message
         "audio-x-generic-symbolic" => icon::from_svg_bytes(include_bytes!(
             "../../../data/icons/ilha-media-audio-symbolic.svg"
         )),
+        "x-office-calendar-symbolic" => icon::from_svg_bytes(include_bytes!(
+            "../../../data/icons/ilha-calendar-symbolic.svg"
+        )),
+        "ilha-tray-symbolic" => {
+            let mut handle = icon::from_svg_bytes(crate::tray_core::ICON_SVG);
+            handle.symbolic = true;
+            handle
+        }
         _ => icon::from_name(name).size(size).handle(),
     };
     handle.icon().size(size).opacity(alpha).into()
 }
 
+/// Aba do painel: só o texto, com um tracinho azul embaixo da ativa.
 fn control(
     title: &'static str,
     action: Message,
     active: bool,
     alpha: f32,
 ) -> Element<'static, Message> {
-    let style = move |highlighted: bool| button::Style {
-        background: (active || highlighted)
-            .then(|| white(if active { 0.13 * alpha } else { 0.08 * alpha }).into()),
-        border_radius: 15.0.into(),
-        ..Default::default()
-    };
-    button::custom(label(
-        title,
-        13,
-        white(if active { alpha } else { 0.55 * alpha }),
-    ))
-    .padding([6, 12])
-    .on_press(action)
-    .class(cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, _| style(focused)),
-        disabled: Box::new(move |_| style(false)),
-        hovered: Box::new(move |_, _| style(true)),
-        pressed: Box::new(move |_, _| style(true)),
-    })
+    let mark = container(widget::Space::new()).width(16).height(2).class(
+        cosmic::theme::Container::custom(move |_| container::Style {
+            background: active.then(|| Color { a: alpha, ..BLUE }.into()),
+            border: Border {
+                radius: 1.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+    );
+    // Cabe nos 32 px da faixa das abas (40 menos o respiro de cima); com
+    // mais altura o tracinho ficava fora e era cortado.
+    column::with_children(vec![
+        button::custom(label(
+            title,
+            13,
+            white(if active { 0.95 } else { 0.45 } * alpha),
+        ))
+        .padding([4, 2, 1, 2])
+        .on_press(action)
+        .class(cosmic::theme::Button::Transparent)
+        .into(),
+        mark.into(),
+    ])
+    .spacing(0)
+    .align_x(Alignment::Center)
     .into()
 }
 
@@ -80,12 +100,13 @@ fn divider(alpha: f32) -> Element<'static, Message> {
         .into()
 }
 
-pub fn panel(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
-    let tabs = row::with_children(vec![
+/// Abas do painel, numa camada própria: paradas e acesas durante a troca de página.
+pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
+    let mut tabs = vec![
         control(
             "Início",
             Message::Page(Page::Home),
-            ilha.page == Page::Home,
+            matches!(ilha.page, Page::Home | Page::Calendar),
             alpha,
         ),
         control(
@@ -94,24 +115,615 @@ pub fn panel(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             ilha.page == Page::Timer,
             alpha,
         ),
+        control(
+            "Tarefas",
+            Message::Page(Page::Todo),
+            ilha.page == Page::Todo,
+            alpha,
+        ),
+        control(
+            "Bandeja",
+            Message::Page(Page::Tray),
+            ilha.page == Page::Tray,
+            alpha,
+        ),
         widget::Space::new().width(Length::Fill).into(),
-        control("Fechar", Message::Close, false, alpha),
-        control("Sair", Message::Quit, false, alpha),
-    ])
-    .spacing(4)
-    .align_y(Alignment::Center);
-    let body = match ilha.page {
+    ];
+    if ilha.page == Page::Tray && !ilha.tray.files.items.is_empty() {
+        tabs.push(chip_action("Limpar", Message::TrayClear, false, alpha));
+    }
+    let tabs = row::with_children(tabs)
+        .spacing(22)
+        .align_y(Alignment::Center);
+    container(tabs).padding([8, 16, 0, 16]).height(40).into()
+}
+
+/// Corpo de uma página, abaixo da faixa das abas. A página que sai na troca
+/// também é desenhada aqui, esmaecendo.
+pub fn page(ilha: &Ilha, page: Page, alpha: f32) -> Element<'_, Message> {
+    let body = match page {
         Page::Home => home(ilha, alpha),
+        Page::Calendar => crate::calendar_panel::view(ilha, alpha),
         Page::Timer => timer_page(ilha, alpha),
+        Page::Todo => todo_page(ilha, alpha),
+        Page::Tray => tray_page(ilha, alpha),
     };
     column::with_children(vec![
-        container(tabs).padding([8, 16, 0, 16]).height(40).into(),
+        widget::Space::new().height(40).into(),
         container(body)
             .padding([0, 16])
-            .height(136)
+            .height(Ilha::page_size(page).1 - 40.0)
             .align_y(Alignment::Center)
             .into(),
     ])
+    .into()
+}
+
+fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
+    let todo = &ilha.todo;
+    let total = todo.items.len();
+    let pending = todo.pending();
+    let done = total - pending;
+    // Resumo à esquerda, como o player e o anel do timer nas outras páginas.
+    let progress = if total == 0 {
+        0.0
+    } else {
+        done as f32 / total as f32
+    };
+    let summary = column::with_children(vec![
+        row::with_children(vec![
+            text::title1(pending.to_string())
+                .size(34)
+                .font(cosmic::font::bold())
+                .class(cosmic::theme::Text::Color(white(alpha)))
+                .into(),
+            label(
+                if pending == 1 {
+                    "pendente"
+                } else {
+                    "pendentes"
+                },
+                12,
+                white(0.55 * alpha),
+            ),
+        ])
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into(),
+        cosmic::iced::widget::progress_bar(0.0..=1.0, progress)
+            .girth(4)
+            .length(Length::Fill)
+            .class(cosmic::theme::ProgressBar::custom(move |_| {
+                cosmic::iced::widget::progress_bar::Style {
+                    background: white(0.1 * alpha).into(),
+                    bar: Color { a: alpha, ..BLUE }.into(),
+                    border: Border {
+                        radius: 2.0.into(),
+                        ..Default::default()
+                    },
+                }
+            }))
+            .into(),
+        label(
+            match (total, done) {
+                (0, _) => "Nenhuma tarefa ainda".to_owned(),
+                (t, d) if d == t => "Tudo feito".to_owned(),
+                (t, d) => format!("{d} de {t} feitas"),
+            },
+            11,
+            white(0.45 * alpha),
+        ),
+        // Ações da lista ficam sob o contador, longe das abas.
+        row::with_children(
+            [
+                (done > 0)
+                    .then(|| chip_action("Limpar feitas", Message::TodoClearDone, false, alpha)),
+                (total > 0).then(|| {
+                    if todo.confirm_clear {
+                        chip_action("Confirmar?", Message::TodoClearAll, true, alpha)
+                    } else {
+                        chip_action("Limpar tudo", Message::TodoClearAll, false, alpha)
+                    }
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>(),
+        )
+        .spacing(6)
+        .into(),
+    ])
+    .spacing(10)
+    .width(160);
+    let input = pill(
+        row::with_children(vec![
+            field(
+                "Adicionar tarefa",
+                &todo.draft,
+                Message::TodoDraft,
+                false,
+                alpha,
+            )
+            .on_submit(|_| Message::TodoAdd)
+            .width(Length::Fill)
+            .into(),
+        ])
+        .align_y(Alignment::Center)
+        .into(),
+        alpha,
+    );
+    // Pendentes primeiro; o índice continua o da lista salva.
+    let mut order: Vec<usize> = (0..total).collect();
+    order.sort_by_key(|&index| todo.items[index].done);
+    let list: Element<'_, Message> = if total == 0 {
+        container(label(
+            "Escreva acima e aperte Enter",
+            12,
+            white(0.4 * alpha),
+        ))
+        .padding([8, 4])
+        .into()
+    } else {
+        let scroll = widget::scrollable(
+            column::with_children(
+                order
+                    .into_iter()
+                    .map(|index| todo_row(index, &todo.items[index], alpha))
+                    .collect::<Vec<_>>(),
+            )
+            .spacing(TODO_ROW_GAP),
+        )
+        .direction(hidden_scrollbar())
+        .on_scroll(|viewport| {
+            let y = viewport.relative_offset().y;
+            Message::TodoScrolled(if y.is_finite() { y } else { 0.0 })
+        })
+        .height(TODO_LIST_HEIGHT)
+        .width(Length::Fill);
+        let mut parts = vec![scroll.into()];
+        if total > TODO_VISIBLE {
+            parts.push(scroll_bar(
+                TODO_VISIBLE as f32 / total as f32,
+                todo.scroll,
+                true,
+                Length::Fixed(TODO_LIST_HEIGHT),
+                alpha,
+            ));
+        }
+        row::with_children(parts).spacing(6).into()
+    };
+    let mut right = vec![input, list];
+    if let Some(error) = &todo.error {
+        right.push(
+            text::caption(error)
+                .size(11)
+                .class(cosmic::theme::Text::Color(Color::from_rgba(
+                    1.0, 0.4, 0.4, alpha,
+                )))
+                .ellipsize(ONE_LINE)
+                .into(),
+        );
+    }
+    container(
+        row::with_children(vec![
+            summary.into(),
+            divider(alpha),
+            column::with_children(right)
+                .spacing(10)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        ])
+        .spacing(24)
+        .align_y(Alignment::Start),
+    )
+    .height(Length::Fill)
+    // Folga das abas em cima e da borda embaixo: colado parecia apertado.
+    .padding([10, 4, 18, 4])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+const TODO_ROW_HEIGHT: f32 = 32.0;
+const TODO_ROW_GAP: f32 = 3.0;
+const TODO_VISIBLE: usize = 3;
+/// Exatamente `TODO_VISIBLE` linhas: dá para saber quando há mais para rolar.
+const TODO_LIST_HEIGHT: f32 =
+    TODO_VISIBLE as f32 * TODO_ROW_HEIGHT + (TODO_VISIBLE - 1) as f32 * TODO_ROW_GAP;
+
+/// Barra de rolagem fina desenhada à mão (a do iced é larga e não esmaece com
+/// a ilha). `visible` é a fração do conteúdo que cabe; `scroll`, 0..1.
+pub(crate) fn scroll_bar(
+    visible: f32,
+    scroll: f32,
+    vertical: bool,
+    length: Length,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let (before, thumb, after) = portions(visible, scroll);
+    let part = |portion: u16, color: Option<Color>| -> Element<'static, Message> {
+        let part = container(widget::Space::new());
+        let part = if vertical {
+            part.width(3).height(Length::FillPortion(portion))
+        } else {
+            part.height(3).width(Length::FillPortion(portion))
+        };
+        part.class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: color.map(Into::into),
+                border: Border {
+                    radius: 1.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+    };
+    let parts = vec![
+        part(before, None),
+        part(thumb, Some(white(0.4 * alpha))),
+        part(after, None),
+    ];
+    let track: Element<'static, Message> = if vertical {
+        column::with_children(parts).height(length).into()
+    } else {
+        row::with_children(parts).width(length).into()
+    };
+    container(track)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(white(0.06 * alpha).into()),
+                border: Border {
+                    radius: 1.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Proporções (em milésimos) do vão antes, da alça e do vão depois, dada a
+/// fração visível do conteúdo e a rolagem (0..1).
+fn portions(visible: f32, scroll: f32) -> (u16, u16, u16) {
+    let thumb = visible.clamp(0.1, 1.0);
+    let top = scroll.clamp(0.0, 1.0) * (1.0 - thumb);
+    let to = |value: f32| ((value * 1000.0).round() as u16).max(1);
+    (to(top), to(thumb), to(1.0 - thumb - top))
+}
+
+/// Botão com fundo de pílula para ações soltas (Limpar da bandeja e das
+/// tarefas); `danger` pinta de vermelho (confirmação).
+fn chip_action(
+    title: &'static str,
+    action: Message,
+    danger: bool,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let tint = if danger {
+        Color::from_rgb(1.0, 0.45, 0.45)
+    } else {
+        Color::WHITE
+    };
+    let look = move |opacity: f32| button::Style {
+        background: Some(
+            Color {
+                a: opacity * alpha,
+                ..tint
+            }
+            .into(),
+        ),
+        border_radius: 11.0.into(),
+        ..Default::default()
+    };
+    let text = if danger {
+        Color { a: alpha, ..tint }
+    } else {
+        white(0.75 * alpha)
+    };
+    button::custom(label(title, 11, text))
+        .padding([4, 12])
+        .on_press(action)
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| look(0.07)),
+            disabled: Box::new(move |_| look(0.07)),
+            hovered: Box::new(move |_, _| look(0.13)),
+            pressed: Box::new(move |_, _| look(0.18)),
+        })
+        .into()
+}
+
+fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, Message> {
+    let done = task.done;
+    // Marcador redondo: vazado pendente; azul com ✓ quando feita.
+    let mark = container(if done {
+        Element::from(
+            icon::from_svg_bytes(include_bytes!(
+                "../../../data/icons/ilha-check-symbolic.svg"
+            ))
+            .icon()
+            .size(12)
+            .opacity(alpha),
+        )
+    } else {
+        widget::Space::new().into()
+    })
+    .width(18)
+    .height(18)
+    .align_x(Alignment::Center)
+    .align_y(Alignment::Center)
+    .class(cosmic::theme::Container::custom(move |_| {
+        container::Style {
+            background: done.then(|| Color { a: alpha, ..BLUE }.into()),
+            border: Border {
+                radius: 9.0.into(),
+                width: if done { 0.0 } else { 1.5 },
+                color: white(0.4 * alpha),
+            },
+            ..Default::default()
+        }
+    }));
+    let row_look = move |opacity: f32| button::Style {
+        background: (opacity > 0.0).then(|| white(opacity * alpha).into()),
+        border_radius: 8.0.into(),
+        ..Default::default()
+    };
+    let toggle = button::custom(
+        row::with_children(vec![
+            mark.into(),
+            text::body(&task.title)
+                .size(13)
+                .class(cosmic::theme::Text::Color(white(
+                    if done { 0.35 } else { 0.95 } * alpha,
+                )))
+                .ellipsize(ONE_LINE)
+                .width(Length::Fill)
+                .into(),
+        ])
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .height(Length::Fill),
+    )
+    .padding([0, 10])
+    .height(TODO_ROW_HEIGHT)
+    .width(Length::Fill)
+    .on_press(Message::TodoToggle(index))
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| row_look(0.0)),
+        disabled: Box::new(move |_| row_look(0.0)),
+        hovered: Box::new(move |_, _| row_look(0.05)),
+        pressed: Box::new(move |_, _| row_look(0.08)),
+    });
+    let remove = button::custom(label("×", 14, white(0.35 * alpha)))
+        .padding([2, 8])
+        .on_press(Message::TodoRemove(index))
+        .class(cosmic::theme::Button::Transparent);
+    row::with_children(vec![toggle.into(), hint(remove, "Apagar", alpha)])
+        .spacing(2)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
+    let count = ilha.tray.files.items.len();
+    let inside: Element<'_, Message> = if count == 0 {
+        column::with_children(vec![
+            symbol("ilha-tray-symbolic", 28, 0.45 * alpha),
+            label(
+                if ilha.tray.hovered {
+                    "Solte para guardar aqui"
+                } else {
+                    "Arraste arquivos até a ilha"
+                },
+                12,
+                white(0.55 * alpha),
+            ),
+        ])
+        .spacing(6)
+        .align_x(Alignment::Center)
+        .into()
+    } else {
+        // Todos os cartões numa fileira que rola para o lado (a roda do mouse
+        // também rola); antes os mais antigos viravam só um "+N" inacessível.
+        let tiles: Vec<Element<'_, Message>> = ilha
+            .tray
+            .files
+            .items
+            .iter()
+            .rev()
+            .map(|path| tray_tile(path, alpha))
+            .collect();
+        let strip = cosmic::iced::widget::scrollable(row::with_children(tiles).spacing(TRAY_GAP))
+            .id(tray_scroll_id())
+            .direction(cosmic::iced::widget::scrollable::Direction::Horizontal(
+                cosmic::iced::widget::scrollable::Scrollbar::hidden(),
+            ))
+            .on_scroll(|viewport| {
+                let x = viewport.relative_offset().x;
+                Message::TrayScrolled(if x.is_finite() { x } else { 0.0 })
+            })
+            .width(Length::Fill);
+        let strip = cosmic::iced::widget::mouse_area(strip).on_scroll(|delta| {
+            Message::TrayWheel(match delta {
+                cosmic::iced::mouse::ScrollDelta::Lines { x, y } => -(x + y) * 60.0,
+                cosmic::iced::mouse::ScrollDelta::Pixels { x, y } => -(x + y),
+            })
+        });
+        let content = count as f32 * TRAY_TILE + (count.saturating_sub(1)) as f32 * TRAY_GAP;
+        let visible = TRAY_VIEW / content;
+        let mut parts = vec![strip.into()];
+        if visible < 1.0 {
+            parts.push(scroll_bar(
+                visible,
+                ilha.tray.scroll,
+                false,
+                Length::Fill,
+                alpha,
+            ));
+        }
+        column::with_children(parts).spacing(6).into()
+    };
+    let zone = cosmic::iced::widget::stack(vec![
+        cosmic::iced::widget::canvas(crate::tray_core::DropZone {
+            color: if ilha.tray.hovered {
+                Color { a: alpha, ..BLUE }
+            } else {
+                Color::TRANSPARENT
+            },
+            radius: 14.0,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into(),
+        container(inside)
+            .padding([0, 8])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(if count == 0 {
+                Alignment::Center
+            } else {
+                Alignment::Start
+            })
+            .align_y(Alignment::Center)
+            .into(),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let mut content = vec![zone.into()];
+    if let Some(error) = &ilha.tray.error {
+        content.push(
+            text::caption(error)
+                .size(11)
+                .class(cosmic::theme::Text::Color(white(0.65 * alpha)))
+                .ellipsize(ONE_LINE)
+                .into(),
+        );
+    }
+    container(column::with_children(content).spacing(4))
+        .height(Length::Fill)
+        // Respiro sob as abas: o tracejado encostava no tracinho da aba ativa.
+        .padding([6, 0, 8, 0])
+        .into()
+}
+
+/// Ícones próprios da bandeja: mesma folha cinza para todos, com o desenho
+/// do tipo; os do tema vinham com cara de Linux e não combinavam entre si.
+fn file_icon(name: &str, size: u16, alpha: f32) -> Element<'static, Message> {
+    let svg: &'static [u8] = match name {
+        "folder" => include_bytes!("../../../data/icons/tray/folder.svg"),
+        "application-pdf" => include_bytes!("../../../data/icons/tray/pdf.svg"),
+        "image-x-generic" => include_bytes!("../../../data/icons/tray/image.svg"),
+        "audio-x-generic" => include_bytes!("../../../data/icons/tray/audio.svg"),
+        "video-x-generic" => include_bytes!("../../../data/icons/tray/video.svg"),
+        "package-x-generic" => include_bytes!("../../../data/icons/tray/archive.svg"),
+        "text-x-script" => include_bytes!("../../../data/icons/tray/code.svg"),
+        "x-office-document" => include_bytes!("../../../data/icons/tray/document.svg"),
+        "x-office-spreadsheet" => include_bytes!("../../../data/icons/tray/sheet.svg"),
+        "x-office-presentation" => include_bytes!("../../../data/icons/tray/slides.svg"),
+        _ => include_bytes!("../../../data/icons/tray/text.svg"),
+    };
+    icon::from_svg_bytes(svg)
+        .icon()
+        .size(size)
+        .opacity(alpha)
+        .into()
+}
+
+fn tray_tile(path: &std::path::Path, alpha: f32) -> Element<'static, Message> {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    let icon_name = crate::tray_core::icon_name(path);
+    let kind = if icon_name == "folder" {
+        "Pasta".into()
+    } else {
+        path.extension().map_or_else(
+            || "Arquivo".into(),
+            |ext| ext.to_string_lossy().to_uppercase(),
+        )
+    };
+    // Etiqueta do tipo e × na mesma linha: alinhados por construção.
+    let header = row::with_children(vec![
+        container(label(kind, 9, white(0.55 * alpha)))
+            .padding([0, 6])
+            .height(18)
+            .align_y(Alignment::Center)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    background: Some(white(0.07 * alpha).into()),
+                    border: Border {
+                        radius: 4.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into(),
+        widget::Space::new().width(Length::Fill).into(),
+        // × desenhado em SVG e sem fundo: o caractere "×" fica fora do centro da fonte.
+        button::custom(
+            icon::from_svg_bytes(include_bytes!(
+                "../../../data/icons/ilha-close-symbolic.svg"
+            ))
+            .icon()
+            .size(14)
+            .opacity(0.6 * alpha),
+        )
+        .padding(2)
+        .on_press(Message::TrayRemove(path.to_owned()))
+        .class(cosmic::theme::Button::Transparent)
+        .into(),
+    ])
+    .height(18)
+    .align_y(Alignment::Center);
+    let tile = column::with_children(vec![
+        header.into(),
+        file_icon(icon_name, 36, alpha),
+        text::caption(name)
+            .size(11)
+            .class(cosmic::theme::Text::Color(white(alpha)))
+            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
+            // Nomes sem espaço (Foto_da_viagem_17.jpg) quebram por letra, não estouram.
+            .wrapping(Wrapping::WordOrGlyph)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .height(30)
+            .into(),
+    ])
+    .spacing(4)
+    .width(Length::Fill)
+    .align_x(Alignment::Center);
+    crate::file_drag::source(
+        container(tile)
+            .padding(8)
+            .width(TRAY_TILE)
+            .height(108)
+            .into(),
+        path.to_owned(),
+        alpha,
+    )
+}
+
+/// Fileira de cartões da bandeja, rolada pela roda do mouse.
+pub fn tray_scroll_id() -> cosmic::iced::widget::Id {
+    cosmic::iced::widget::Id::new("bandeja")
+}
+
+pub fn compact_tray(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
+    let count = ilha.tray.files.items.len();
+    row::with_children(vec![
+        symbol("ilha-tray-symbolic", 14, alpha),
+        widget::Space::new().width(Length::Fill).into(),
+        label(count.to_string(), 12, white(alpha)),
+        symbol("text-x-generic-symbolic", 12, alpha),
+    ])
+    .spacing(4)
+    .width(320)
+    .padding([0, 16])
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -127,9 +739,10 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             } else {
                 white(fade * alpha)
             };
+            let marked = offset == 0 || ilha.calendar.agenda.has(day);
             let dot = container(widget::Space::new()).width(4).height(4).class(
                 cosmic::theme::Container::custom(move |_| container::Style {
-                    background: (offset == 0).then(|| color.into()),
+                    background: marked.then(|| color.into()),
                     border: Border {
                         radius: 2.0.into(),
                         ..Default::default()
@@ -179,7 +792,12 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     row::with_children(vec![
         player,
         divider(alpha),
-        dates.into(),
+        button::custom(dates)
+            .padding(0)
+            .width(Length::Fill)
+            .on_press(Message::Page(Page::Calendar))
+            .class(cosmic::theme::Button::Transparent)
+            .into(),
         divider(alpha),
         corner.into(),
     ])
@@ -777,7 +1395,7 @@ pub fn countdown(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
 
 /// Aviso de timer concluído na ilha fechada, como no COSMIC: o que é à
 /// esquerda, o texto à direita.
-pub fn timer_notice(text: &'static str, alpha: f32) -> Element<'static, Message> {
+pub fn timer_notice(text: &str, alpha: f32) -> Element<'static, Message> {
     row::with_children(vec![
         symbol("accessories-clock-symbolic", 16, alpha),
         widget::Space::new().width(Length::Fill).into(),
@@ -787,6 +1405,109 @@ pub fn timer_notice(text: &'static str, alpha: f32) -> Element<'static, Message>
     .padding([0, 16])
     .align_y(Alignment::Center)
     .into()
+}
+
+pub fn agenda_notice(
+    alert: &crate::calendar_panel::Alert,
+    alpha: f32,
+) -> Element<'static, Message> {
+    use crate::calendar_panel::Alert;
+    let (title, when) = match alert {
+        Alert::Soon { title, minutes } => (title, format!("em {minutes} min")),
+        Alert::Now(title) => (title, "agora".to_owned()),
+        Alert::Today(title) => (title, "hoje".to_owned()),
+    };
+    row::with_children(vec![
+        symbol("x-office-calendar-symbolic", 16, alpha),
+        text::body(title.to_owned())
+            .size(13)
+            .ellipsize(ONE_LINE)
+            .class(cosmic::theme::Text::Color(white(alpha)))
+            .width(Length::Fill)
+            .into(),
+        label(when, 11, Color { a: alpha, ..BLUE }),
+    ])
+    .spacing(10)
+    .width(320)
+    .padding([0, 16])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+// Campos e rolagem compartilhados pelas páginas (calendário e tarefas).
+
+/// Caixa arredondada que contém o campo e seus botões, como um só controle.
+pub(crate) fn pill(content: Element<'_, Message>, alpha: f32) -> Element<'_, Message> {
+    container(content)
+        .padding([0, 4, 0, 8])
+        .height(34)
+        .width(Length::Fill)
+        .align_y(Alignment::Center)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(white(0.06 * alpha).into()),
+                border: Border {
+                    radius: 10.0.into(),
+                    width: 1.0,
+                    color: white(0.08 * alpha),
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Rolagem sem barra: a barra padrão é larga e não esmaece com a ilha.
+pub(crate) fn hidden_scrollbar() -> cosmic::iced::widget::scrollable::Direction {
+    cosmic::iced::widget::scrollable::Direction::Vertical(
+        cosmic::iced::widget::scrollable::Scrollbar::hidden(),
+    )
+}
+
+pub(crate) fn field<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+    bad: bool,
+    alpha: f32,
+) -> widget::TextInput<'a, Message> {
+    let look = move |focused: bool| widget::text_input::Appearance {
+        // Sem fundo nem borda: a pílula em volta (`pill`) é o campo.
+        background: Color::TRANSPARENT.into(),
+        border_radius: 6.0.into(),
+        border_offset: None,
+        border_width: if bad { 1.0 } else { 0.0 },
+        border_color: if bad {
+            Color::from_rgba(1.0, 0.4, 0.4, alpha)
+        } else if focused {
+            Color {
+                a: 0.55 * alpha,
+                ..BLUE
+            }
+        } else {
+            white(0.09 * alpha)
+        },
+        label_color: white(alpha),
+        placeholder_color: white(0.4 * alpha),
+        selected_text_color: white(alpha),
+        icon_color: None,
+        text_color: Some(white(alpha)),
+        selected_fill: Color {
+            a: 0.5 * alpha,
+            ..BLUE
+        },
+    };
+    widget::text_input(placeholder, value)
+        .on_input(on_input)
+        .size(13)
+        .padding([7, 4])
+        .style(cosmic::theme::TextInput::Custom {
+            active: Box::new(move |_| look(false)),
+            error: Box::new(move |_| look(false)),
+            hovered: Box::new(move |_| look(false)),
+            focused: Box::new(move |_| look(true)),
+            disabled: Box::new(move |_| look(false)),
+        })
 }
 
 #[cfg(test)]
@@ -814,5 +1535,16 @@ mod tests {
             media_time(Duration::from_secs(300), Duration::from_secs(245)),
             "4:05 / 4:05"
         );
+    }
+
+    #[test]
+    fn scroll_indicator_shrinks_with_the_list_and_follows_the_offset() {
+        // 6 tarefas, 3 visíveis: alça de metade da trilha.
+        assert_eq!(portions(0.5, 0.0), (1, 500, 500));
+        assert_eq!(portions(0.5, 1.0), (500, 500, 1));
+        let (top, thumb, bottom) = portions(3.0 / 300.0, 0.5);
+        assert_eq!(thumb, 100, "alça nunca some numa lista longa");
+        assert_eq!(top, 450);
+        assert_eq!(bottom, 450);
     }
 }

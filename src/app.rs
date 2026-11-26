@@ -5014,6 +5014,7 @@ impl Application for Ilha {
                                 date: self.picked_day.unwrap_or(self.now.date_naive()),
                                 time,
                                 title: title.to_owned(),
+                                lead: None,
                             });
                             self.agenda.save();
                             self.draft_title.clear();

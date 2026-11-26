@@ -1,6 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+#[path = "../../../src/agenda.rs"]
+#[allow(dead_code)]
+mod agenda;
+#[cfg(windows)]
 #[path = "../../../src/anim.rs"]
 #[allow(dead_code)]
 mod anim;
@@ -10,6 +14,10 @@ mod app;
 #[path = "../../../src/calendar.rs"]
 #[allow(dead_code)]
 mod calendar;
+#[cfg(windows)]
+mod calendar_panel;
+#[cfg(windows)]
+mod file_drag;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
@@ -26,6 +34,14 @@ mod time_hint;
 #[cfg(windows)]
 #[path = "../../../src/timer.rs"]
 mod timer;
+#[cfg(windows)]
+mod todo;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+#[path = "../../../src/tray.rs"]
+#[allow(dead_code)]
+mod tray_core;
 #[cfg(windows)]
 mod view;
 #[cfg(windows)]

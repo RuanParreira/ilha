@@ -109,6 +109,81 @@ dia atual em azul com número de 20 px e ponto de 4 px abaixo. A proposta de
 mês por extenso, ano e fundo azul foi descartada. Não houve alteração nas
 regras de datas.
 
+Calendário mensal e agenda Windows (17/11/2026): clicar na faixa abre a página
+de 672×296 px, mantendo a largura da ilha. A grade compartilhada de seis
+semanas fica à esquerda; mês/ano, setas, botão Hoje e seleção de dia seguem a
+composição COSMIC. À direita ficam o dia escolhido, a lista com rolagem e o
+formulário de título e hora opcional. Enter ou + adiciona; × remove. O
+calendário compacto preserva a composição anterior e marca os dias com agenda.
+A região nativa acompanha a altura; o conteúdo é montado no tamanho final da
+página, sem redimensionar a superfície por quadro.
+
+O adaptador `calendar_panel.rs` reutiliza tipos, ordenação, parse de horários e
+lembretes de `src/agenda.rs`. A agenda Windows é independente da Linux e fica
+em `%LOCALAPPDATA%\Ilha\agenda.json`. Os métodos adicionais de leitura e
+gravação por caminho são compilados somente no Windows; os métodos e caminhos
+anteriores do Linux permanecem iguais. A gravação sincroniza um temporário
+antes de substituir o arquivo. Alterações só entram na memória e limpam o
+rascunho após sucesso. Arquivo inválido bloqueia gravações nessa execução para
+evitar substituí-lo por uma agenda vazia, com erro visível na interface.
+Serde, serde_json e tracing já existiam no workspace; não houve atualização de
+versões no lockfile.
+
+Lembretes são verificados a cada minuto enquanto houver compromissos pendentes,
+ou no tique já existente do timer. O primeiro aviso vem 10 min antes; na hora
+há som do Windows e aviso na ilha recolhida. Aberta, só o som é emitido na
+hora. Compromissos sem horário não têm alarme. A janela de recuperação após
+suspensão é de 5 min, como no COSMIC; quando vários vencem juntos, o aviso
+visual mostra o último. O aviso do timer tem prioridade e tela cheia continua
+escondendo a ilha.
+
+Validação: 55 testes aprovados, quatro diagnósticos nativos ignorados, Clippy e
+formatação aprovados. Testes cobrem virada de ano, limites de navegação,
+seleção, troca de tamanho, preservação de rascunho, gravação/substituição,
+leitura após salvar, remoção, hora inválida, arquivo danificado e falha de
+gravação, além de lembretes sem repetição e eventos antigos após suspensão.
+Na janela real foram conferidos abertura pela faixa, navegação, seleção, Hoje
+e retorno ao início; o problema inicial de largura da faixa foi corrigido.
+A instalação release foi atualizada e a captura encerrada. Não foram criados
+compromissos na agenda pessoal durante a conferência. Alarme ao vivo,
+suspensão física e regressão Linux/COSMIC ainda não foram executados.
+
+Acabamento da área de compromissos: o cabeçalho usa número de 32 px e dia da
+semana de 14 px, alinhado ao topo da grade. Sem registros, a lista ocupa só
+26 px e mostra "Nenhum compromisso". O título do compromisso ocupa uma linha
+inteira; abaixo ficam "Hora (opcional)" e o botão Adicionar, que substitui o +
+e só fica disponível com título preenchido e agenda apta a salvar. Campos têm
+fundo mais discreto, contorno fino e foco azul. A janela real foi conferida
+vazia e com foco no formulário; Clippy e formatação aprovados. Instalação
+release atualizada. Não foram inseridos dados na agenda pessoal nem repetida
+a suíte de lógica neste acabamento visual.
+
+Seletor de horário: o campo de texto foi substituído por "Sem horário" com
+ícone de relógio. Ao clicar, ativa o horário local atual em `HH : MM`, sem
+segundos, com dois campos digitáveis para horas e minutos. As setas foram
+removidas a pedido do usuário. O × desse controle limpa
+somente o horário do rascunho, mantendo o compromisso como dia todo; não remove
+um item salvo. Cada campo aceita até dois dígitos, de 00 a 23 para hora e de
+00 a 59 para minutos. Apagar temporariamente uma parte não esconde os campos
+nem permite salvar horário incompleto. O formato persistido permanece igual.
+Foram aprovados 56 testes e Clippy; o teste cobre preenchimento atual, edição
+parcial, valores inválidos e retorno a dia todo. A instalação release foi atualizada
+e conferida por hash, com uma instância ativa. Depois que o usuário abriu o
+calendário, foram conferidos na janela real a ativação, a digitação separada
+de hora e minutos e o retorno a "Sem horário" pelo ×. O formulário
+foi restaurado sem salvar compromisso; a captura foi encerrada após o teste.
+
+Simplificação posterior do calendário: o ano deixa de se repetir no cabeçalho
+quando já aparece no detalhe do dia. Se o mês navegado pertence a outro ano,
+o cabeçalho mantém a referência necessária, sem alterar a seleção de data.
+O formulário reúne "Novo compromisso", horário opcional e Adicionar em um
+único contorno discreto. A ação Adicionar não tem caixa permanente, e os campos
+de hora e minutos continuam digitáveis, com contorno azul somente no foco.
+A composição foi conferida na janela real nos estados sem horário, com horário
+e com foco; o formulário foi restaurado sem salvar compromisso e a captura
+encerrada. Clippy e formatação aprovados, instalação release atualizada. A
+suíte de lógica não foi repetida nesta alteração de apresentação.
+
 As dicas do player usam texto de 11 px, fundo cinza escuro, contorno discreto
 e cantos de 5 px. Aparecem após 450 ms, acima do controle com intervalo de
 6 px, para preservar a barra de progresso. A dica de duração ainda não
@@ -173,6 +248,114 @@ no segundo que a dica mostra (0,001 de 58 min são 3,5 s). Testado na ilha
 instalada com uma faixa de 5 min: dica no hover (3:08), dica mantida ao
 arrastar fora da faixa, seek para 3:45 com o player indo a 3:46 sem a barra
 voltar, e setas/Ctrl+roda sem efeito.
+
+Primeira abertura: o primeiro desenho do painel (fontes, glifos e ícones)
+levava ~46 ms e engasgava a animação só na primeira vez. Nos primeiros 500 ms
+após iniciar, o painel é desenhado com alfa 1/255 com a ilha fechada (a região
+da janela recorta o que fica fora da ilha). Medido com o intervalo entre
+quadros na ilha instalada: pior quadro da primeira abertura caiu de 46 ms para
+7,8–8,5 ms (duas medições), igual às aberturas seguintes. Páginas que só são
+abertas depois (Timer, Bandeja) e capas novas não passam por esse aquecimento
+(medido: aquecê-las não mudou nada; o Calendário fica em ~11 ms por quadro
+pelo tamanho, não pelo primeiro desenho).
+
+Troca de página como no COSMIC: as abas ficam numa camada própria, paradas e
+acesas; a página antiga sai com `fade_out` (0,22 s) enquanto a nova entra com
+`fade_in` (0,42 s). As abas usam a cobertura da menor página, para não sumirem
+enquanto a ilha cresce até o calendário. Abrir a ilha (inclusive pela bandeja
+ao arrastar arquivo) não esmaece página antiga. Sem deslize lateral: deslocar
+texto em frações de pixel no tiny-skia faz as letras tremerem.
+
+Novo compromisso em uma linha: fechado, o painel do dia mostra só
+"+ Novo compromisso". Ao clicar, vira título (focado), relógio que liga o
+horário (HH:MM ao lado), ↵ e ×. Enter ou ↵ salva e fecha; × ou Esc cancelam e
+descartam o rascunho (o primeiro Esc fecha o formulário, o segundo a ilha).
+Campos ganharam fundo sutil, sem ele pareciam texto solto.
+
+Aba Tarefas (`todo.rs`): campo "Nova tarefa" (Enter adiciona no topo), lista
+com marcador redondo que alterna feita/pendente, × apaga, contador de
+pendentes e "Limpar concluídas" nas abas quando há tarefa feita. Salva em
+`%LOCALAPPDATA%\Ilha\tarefas.json` com gravação atômica; lista ilegível não é
+sobrescrita e o texto digitado é mantido. Testes cobrem adicionar, alternar,
+apagar, recarregar e arquivo danificado.
+
+Acabamento: campos de texto viraram uma "pílula" única (`pill`) com o campo
+sem fundo dentro, e ↵ é um botão redondo azul quando dá para salvar
+(`submit`). No calendário, a lista de compromissos tem a altura dos itens (sem
+vão) e o aviso "Nenhum compromisso" sai com o formulário aberto. Tarefas ganhou
+resumo à esquerda (pendentes em destaque, barra de progresso, "x de y feitas"),
+marcador com ✓ azul, pendentes antes das feitas e rolagem sem a barra larga
+padrão (ela não esmaece com a ilha). Espaçamento: a página Tarefas tem altura
+própria (`TODO`, 220 px, como o calendário tem a dele), folga de 10 px abaixo
+das abas e 18 px da borda, colunas alinhadas pelo topo e linhas mais altas.
+
+Rolagem das tarefas: a lista mostra exatamente 3 linhas (32 px) e, quando há
+mais, uma barra fina (3 px) desenhada à mão ao lado, que esmaece com a ilha e
+segue `on_scroll`. Sob o contador ficam "Limpar feitas" e "Limpar tudo"; este
+pede confirmação ("Confirmar?" em vermelho) no primeiro clique, e qualquer
+outra ação desfaz o pedido. Compromissos viraram cartões (faixa azul, título,
+horário à direita, ×), e o × de cancelar foi para dentro da pílula. Sem botão
+↵: Enter salva (compromisso e tarefa). O horário fica colado ao relógio
+(⏰ 11:42) e "Limpar feitas/tudo" alinha à esquerda com o texto acima.
+
+Lembretes de compromisso:
+- Antecedência por compromisso (`Entry::lead`, opcional no JSON, então
+  agendas antigas e a do COSMIC continuam válidas): chip no formulário com
+  10 (padrão, não gravado), 15, 30, 5 min ou "sem aviso".
+- Horário exato: `calendar_panel::State::next_alert` diz o próximo instante;
+  a 61 s dele o tique passa a 1 s, longe dele fica a 60 s.
+- Avisos em fila (`Ilha::notices`): nenhum se perde com a ilha aberta ou com
+  vários no mesmo minuto; aparecem um por vez ao fechar. Timer passa na frente
+  e o aviso de agenda volta para a fila.
+- Duração: "em N min" 6 s, "hoje" 8 s, "agora" 10 s (com som); com o mouse em
+  cima o aviso não sai.
+- Dia todo: aviso "hoje" às 9h ou ao iniciar depois disso, uma vez por dia
+  (em memória: reiniciar a ilha repete o aviso do dia).
+- Testado na ilha instalada: compromisso para dali a 2 min, "sem aviso",
+  avisou "agora" no minuto certo e saiu sozinho; o teste foi apagado.
+
+Navegação: as abas viraram só texto (ativa 95%, demais 45%) com um tracinho
+azul de 16×2 px embaixo da ativa, sem a pílula de fundo. O tracinho fica fora
+do botão e o botão tem 4 px de respiro vertical: com mais, a coluna passava
+dos 32 px da faixa das abas e o tracinho era cortado (não aparecia). "Limpar"
+da bandeja usa uma pílula própria (`chip_action`). Tracinho a 1 px do título;
+a bandeja tem 6 px de respiro sob as abas (o tracejado encostava no tracinho).
+Cartões da bandeja: tipo como etiqueta discreta e × redondo de 18 px, os dois
+a 8 px do canto e alinhados. Depois o × foi para a mesma linha da etiqueta,
+dentro do cartão (alinhado por construção); `file_drag::source` repassa os
+eventos ao conteúdo antes do arrasto, para o × receber o clique. Ícones de
+arquivo próprios (`data/icons/tray/`): mesma folha cinza para todos, com o
+desenho do tipo (imagem, PDF, áudio, vídeo, compactado, código, documento,
+planilha, apresentação) e pasta amarela; os do tema tinham cara de Linux. Nome
+sem espaços quebra por letra (`Wrapping::WordOrGlyph`) em vez de estourar.
+O × dos cartões é um SVG (`ilha-close-symbolic.svg`, 14 px, sem fundo): o
+caractere "×" fica fora do centro na fonte e parecia torto no círculo.
+
+Bandeja sem limite visível: antes só os 5 mais recentes apareciam e o resto
+virava um "+N" inacessível. Agora todos ficam numa fileira com rolagem lateral
+(a roda vertical do mouse rola para o lado via `mouse_area::on_scroll` +
+`scrollable::scroll_by`, porque o scrollable horizontal do iced só aceita
+Shift+roda) e uma barra fina de 3 px embaixo quando não cabem. Arquivos
+apagados ou movidos pelo Explorer saem da lista ao carregar, ao abrir a ilha e
+ao entrar na bandeja (`tray::State::prune`, como o COSMIC). Testado com 12
+itens (um apagado do disco antes de abrir): o apagado sumiu, a roda rolou e a
+barra acompanhou; a lista do usuário foi restaurada depois.
+
+"Limpar feitas"/"Limpar tudo" das tarefas usam a mesma pílula do "Limpar" da
+bandeja (`chip_action`, com `danger` para o "Confirmar?" vermelho); o botão de
+texto sem respiro (`small_action`) saiu. O tracejado da bandeja ao arrastar
+arquivo passou de laranja para o azul da navegação.
+
+Revisão geral (correções):
+- Arrastar da bandeja para fora só copia (`DROPEFFECT_COPY`): mover tirava o
+  original da pasta dele quando soltava no mesmo disco.
+- Abrir a ilha com um aviso de compromisso na tela leva ao Calendário de hoje.
+- Lista de compromissos do dia com a barra fina quando há mais do que cabe.
+- Uma barra de rolagem só (`view::scroll_bar`, vertical ou horizontal) para
+  tarefas, bandeja e calendário; campo, pílula e rolagem sem barra saíram de
+  `calendar_panel.rs` para `view.rs`, que é quem os compartilha.
+- Cartões da bandeja redesenham só quando o destaque muda, não a cada
+  movimento do mouse.
 
 Miniaturas recebidas como capa também usam o enquadramento de logo quando a
 imagem original é quase quadrada e pelo menos 20% dos pixels da miniatura são
@@ -597,6 +780,44 @@ investigação própria de APIs, permissões e empacotamento. Não fazem parte d
 primeira versão. Não apresentar indicadores sem uma fonte confiável.
 Controles ALSA não têm correspondência genérica garantida no Windows;
 disponibilizar somente controles realmente suportados.
+
+### Bandeja Windows — incremento de 17/11/2026
+
+A entrada usa os eventos nativos de arquivos do Winit (`CF_HDROP`), abre a
+aba Bandeja sem tomar foco do Explorador e guarda apenas referências. A
+abertura automática é recolhida após 350 ms ao sair/cancelar o arrasto. A
+lista é gravada por arquivo temporário e renomeação em
+`%LOCALAPPDATA%\Ilha\bandeja.json`; falhas preservam o estado anterior.
+Referências indisponíveis são mantidas para unidades desconectadas. Remover
+um item ou limpar a bandeja nunca apaga os arquivos originais.
+
+A saída usa `IShellItem::BindToHandler(BHID_DataObject)` e `SHDoDragDrop`,
+com Unicode nativo e os efeitos COPY e MOVE permitidos. O Explorador escolhe
+a operação, incluindo os modificadores Ctrl/Shift. A Ilha nunca exclui o
+original para completar uma movimentação. Após a saída aceita, retira só a
+referência; uma movimentação otimizada pode retornar NONE, então também
+verifica se o caminho original deixou de existir. Cancelar mantém o item.
+O protocolo está descrito na documentação de
+[movimentações otimizadas do Shell](https://learn.microsoft.com/en-us/windows/win32/shell/datascenarios#handling-optimized-move-operations).
+A interface reutiliza o ícone e o contorno de destino da versão Linux;
+contador compacto respeita as prioridades de timer, avisos e mídia.
+O visual da lista provisória foi substituído pela composição original do
+Linux: até cinco itens recentes lado a lado, ícones de 40 px por tipo de
+arquivo, nomes abaixo, remoção discreta no canto e indicador `+N` para os
+demais. **Limpar** fica na barra superior. O destaque do arrasto usa a
+mesma cor da bandeja original. Os ícones COSMIC já são embarcados pela
+revisão fixada de libcosmic, sem arquivos de tema externos ou dependências
+novas. A transferência continua usando o arrasto nativo do Windows.
+
+Validação: 64 testes passaram, cinco diagnósticos ficaram ignorados na suíte
+normal; o diagnóstico adicional do objeto Shell passou separadamente com
+um caminho contendo espaços e acentos. Clippy e formatação passaram. O
+usuário confirmou entrada, saída e movimentação real entre pastas no mesmo
+disco. Após a correção do retorno NONE, o usuário também confirmou que o
+arquivo movido desaparece da bandeja.
+O teste automatizado do arrasto entre janelas foi bloqueado pela ferramenta.
+Unidades diferentes, compartilhamentos e anexos virtuais sem caminho local
+não foram validados; anexos virtuais não são implementados neste incremento.
 
 ## Etapa 5 — Instaladores e GitHub Releases
 

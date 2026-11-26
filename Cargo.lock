@@ -2677,6 +2677,9 @@ dependencies = [
  "image",
  "libcosmic",
  "lyon_path",
+ "serde",
+ "serde_json",
+ "tracing",
  "windows 0.61.3",
  "windows-sys 0.61.2",
 ]

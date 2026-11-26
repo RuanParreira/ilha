@@ -17,11 +17,26 @@ pub struct Entry {
     /// Sem hora: o dia todo (sem lembrete).
     pub time: Option<NaiveTime>,
     pub title: String,
+    /// Minutos de antecedência do primeiro lembrete; sem valor, `HEADS_UP`.
+    /// 0 desliga o aviso antecipado. Opcional no JSON: agendas antigas seguem válidas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead: Option<u16>,
 }
 
 impl Entry {
     fn at(&self) -> Option<NaiveDateTime> {
         self.time.map(|t| self.date.and_time(t))
+    }
+
+    #[cfg(windows)]
+    fn at_and_lead(&self) -> Option<(NaiveDateTime, TimeDelta)> {
+        Some((self.at()?, self.heads_up()))
+    }
+
+    /// Antecedência do lembrete "em N min"; zero quando desligado.
+    pub fn heads_up(&self) -> TimeDelta {
+        self.lead
+            .map_or(HEADS_UP, |minutes| TimeDelta::minutes(i64::from(minutes)))
     }
 }
 
@@ -41,6 +56,35 @@ pub struct Agenda {
 }
 
 impl Agenda {
+    #[cfg(windows)]
+    pub fn load_from(path: &Path) -> std::io::Result<Self> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        let entries = serde_json::from_str(&text)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+        let mut agenda = Self { entries };
+        agenda.sort();
+        Ok(agenda)
+    }
+
+    #[cfg(windows)]
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let text = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&text)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(tmp, path)
+    }
+
     pub fn load() -> Self {
         let entries: Vec<Entry> = store()
             .and_then(|p| std::fs::read_to_string(p).ok())
@@ -112,20 +156,54 @@ impl Agenda {
     /// Lembretes cujo instante caiu em (`since`, `now`]. Se os dois caem no
     /// mesmo intervalo (marcado para daqui a pouco), vale só o "agora".
     pub fn due(&self, since: NaiveDateTime, now: NaiveDateTime) -> Vec<Reminder> {
-        let hit = |t: NaiveDateTime| since < t && t <= now;
-        self.entries
-            .iter()
-            .filter_map(|e| {
-                let at = e.at()?;
-                if hit(at) {
-                    Some(Reminder::Now(e.title.clone()))
-                } else if hit(at - HEADS_UP) {
-                    Some(Reminder::Soon(e.title.clone()))
+        self.hits(since, now)
+            .map(|(e, now)| {
+                if now {
+                    Reminder::Now(e.title.clone())
                 } else {
-                    None
+                    Reminder::Soon(e.title.clone())
                 }
             })
             .collect()
+    }
+
+    /// Como `due`, com o compromisso inteiro (para saber a antecedência).
+    /// `true` = começa agora.
+    #[cfg(windows)]
+    pub fn due_entries(&self, since: NaiveDateTime, now: NaiveDateTime) -> Vec<(&Entry, bool)> {
+        self.hits(since, now).collect()
+    }
+
+    fn hits(
+        &self,
+        since: NaiveDateTime,
+        now: NaiveDateTime,
+    ) -> impl Iterator<Item = (&Entry, bool)> {
+        let hit = move |t: NaiveDateTime| since < t && t <= now;
+        self.entries.iter().filter_map(move |e| {
+            let at = e.at()?;
+            let lead = e.heads_up();
+            if hit(at) {
+                Some((e, true))
+            } else if lead > TimeDelta::zero() && hit(at - lead) {
+                Some((e, false))
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Próximo instante depois de `after` em que algum lembrete dispara: a
+    /// ilha agenda o tique para ele em vez de conferir a cada minuto.
+    #[cfg(windows)]
+    pub fn next_alert(&self, after: NaiveDateTime) -> Option<NaiveDateTime> {
+        self.entries
+            .iter()
+            .filter_map(Entry::at_and_lead)
+            .flat_map(|(at, lead)| [Some(at), (lead > TimeDelta::zero()).then(|| at - lead)])
+            .flatten()
+            .filter(|t| *t > after)
+            .min()
     }
 }
 
@@ -177,6 +255,7 @@ mod tests {
             date: d(day),
             time,
             title: title.to_owned(),
+            lead: None,
         }
     }
 
@@ -245,6 +324,36 @@ mod tests {
         assert_eq!(
             a.due(at(14, 0), at(15, 5)),
             [Reminder::Now("dentista".into())]
+        );
+    }
+
+    #[test]
+    fn lead_moves_or_disables_the_early_reminder() {
+        let mut a = Agenda::default();
+        a.add(Entry {
+            lead: Some(30),
+            ..entry(3, Some(hm(15, 0)), "dentista")
+        });
+        a.add(Entry {
+            lead: Some(0),
+            ..entry(3, Some(hm(16, 0)), "reunião")
+        });
+        let at = |h, m| d(3).and_time(hm(h, m));
+        assert_eq!(
+            a.due(at(14, 29), at(14, 30)),
+            [Reminder::Soon("dentista".into())]
+        );
+        assert!(
+            a.due(at(14, 49), at(14, 50)).is_empty(),
+            "não avisa nos 10 min"
+        );
+        assert!(
+            a.due(at(15, 49), at(15, 50)).is_empty(),
+            "lead 0: sem aviso antes"
+        );
+        assert_eq!(
+            a.due(at(15, 59), at(16, 0)),
+            [Reminder::Now("reunião".into())]
         );
     }
 }
