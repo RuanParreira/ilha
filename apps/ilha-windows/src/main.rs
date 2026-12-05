@@ -11,6 +11,8 @@ mod anim;
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
+mod audio;
+#[cfg(windows)]
 #[path = "../../../src/calendar.rs"]
 #[allow(dead_code)]
 mod calendar;

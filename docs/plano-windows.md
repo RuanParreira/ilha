@@ -357,6 +357,19 @@ Revisão geral (correções):
 - Cartões da bandeja redesenham só quando o destaque muda, não a cada
   movimento do mouse.
 
+Mixer (`audio.rs`, aba **Mixer**, 672×176 como a tela inicial): volume e mudo
+da saída padrão (`IAudioEndpointVolume`), nome dela (`PKEY_Device_FriendlyName`)
+e uma linha por app com sessão ativa (`IAudioSessionManager2`,
+`ISimpleAudioVolume`), sem os sons do sistema. O nome do app vem do nome da
+sessão; sem ele, da descrição do executável ou do nome do `.exe`. Sessões do
+mesmo nome viram uma linha (volume da primeira, mudo só se todas estiverem
+mudas) e o slider/mudo vale para todas. Sem callbacks COM: a ilha relê a cada
+1 s só com a aba aberta, como o `Position` do MPRIS no Linux; a escrita é
+síncrona na thread da interface. Mais de 4 apps rolam com a barra fina.
+Testado com um WAV silencioso tocando: slider foi a 49% e o mudo ficou no
+Windows depois da releitura. Fora deste incremento: trocar a saída padrão
+(o Windows não tem API pública para isso), microfone e ícone do app.
+
 Miniaturas recebidas como capa também usam o enquadramento de logo quando a
 imagem original é quase quadrada e pelo menos 20% dos pixels da miniatura são
 transparentes. A classificação ocorre na imagem reduzida de 224 px, fora da

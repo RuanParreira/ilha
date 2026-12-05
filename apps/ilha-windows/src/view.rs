@@ -7,7 +7,7 @@ use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
 use cosmic::iced::{Alignment, Border, Color, Length};
 use cosmic::widget::{self, button, column, container, icon, row, text};
 
-use crate::app::{Ilha, Message, Page};
+use crate::app::{Ilha, Message, MixerTarget, Page};
 use crate::{calendar, media, timer, wave};
 
 const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
@@ -116,6 +116,12 @@ pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             alpha,
         ),
         control(
+            "Mixer",
+            Message::Page(Page::Mixer),
+            ilha.page == Page::Mixer,
+            alpha,
+        ),
+        control(
             "Tarefas",
             Message::Page(Page::Todo),
             ilha.page == Page::Todo,
@@ -147,6 +153,7 @@ pub fn page(ilha: &Ilha, page: Page, alpha: f32) -> Element<'_, Message> {
         Page::Timer => timer_page(ilha, alpha),
         Page::Todo => todo_page(ilha, alpha),
         Page::Tray => tray_page(ilha, alpha),
+        Page::Mixer => mixer_page(ilha, alpha),
     };
     column::with_children(vec![
         widget::Space::new().height(40).into(),
@@ -321,6 +328,164 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     // Folga das abas em cima e da borda embaixo: colado parecia apertado.
     .padding([10, 4, 18, 4])
     .align_y(Alignment::Center)
+    .into()
+}
+
+const MIXER_ROW: f32 = 32.0;
+const MIXER_VISIBLE: usize = 4;
+
+/// Mixer: à esquerda o volume geral e a saída, à direita uma linha por app.
+fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
+    let mixer = match &ilha.mixer {
+        Some(Ok(mixer)) => mixer,
+        Some(Err(error)) => {
+            return container(label(error.as_str(), 12, white(0.5 * alpha)))
+                .center(Length::Fill)
+                .into();
+        }
+        None => return widget::Space::new().into(),
+    };
+    let dragged = |target: &MixerTarget, percent: u8| match &ilha.mixer_drag {
+        Some((dragging, value)) if dragging == target => *value,
+        _ => percent,
+    };
+    let system = dragged(&MixerTarget::System, mixer.percent);
+    let general = column::with_children(vec![
+        row::with_children(vec![
+            text::title3(format!("{system}%"))
+                .class(cosmic::theme::Text::Color(white(alpha)))
+                .width(Length::Fill)
+                .into(),
+            mute_button(mixer.muted, MixerTarget::System, alpha),
+        ])
+        .align_y(Alignment::Center)
+        .into(),
+        volume_slider(MixerTarget::System, system, 6.0, alpha),
+        text::caption(&mixer.device)
+            .size(11)
+            .class(cosmic::theme::Text::Color(white(0.45 * alpha)))
+            .ellipsize(ONE_LINE)
+            .into(),
+    ])
+    .spacing(6)
+    .width(190);
+    let apps: Element<'_, Message> = if mixer.apps.is_empty() {
+        container(label("Nenhum app tocando som", 12, white(0.45 * alpha)))
+            .center_x(Length::Fill)
+            .into()
+    } else {
+        let rows = mixer.apps.iter().map(|app| {
+            let target = MixerTarget::App(app.name.clone());
+            let percent = dragged(&target, app.percent);
+            row::with_children(vec![
+                text::body(&app.name)
+                    .size(13)
+                    .class(cosmic::theme::Text::Color(white(alpha)))
+                    .ellipsize(ONE_LINE)
+                    .width(110)
+                    .into(),
+                volume_slider(target.clone(), percent, 4.0, alpha),
+                text::caption(format!("{percent}%"))
+                    .size(11)
+                    .class(cosmic::theme::Text::Color(white(0.5 * alpha)))
+                    .width(32)
+                    .align_x(Alignment::End)
+                    .into(),
+                mute_button(app.muted, target, alpha),
+            ])
+            .spacing(8)
+            .height(MIXER_ROW)
+            .align_y(Alignment::Center)
+            .into()
+        });
+        let shown = mixer.apps.len().min(MIXER_VISIBLE);
+        let height = MIXER_ROW * shown as f32;
+        let list = widget::scrollable(column::with_children(rows.collect::<Vec<_>>()))
+            .direction(hidden_scrollbar())
+            .on_scroll(|viewport| {
+                let y = viewport.relative_offset().y;
+                Message::MixerScrolled(if y.is_finite() { y } else { 0.0 })
+            })
+            .height(height)
+            .width(Length::Fill);
+        let mut parts = vec![list.into()];
+        if mixer.apps.len() > MIXER_VISIBLE {
+            parts.push(scroll_bar(
+                MIXER_VISIBLE as f32 / mixer.apps.len() as f32,
+                ilha.mixer_scroll,
+                true,
+                Length::Fixed(height),
+                alpha,
+            ));
+        }
+        row::with_children(parts).spacing(6).into()
+    };
+    row::with_children(vec![general.into(), divider(alpha), apps])
+        .spacing(24)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Slider de volume do mixer, com o ponto branco para arrastar.
+fn volume_slider(
+    target: MixerTarget,
+    percent: u8,
+    rail: f32,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let style = move |_: &cosmic::Theme| cosmic::iced::widget::slider::Style {
+        rail: cosmic::iced::widget::slider::Rail {
+            backgrounds: (white(alpha).into(), white(0.2 * alpha).into()),
+            width: rail,
+            border: Border {
+                radius: (rail / 2.0).into(),
+                ..Default::default()
+            },
+        },
+        handle: cosmic::iced::widget::slider::Handle {
+            shape: cosmic::iced::widget::slider::HandleShape::Circle { radius: rail + 1.0 },
+            background: white(alpha).into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+        breakpoint: cosmic::iced::widget::slider::Breakpoint {
+            color: Color::TRANSPARENT,
+        },
+    };
+    widget::slider(0..=100u8, percent, move |value| {
+        Message::MixerVolume(target.clone(), value)
+    })
+    .on_release(Message::MixerReleased)
+    .height(16.0)
+    .width(Length::Fill)
+    .class(cosmic::theme::iced::Slider::Custom {
+        active: Rc::new(style),
+        hovered: Rc::new(style),
+        dragging: Rc::new(style),
+    })
+    .into()
+}
+
+/// Mudo do mixer; mudo, o ícone fica apagado.
+fn mute_button(muted: bool, target: MixerTarget, alpha: f32) -> Element<'static, Message> {
+    let handle = if muted {
+        icon::from_svg_bytes(include_bytes!(
+            "../../../data/icons/ilha-volume-muted-symbolic.svg"
+        ))
+    } else {
+        icon::from_svg_bytes(include_bytes!(
+            "../../../data/icons/ilha-volume-symbolic.svg"
+        ))
+    };
+    button::custom(
+        handle
+            .icon()
+            .size(14)
+            .opacity(if muted { 0.45 } else { 0.9 } * alpha),
+    )
+    .padding(5)
+    .on_press(Message::MixerMute(target))
+    .class(cosmic::theme::Button::Transparent)
     .into()
 }
 

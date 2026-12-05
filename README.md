@@ -47,15 +47,23 @@ COSMIC. Clique para abrir; Esc ou a perda de foco recolhem a ilha. Alt+F4
 com ela aberta encerra. Não usa serviço de sistema Windows.
 A tela inicial usa a composição da versão COSMIC, com faixa de dias e timer.
 Clique na faixa de datas para abrir o calendário mensal: setas mudam o mês,
-os dias podem ser selecionados e **Hoje** retorna à data atual. A agenda ao
-lado aceita título e horário opcional. Clique em **Sem horário** para ativar
-os campos `HH : MM`, digite a hora e os minutos e use o **×** para voltar
-ao dia todo. Enter ou **Adicionar** salva; o **×** na lista remove o
-compromisso. Os compromissos ficam somente neste computador, em
-`%LOCALAPPDATA%\Ilha\agenda.json`, e os dias marcados recebem um ponto.
-Compromissos com horário têm lembrete 10 minutos antes e na hora; os sem
-horário não geram alarme. A lista do dia permite rolar quando houver vários
-itens. Falhas de leitura ou gravação aparecem na tela e preservam os dados.
+os dias podem ser selecionados e **Hoje** retorna à data atual. Na agenda ao
+lado, **+ Novo compromisso** abre uma linha com título, relógio e **×**.
+Sem clicar no relógio o compromisso é de dia todo; com ele, aparecem os
+campos de hora e minuto e o chip de antecedência, que alterna entre 10, 15,
+30 e 5 minutos antes ou sem aviso. Enter salva e Esc fecha o formulário; o
+**×** de cada cartão remove o compromisso. Os compromissos ficam somente
+neste computador, em `%LOCALAPPDATA%\Ilha\agenda.json`, e os dias marcados
+recebem um ponto. Compromissos com horário avisam na antecedência escolhida
+e na hora; os de dia todo avisam uma vez a partir das 9:00. Vários avisos
+entram em fila, e o cursor sobre a ilha segura o aviso atual. Abrir a ilha
+durante um aviso mostra o calendário no dia de hoje. A lista do dia ganha uma
+barra fina quando há mais itens do que cabem. Falhas de leitura ou gravação
+aparecem na tela e preservam os dados.
+A aba **Tarefas** guarda uma lista simples: Enter no campo adiciona no topo,
+o marcador conclui e o **×** remove. O resumo mostra pendentes e progresso;
+**Limpar feitas** tira as concluídas e **Limpar tudo** pede um segundo
+clique para confirmar. A lista fica em `%LOCALAPPDATA%\Ilha\tarefas.json`.
 O timer local permite pausar, retomar, cancelar e usar pomodoro; ao recolher,
 a contagem permanece visível. O término usa o som de lembrete do Windows.
 O player usa as sessões de mídia do Windows: faixa, artista, álbum, capa,
@@ -75,15 +83,19 @@ As capas vêm do Windows; a ilha não busca imagens na internet.
 A bandeja recebe arquivos e pastas arrastados do Explorador. Aproximar o
 arquivo da ilha abre a aba **Bandeja**; cancelar o arrasto recolhe a abertura
 automática. A entrada guarda somente referências: os originais continuam
-nas suas pastas. A lista persiste em `%LOCALAPPDATA%\Ilha\bandeja.json`.
-Arraste um item da bandeja para uma pasta para transferi-lo. A saída aceita
-copiar ou mover conforme a operação escolhida pelo Explorador; Ctrl força
-cópia e Shift força movimentação. Após uma transferência aceita, o item sai
-da lista; cancelar o arrasto mantém a referência. **×** e **Limpar** retiram
-somente referências, sem apagar os arquivos. Itens temporariamente
-indisponíveis permanecem na lista. Anexos virtuais sem caminho de arquivo
-local ainda não são aceitos.
-Agents, pets e mixer de áudio ainda não foram portados.
+nas suas pastas. A lista persiste em `%LOCALAPPDATA%\Ilha\bandeja.json`,
+inclusive depois de reiniciar o PC, e não tem limite: os cartões ficam numa
+fileira com rolagem lateral (a roda do mouse também rola). Arraste um item
+da bandeja para uma pasta para copiá-lo; depois da cópia o item sai da
+lista, e cancelar o arrasto o mantém. **×** e **Limpar** retiram somente
+referências, sem apagar os arquivos. Itens cujo
+arquivo foi apagado ou movido fora da ilha saem da lista ao abri-la. Anexos
+virtuais sem caminho de arquivo local ainda não são aceitos.
+A aba **Mixer** mostra o volume geral, o nome da saída padrão e uma linha
+por app tocando som agora, com slider e mudo. Sessões do mesmo app viram uma
+linha só; os sons do sistema ficam de fora. A ilha relê o estado a cada
+segundo, só com a aba aberta. Trocar a saída padrão ainda não é possível
+pela ilha. Agents e pets ainda não foram portados.
 Leitores de tela ainda não têm suporte aos controles: habilitar `a11y` na
 revisão atual falha no adaptador Windows de `accesskit_winit` com `E0782`.
 Os botões podem ser percorridos por Tab; Esc recolhe a ilha.

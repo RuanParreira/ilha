@@ -378,6 +378,11 @@ pub(crate) struct Ilha {
     pub calendar: crate::calendar_panel::State,
     pub tray: crate::tray::State,
     pub todo: crate::todo::State,
+    /// Último estado lido do mixer; `None` antes da primeira leitura.
+    pub mixer: Option<Result<crate::audio::Mixer, String>>,
+    /// Slider do mixer sendo arrastado e seu valor.
+    pub mixer_drag: Option<(MixerTarget, u8)>,
+    pub mixer_scroll: f32,
     pub timer: Option<Timer>,
     /// Aviso de timer concluído na ilha fechada ("Tempo esgotado"...).
     /// Também contém lembretes de compromisso, sem substituir um aviso de timer.
@@ -401,6 +406,14 @@ pub enum Page {
     Timer,
     Todo,
     Tray,
+    Mixer,
+}
+
+/// O que um slider ou botão de mudo do mixer controla.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MixerTarget {
+    System,
+    App(String),
 }
 
 #[derive(Debug, Clone)]
@@ -458,6 +471,12 @@ pub(crate) enum Message {
     SeekReleased,
     MediaTick,
     WarmedUp,
+    /// Relê o mixer (a cada 1 s, só com a aba aberta).
+    MixerTick,
+    MixerVolume(MixerTarget, u8),
+    MixerReleased,
+    MixerMute(MixerTarget),
+    MixerScrolled(f32),
 }
 
 impl Ilha {
@@ -495,6 +514,9 @@ impl Ilha {
                 calendar: crate::calendar_panel::State::new(Local::now().date_naive()),
                 tray: crate::tray::State::default(),
                 todo: crate::todo::State::default(),
+                mixer: None,
+                mixer_drag: None,
+                mixer_scroll: 0.0,
                 timer: None,
                 notice: None,
                 notices: Default::default(),
@@ -646,6 +668,56 @@ impl Ilha {
                 self.warm_up = false;
                 Ok(())
             }
+            Message::MixerTick => {
+                self.mixer = Some(crate::audio::snapshot());
+                Ok(())
+            }
+            Message::MixerVolume(target, percent) => {
+                if self.mixer_drag.as_ref() != Some(&(target.clone(), percent)) {
+                    match &target {
+                        MixerTarget::System => crate::audio::set_system(Some(percent), None),
+                        MixerTarget::App(name) => crate::audio::set_app(name, Some(percent), None),
+                    }
+                    // Soltar antes da próxima leitura não volta ao valor antigo.
+                    if let Some(Ok(mixer)) = &mut self.mixer {
+                        match &target {
+                            MixerTarget::System => mixer.percent = percent,
+                            MixerTarget::App(name) => {
+                                for app in mixer.apps.iter_mut().filter(|app| &app.name == name) {
+                                    app.percent = percent;
+                                }
+                            }
+                        }
+                    }
+                    self.mixer_drag = Some((target, percent));
+                }
+                Ok(())
+            }
+            Message::MixerScrolled(offset) => {
+                self.mixer_scroll = offset;
+                Ok(())
+            }
+            Message::MixerReleased => {
+                self.mixer_drag = None;
+                Ok(())
+            }
+            Message::MixerMute(target) => {
+                if let Some(Ok(mixer)) = &mut self.mixer {
+                    match &target {
+                        MixerTarget::System => {
+                            mixer.muted = !mixer.muted;
+                            crate::audio::set_system(None, Some(mixer.muted));
+                        }
+                        MixerTarget::App(name) => {
+                            if let Some(app) = mixer.apps.iter_mut().find(|app| &app.name == name) {
+                                app.muted = !app.muted;
+                                crate::audio::set_app(name, None, Some(app.muted));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
             Message::MediaTick => {
                 if self.media_selection.pending() {
                     self.update_media_selection(Instant::now());
@@ -694,6 +766,9 @@ impl Ilha {
             Message::Page(page) => {
                 if page == Page::Tray {
                     self.tray.prune();
+                }
+                if page == Page::Mixer {
+                    self.mixer = Some(crate::audio::snapshot());
                 }
                 self.tray.auto_opened = false;
                 self.tray.close_pending = false;
@@ -1011,6 +1086,7 @@ impl Ilha {
             self.notice = None;
         } else {
             self.seek_drag = None;
+            self.mixer_drag = None;
             let player = self.player().cloned();
             self.media_linger.update(player.as_ref(), Instant::now());
         }
@@ -1211,6 +1287,11 @@ impl Ilha {
         }
         if self.warm_up {
             subscriptions.push(iced::time::every(WARM_UP).map(|_| Message::WarmedUp));
+        }
+        // O Windows não avisa a ilha sem callbacks COM: relê só com a aba à vista.
+        if self.open && self.page == Page::Mixer {
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(1)).map(|_| Message::MixerTick));
         }
         if self.tray.close_pending {
             subscriptions
