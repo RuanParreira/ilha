@@ -16,7 +16,7 @@ aparece e nada roda.
 - [x] **Fase 1: aba Agents.** Mascote ao vivo, um pet por sessão, limites do
       plano (`claude -p /usage`), tokens de hoje e barras de 7 dias, seletor
       Claude/Codex.
-- [ ] **Fase 2: ilha fechada.** Slime trabalhando na ilha recolhida (um por
+- [x] **Fase 2: ilha fechada.** Slime trabalhando na ilha recolhida (um por
       sessão, até 3) e aviso de "pronto!" quando o turno termina com você fora
       do terminal/app. Fecha a 0.2.0.
 - [ ] **Fase 3: hooks no Windows.** `ilha-windows.exe --hook <tipo>` grava as

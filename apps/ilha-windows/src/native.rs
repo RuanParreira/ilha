@@ -494,6 +494,20 @@ static LOCATION_PROCESS: AtomicU32 = AtomicU32::new(0);
 /// à frente (~0,4%). O aviso de tela cheia do shell (`ABN_FULLSCREENAPP`)
 /// custaria zero, mas não chegou em teste nem para janela marcada com
 /// `MarkFullscreenWindow`.
+/// Nome do executável da janela em primeiro plano, minúsculo e sem `.exe`
+/// (ex.: `windowsterminal`, `code`, `claude`).
+pub fn foreground_exe() -> Option<String> {
+    let mut process = 0;
+    // SAFETY: só consulta; ponteiro para variável local.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    if process == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&crate::audio::image_path(process)?);
+    let stem = std::path::Path::new(&path).file_stem()?.to_str()?;
+    Some(stem.to_lowercase())
+}
+
 fn watch_foreground_process() {
     let mut process = 0;
     // SAFETY: só consulta; ponteiro para variável local.

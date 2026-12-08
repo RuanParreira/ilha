@@ -37,10 +37,17 @@ const LIMITS_EXHAUSTED: Duration = Duration::from_secs(10 * 60);
 pub const LIMITS_PAGE: Duration = Duration::from_secs(60);
 const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+/// Mascote da ilha fechada (40×26 px).
+const MASCOT_SMALL: f32 = 2.0;
+/// Chaves do mascote único em `pose_changes` (as sessões usam `pets::key`).
+const PAGE_KEY: &str = "";
+const COMPACT_KEY: &str = "*";
 
 pub struct State {
     claude: Option<AgentStats>,
     codex: Option<AgentStats>,
+    /// Os dois juntos, para a ilha fechada (`agents::combine`).
+    combined: Option<AgentStats>,
     limits: Option<Limits>,
     codex_limits: Option<Limits>,
     selected: Provider,
@@ -74,6 +81,7 @@ impl Default for State {
         Self {
             claude: None,
             codex: None,
+            combined: None,
             limits: None,
             codex_limits: None,
             selected: Provider::Claude,
@@ -109,15 +117,35 @@ impl State {
         }
     }
 
-    pub fn set_claude(&mut self, stats: AgentStats) {
+    /// Guarda os dados novos e devolve o aviso de "terminou" / "precisa de
+    /// você", se uma sessão acabou de chegar a um desses estados.
+    pub fn set_claude(&mut self, stats: AgentStats) -> Option<Notice> {
+        let notice = notice(self.claude.as_ref(), &stats);
         self.claude = Some(stats);
         self.rebuild();
+        notice.map(|n| self.tinted(n))
     }
 
-    pub fn set_codex(&mut self, update: crate::codex::Update) {
+    pub fn set_codex(&mut self, update: crate::codex::Update) -> Option<Notice> {
+        let notice = notice(self.codex.as_ref(), &update.stats);
         self.codex = Some(update.stats);
         self.codex_limits = update.limits;
         self.rebuild();
+        notice.map(|n| self.tinted(n))
+    }
+
+    /// O aviso na cor do pet da sessão.
+    fn tinted(&self, mut notice: Notice) -> Notice {
+        notice.tint = self
+            .combined
+            .as_ref()
+            .map(|stats| self.slimes_of(stats))
+            .and_then(|slimes| slimes.into_iter().find(|s| s.key == notice.key))
+            .map_or_else(
+                || pets::tint(notice.provider, self.pets.tint(&notice.key).unwrap_or(0)),
+                |slime| slime.tint,
+            );
+        notice
     }
 
     pub fn select(&mut self, provider: Provider) {
@@ -157,20 +185,25 @@ impl State {
                 .collect()
         });
         self.pets.update(groups, Instant::now());
+        self.combined = crate::agents::combine(self.claude.as_ref(), self.codex.as_ref());
     }
 
-    /// Avança a animação e registra o começo de cada pose.
+    /// Avança a animação e registra o começo de cada pose (aba e ilha fechada).
     pub fn tick(&mut self) {
         self.mascot_t = (self.start.elapsed().as_secs_f64() % 3600.0) as f32;
-        let slimes = self.slimes();
-        let poses: Vec<(String, Pose)> = if slimes.is_empty() {
-            self.pose()
-                .map(|p| (String::new(), p))
-                .into_iter()
-                .collect()
-        } else {
-            slimes.into_iter().map(|s| (s.key, s.pose)).collect()
-        };
+        let mut poses: Vec<(String, Pose)> = Vec::new();
+        for (single, stats) in [
+            (PAGE_KEY, self.stats(self.selected)),
+            (COMPACT_KEY, self.combined.as_ref()),
+        ] {
+            let Some(stats) = stats else { continue };
+            let slimes = self.slimes_of(stats);
+            if slimes.is_empty() {
+                poses.extend(self.pose_of(stats).map(|p| (single.to_owned(), p)));
+            } else {
+                poses.extend(slimes.into_iter().map(|s| (s.key, s.pose)));
+            }
+        }
         let now = Instant::now();
         self.pose_changes
             .retain(|key, _| poses.iter().any(|(k, _)| k == key));
@@ -225,7 +258,25 @@ impl State {
 
     /// Pose do mascote do agente escolhido; `None` sem logs dele.
     pub fn pose(&self) -> Option<Pose> {
-        let stats = self.stats(self.selected)?;
+        self.pose_of(self.stats(self.selected)?)
+    }
+
+    /// Na ilha fechada o mascote só aparece quando não está parado.
+    fn compact_pose(&self) -> Option<Pose> {
+        self.pose_of(self.combined.as_ref()?)
+            .filter(|p| !matches!(p, Pose::Idle | Pose::Bored | Pose::Napping | Pose::Petted))
+    }
+
+    /// Algum agente tem algo para mostrar na ilha fechada.
+    pub fn compact_active(&self) -> bool {
+        self.compact_pose().is_some()
+            || self
+                .combined
+                .as_ref()
+                .is_some_and(|stats| !self.slimes_of(stats).is_empty())
+    }
+
+    fn pose_of(&self, stats: &AgentStats) -> Option<Pose> {
         if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
             return Some(Pose::Petted);
         }
@@ -255,11 +306,10 @@ impl State {
 
     /// Com duas ou mais sessões em andamento, um slime para cada; senão,
     /// vazio e vale o mascote único.
-    fn slimes(&self) -> Vec<Slime> {
-        let list: Vec<Slime> = self
-            .stats(self.selected)
-            .into_iter()
-            .flat_map(|s| &s.sessions)
+    fn slimes_of(&self, stats: &AgentStats) -> Vec<Slime> {
+        let list: Vec<Slime> = stats
+            .sessions
+            .iter()
             .enumerate()
             .map(|(i, session)| Slime {
                 key: pets::key(session).to_owned(),
@@ -443,7 +493,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
         || ago.clone(),
         |session| format!("{} · {ago}", session.project),
     );
-    let slimes = state.slimes();
+    let slimes = state.slimes_of(stats);
     let agora: Element<'_, Message> = if slimes.is_empty() {
         let mut items = Vec::new();
         if let Some(pose) = state.pose() {
@@ -451,7 +501,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
             // Clique: carinho (pulinho com coração).
             items.push(
                 mouse_area(
-                    container(state.mascot(pose, MASCOT_BIG, alpha, body, stats.leaving, ""))
+                    container(state.mascot(pose, MASCOT_BIG, alpha, body, stats.leaving, PAGE_KEY))
                         .padding(Padding {
                             left: mascot::center_inset(MASCOT_BIG),
                             ..Padding::ZERO
@@ -777,4 +827,271 @@ fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
 /// Horário da touquinha: das 22h às 6h.
 fn is_night(now: DateTime<Local>) -> bool {
     !(6..22).contains(&now.hour())
+}
+
+/// Pose de quem está no meio de um turno (conta para as bolinhas).
+fn is_working(pose: Pose) -> bool {
+    matches!(
+        pose,
+        Pose::Thinking | Pose::Working(_) | Pose::Waiting | Pose::Sweeping | Pose::Oops
+    )
+}
+
+/// Ilha fechada: o mascote (ou um pet por sessão) à esquerda e, à direita,
+/// há quanto tempo trabalha ou bolinhas com várias sessões trabalhando.
+pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
+    let Some(stats) = state.combined.as_ref() else {
+        return widget::Space::new().into();
+    };
+    let slimes = state.slimes_of(stats);
+    let mut items: Vec<Element<'_, Message>> = if slimes.is_empty() {
+        let Some(pose) = state.compact_pose() else {
+            return widget::Space::new().into();
+        };
+        vec![state.mascot(
+            pose,
+            MASCOT_SMALL,
+            alpha,
+            (stats.provider, mascot::body_color(stats.provider)),
+            stats.leaving,
+            COMPACT_KEY,
+        )]
+    } else {
+        slimes
+            .iter()
+            .map(|s| {
+                state.mascot(
+                    s.pose,
+                    MASCOT_SMALL,
+                    alpha,
+                    (s.provider, s.tint),
+                    s.ended,
+                    &s.key,
+                )
+            })
+            .collect()
+    };
+    items.push(widget::Space::new().width(Length::Fill).into());
+    let turns: Vec<_> = stats
+        .sessions
+        .iter()
+        .filter(|s| is_working(pets::session_pose(s)))
+        .collect();
+    let working: Vec<(Provider, bool)> = turns.iter().map(|s| (s.provider, s.waiting)).collect();
+    if let Some(colors) = pets::dot_colors(&working, WAITING_AMBER) {
+        // Duas ou mais trabalhando: tempo e tokens não diriam de quem são.
+        let (w, h) = mascot::dots_size();
+        items.push(
+            canvas(mascot::Dots {
+                colors,
+                t: state.mascot_t,
+                alpha,
+            })
+            .width(Length::Fixed(w))
+            .height(Length::Fixed(h))
+            .into(),
+        );
+    } else if let Some(since) = turns.iter().filter_map(|s| s.since).min() {
+        let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
+        let label = match turns.iter().map(|s| s.turn_output).sum::<u64>() {
+            0 => elapsed,
+            output => format!("{elapsed} · ↓ {}", claude::fmt_tokens(output)),
+        };
+        let color = if stats.waiting {
+            WAITING_AMBER
+        } else {
+            mascot::body_color(stats.provider)
+        };
+        items.push(
+            text::caption(label)
+                .size(12)
+                .font(cosmic::font::mono())
+                .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
+                .into(),
+        );
+    }
+    row::with_children(items)
+        .spacing(4)
+        .width(320)
+        .padding([0, 16])
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Aviso na ilha fechada quando uma sessão termina ou pede aprovação.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub summary: String,
+    pub project: String,
+    pub pose: Pose,
+    pub provider: Provider,
+    /// Sessão do Claude Desktop/Codex app (e não de um terminal).
+    pub desktop: bool,
+    key: String,
+    tint: Color,
+}
+
+/// Compara com os dados anteriores, sessão por sessão: uma terminar
+/// enquanto outra trabalha também avisa.
+fn notice(before: Option<&AgentStats>, stats: &AgentStats) -> Option<Notice> {
+    // Sem dados anteriores (partida da ilha), nada é novidade.
+    let before = before?;
+    let was = |id: &str| before.sessions.iter().find(|s| s.id == id);
+    stats.sessions.iter().find_map(|s| {
+        let prev = was(&s.id);
+        let (summary, pose) = if s.waiting && !prev.is_some_and(|p| p.waiting) {
+            (
+                format!("{} precisa de você", s.provider.label()),
+                Pose::Waiting,
+            )
+        } else if s.celebrating && !s.waiting && !prev.is_some_and(|p| p.celebrating) {
+            (
+                format!("{} terminou", s.provider.label()),
+                Pose::Celebrating,
+            )
+        } else {
+            return None;
+        };
+        Some(Notice {
+            summary,
+            project: s.project.clone(),
+            pose,
+            provider: s.provider,
+            desktop: s.desktop,
+            key: pets::key(s).to_owned(),
+            tint: mascot::body_color(s.provider),
+        })
+    })
+}
+
+/// Você já está olhando a sessão: o terminal/editor (sessão de terminal) ou
+/// o app do agente (sessão do app). `exe`: executável em primeiro plano,
+/// minúsculo e sem `.exe`.
+pub fn watching(notice: &Notice, exe: &str) -> bool {
+    let desktop_app = match notice.provider {
+        Provider::Claude => exe == "claude",
+        Provider::Codex => exe.contains("codex") || exe.contains("chatgpt"),
+    };
+    if notice.desktop {
+        return desktop_app;
+    }
+    !desktop_app
+        && [
+            "windowsterminal",
+            "openconsole",
+            "conhost",
+            "cmd",
+            "powershell",
+            "pwsh",
+            "wezterm",
+            "alacritty",
+            "mintty",
+            "code",
+            "cursor",
+            "windsurf",
+            "idea",
+            "pycharm",
+            "rustrover",
+        ]
+        .iter()
+        .any(|t| exe == *t || exe.starts_with(&format!("{t}64")))
+}
+
+pub fn notice_view<'a>(state: &State, notice: &'a Notice, alpha: f32) -> Element<'a, Message> {
+    let color = if notice.pose == Pose::Waiting {
+        WAITING_AMBER
+    } else {
+        mascot::body_color(notice.provider)
+    };
+    row::with_children(vec![
+        state.mascot(
+            notice.pose,
+            MASCOT_SMALL,
+            alpha,
+            (notice.provider, notice.tint),
+            None,
+            &notice.key,
+        ),
+        text::body(notice.summary.as_str())
+            .size(13)
+            .ellipsize(ONE_LINE)
+            .class(cosmic::theme::Text::Color(white(alpha)))
+            .width(Length::Fill)
+            .into(),
+        text::caption(notice.project.as_str())
+            .size(11)
+            .ellipsize(ONE_LINE)
+            .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
+            .into(),
+    ])
+    .spacing(8)
+    .width(320)
+    .padding([0, 16, 0, 12])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::LiveSession;
+
+    fn stats(sessions: Vec<LiveSession>) -> AgentStats {
+        AgentStats {
+            sessions,
+            ..Default::default()
+        }
+    }
+
+    fn session(id: &str, celebrating: bool, waiting: bool) -> LiveSession {
+        LiveSession {
+            id: id.into(),
+            project: "ilha".into(),
+            celebrating,
+            waiting,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn avisa_so_na_mudanca_de_estado() {
+        let working = stats(vec![session("a", false, false)]);
+        let done = stats(vec![session("a", true, false)]);
+        // Na partida não há "antes": nada é novidade.
+        assert_eq!(notice(None, &done), None);
+        let n = notice(Some(&working), &done).unwrap();
+        assert_eq!(n.summary, "Claude terminou");
+        assert_eq!(n.pose, Pose::Celebrating);
+        // Continuar comemorando não avisa de novo.
+        assert_eq!(notice(Some(&done), &done), None);
+        let waiting = stats(vec![session("a", false, true)]);
+        assert_eq!(
+            notice(Some(&working), &waiting).unwrap().pose,
+            Pose::Waiting
+        );
+    }
+
+    #[test]
+    fn outra_sessao_terminando_avisa() {
+        let before = stats(vec![session("a", false, false), session("b", false, false)]);
+        let after = stats(vec![session("a", false, false), session("b", true, false)]);
+        assert_eq!(notice(Some(&before), &after).unwrap().key, "b");
+    }
+
+    #[test]
+    fn olhando_a_sessao() {
+        let mut n = notice(
+            Some(&stats(vec![session("a", false, false)])),
+            &stats(vec![session("a", true, false)]),
+        )
+        .unwrap();
+        assert!(watching(&n, "windowsterminal"));
+        assert!(watching(&n, "code"));
+        assert!(!watching(&n, "chrome"));
+        // O app do Claude não é o terminal da sessão de CLI.
+        assert!(!watching(&n, "claude"));
+        n.desktop = true;
+        assert!(watching(&n, "claude"));
+        assert!(!watching(&n, "windowsterminal"));
+    }
 }

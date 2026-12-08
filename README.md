@@ -87,8 +87,12 @@ computador (`%USERPROFILE%\.claude` e `%USERPROFILE%\.codex`). Ela mostra o
 mascote com o que o agente está fazendo, um pet por sessão quando há várias, os tokens de
 hoje com as barras dos últimos 7 dias e, no Claude, a sessão e a semana do
 plano (consultadas com `claude -p /usage`, sem janela de console). Clique no
-mascote para um carinho. A ilha fechada e os avisos de "terminou" ainda não
-mostram o mascote.
+mascote para um carinho. Com um agente trabalhando, a ilha fechada mostra o
+mascote (um pet por sessão, até 3) com o tempo e os tokens do turno, ou
+bolinhas quando várias sessões trabalham; clicar nela abre a aba Agents.
+Quando um turno termina ou pede aprovação, a ilha fechada avisa por 6 s, a
+menos que você já esteja no terminal/editor da sessão (ou no app, para
+sessões do Claude Desktop e do Codex).
 Leitores de tela ainda não têm suporte aos controles: habilitar `a11y` na
 revisão atual falha no adaptador Windows de `accesskit_winit` com `E0782`.
 Os botões podem ser percorridos por Tab; Esc recolhe a ilha.

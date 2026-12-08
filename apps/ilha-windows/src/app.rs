@@ -78,10 +78,11 @@ const PAGE_W: f32 = 672.0;
 /// Tarefas: campo (34) + 10 + três linhas da lista.
 pub const TODO: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 146.0 + PAGE_BOTTOM);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Notice {
     Timer(&'static str),
     Agenda(crate::calendar_panel::Alert),
+    Agent(crate::agents_panel::Notice),
 }
 
 impl Notice {
@@ -94,6 +95,7 @@ impl Notice {
             Notice::Agenda(Alert::Soon { .. }) => Duration::from_secs(6),
             Notice::Agenda(Alert::Today(_)) => Duration::from_secs(8),
             Notice::Agenda(Alert::Now(_)) => Duration::from_secs(10),
+            Notice::Agent(_) => Duration::from_secs(6),
         }
     }
 }
@@ -1140,11 +1142,13 @@ impl Ilha {
                 self.layout()
             }
             Message::Claude(stats) => {
-                self.agents.set_claude(stats);
+                let notice = self.agents.set_claude(stats);
+                self.agent_changed(notice);
                 return self.agents.refresh_limits(None);
             }
             Message::Codex(update) => {
-                self.agents.set_codex(update);
+                let notice = self.agents.set_codex(update);
+                self.agent_changed(notice);
                 Ok(())
             }
             Message::LimitsFetched(limits) => {
@@ -1216,6 +1220,7 @@ impl Ilha {
         self.update_media_selection(Instant::now());
         // Abrir com um aviso de compromisso na tela leva ao dia dele.
         let agenda_notice = open && matches!(self.notice, Some(Notice::Agenda(_)));
+        let agent_notice = open && matches!(self.notice, Some(Notice::Agent(_)));
         if open {
             // Aberta, a página do timer mostra o estado; o aviso sai.
             self.notice = None;
@@ -1229,7 +1234,10 @@ impl Ilha {
             self.leaving = None;
             // Ao abrir, some da bandeja o que foi apagado ou movido pelo Explorer.
             self.tray.prune();
-            self.page = if !self.tray.files.items.is_empty()
+            // Abre no que a ilha fechada mostrava.
+            self.page = if agent_notice || self.compact_agents() {
+                Page::Agents
+            } else if !self.tray.files.items.is_empty()
                 && self.timer.is_none()
                 && self.compact_media().is_none()
             {
@@ -1261,6 +1269,28 @@ impl Ilha {
             (w + HOVER_GROW.0, h + HOVER_GROW.1)
         } else {
             (w, h)
+        }
+    }
+
+    /// A ilha fechada mostra os agents (o timer e a mídia passam na frente).
+    fn compact_agents(&self) -> bool {
+        self.timer.is_none() && self.compact_media().is_none() && self.agents.compact_active()
+    }
+
+    /// Dados novos de um agente: mostra o aviso (se você não está olhando a
+    /// sessão) e ajusta a largura da ilha fechada.
+    fn agent_changed(&mut self, notice: Option<crate::agents_panel::Notice>) {
+        if let Some(notice) = notice
+            && !self.open
+            && !self.fullscreen
+            && self.notice.is_none()
+            && !crate::native::foreground_exe()
+                .is_some_and(|exe| crate::agents_panel::watching(&notice, &exe))
+        {
+            self.notice = Some(Notice::Agent(notice));
+        }
+        if !self.open {
+            self.anim.set_target(self.target_size(), Motion::SOFT);
         }
     }
 
@@ -1321,6 +1351,7 @@ impl Ilha {
             || self.notice.is_some()
             || self.compact_media().is_some()
             || !self.tray.files.items.is_empty()
+            || self.agents.compact_active()
         {
             (320.0, 32.0)
         } else {
@@ -1437,7 +1468,14 @@ impl Ilha {
             Subscription::run(crate::claude::watch).map(Message::Claude),
             Subscription::run(crate::codex::watch).map(Message::Codex),
         ];
-        if self.open && self.page == Page::Agents && self.agents.pose().is_some() {
+        let agents_shown = if self.open {
+            self.page == Page::Agents && self.agents.pose().is_some()
+        } else {
+            !self.fullscreen
+                && (matches!(self.notice, Some(Notice::Agent(_)))
+                    || (self.notice.is_none() && self.compact_agents()))
+        };
+        if agents_shown {
             subscriptions
                 .push(iced::time::every(crate::mascot::FRAME).map(|_| Message::MascotTick));
         }
@@ -1544,6 +1582,9 @@ impl Ilha {
             let content = match notice {
                 Notice::Timer(text) => crate::view::timer_notice(text, opacity),
                 Notice::Agenda(alert) => crate::view::agenda_notice(alert, opacity),
+                Notice::Agent(notice) => {
+                    crate::agents_panel::notice_view(&self.agents, notice, opacity)
+                }
             };
             layers.push(
                 container(content)
@@ -1590,6 +1631,25 @@ impl Ilha {
             && self.timer.is_none()
             && self.notice.is_none()
             && self.compact_media().is_none()
+            && self.agents.compact_active()
+        {
+            layers.push(
+                container(crate::agents_panel::compact(
+                    &self.agents,
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                ))
+                .width(Length::Fill)
+                .height(CLOSED.1)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if reveal < 1.0
+            && self.timer.is_none()
+            && self.notice.is_none()
+            && self.compact_media().is_none()
+            && !self.agents.compact_active()
             && !self.tray.files.items.is_empty()
         {
             layers.push(

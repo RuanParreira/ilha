@@ -114,6 +114,20 @@ fn sessions(device: &IMMDevice) -> windows::core::Result<Vec<(String, ISimpleAud
 /// Nome do app pelo executável: a descrição do arquivo ("Google Chrome") ou,
 /// sem ela, o nome do `.exe`.
 fn process_name(pid: u32) -> Option<String> {
+    let path = image_path(pid)?;
+    file_description(&path).or_else(|| {
+        let path = String::from_utf16_lossy(&path);
+        let stem = std::path::Path::new(&path)
+            .file_stem()?
+            .to_str()?
+            .to_owned();
+        let mut chars = stem.chars();
+        Some(chars.next()?.to_uppercase().chain(chars).collect())
+    })
+}
+
+/// Caminho do executável do processo, em UTF-16.
+pub(crate) fn image_path(pid: u32) -> Option<Vec<u16>> {
     let mut path = [0u16; 1024];
     let mut len = path.len() as u32;
     unsafe {
@@ -127,16 +141,7 @@ fn process_name(pid: u32) -> Option<String> {
         let _ = CloseHandle(process);
         read.ok()?;
     }
-    let path = &path[..len as usize];
-    file_description(path).or_else(|| {
-        let path = String::from_utf16_lossy(path);
-        let stem = std::path::Path::new(&path)
-            .file_stem()?
-            .to_str()?
-            .to_owned();
-        let mut chars = stem.chars();
-        Some(chars.next()?.to_uppercase().chain(chars).collect())
-    })
+    Some(path[..len as usize].to_vec())
 }
 
 fn file_description(path: &[u16]) -> Option<String> {
