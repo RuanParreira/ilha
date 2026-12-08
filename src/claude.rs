@@ -78,7 +78,12 @@ fn tool_name(line: &str) -> Option<&str> {
 /// para de trabalhar).
 pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
     cosmic::iced::stream::channel(4, |mut tx: Sender<ClaudeStats>| async move {
-        let Some(root) = std::env::home_dir().map(|h| h.join(".claude/projects")) else {
+        // `CLAUDE_CONFIG_DIR` muda a pasta do Claude Code (como `CODEX_HOME`).
+        let Some(root) = std::env::var_os("CLAUDE_CONFIG_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|h| h.join(".claude")))
+            .map(|dir| dir.join("projects"))
+        else {
             return;
         };
         // Sem Claude Code ainda: confere de tempos em tempos, para quem o
@@ -124,8 +129,12 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         #[cfg(windows)]
         let waiting_dir = crate::agents::windows_dir("claude")
             .unwrap_or_else(|| root.join("../../").join(WAITING_DIR));
+        // Pelo HOME, não pela pasta do Claude (que o `CLAUDE_CONFIG_DIR` muda).
         #[cfg(not(windows))]
-        let waiting_dir = root.join("../../").join(WAITING_DIR);
+        let waiting_dir = std::env::home_dir().map_or_else(
+            || root.join("../../").join(WAITING_DIR),
+            |h| h.join(WAITING_DIR),
+        );
         forget_old_ends(&waiting_dir);
         if std::fs::create_dir_all(&waiting_dir).is_ok()
             && let Err(err) = watcher.watch(&waiting_dir, RecursiveMode::NonRecursive)
@@ -917,7 +926,11 @@ fn clear_waiting(dir: &Path, id: &str, at: SystemTime) {
 /// Última pasta do `cwd`; conversas avulsas do Claude Desktop rodam numa
 /// pasta temporária (`scratch-<data>-<id>`) e viram só "Desktop".
 fn project_name(cwd: &str) -> String {
-    if cwd.contains("/.config/Claude/scratch-workspaces/") {
+    // Por trecho do caminho: no Windows fica em `...\Claude-Data\...\scratch-workspaces\...`.
+    if cwd
+        .split(['/', '\\'])
+        .any(|part| part == "scratch-workspaces")
+    {
         return "Desktop".to_owned();
     }
     Path::new(cwd)
@@ -1668,6 +1681,14 @@ mod tests {
             "Desktop"
         );
         assert_eq!(project_name("/home/u/Projetos/ilha"), "ilha");
+        assert_eq!(
+            project_name(
+                r"C:\Users\u\AppData\Local\Claude-Data\claude-x\scratch-workspaces\a\b\scratch-2026-11-13-0dec21"
+            ),
+            "Desktop"
+        );
+        #[cfg(windows)]
+        assert_eq!(project_name(r"C:\Projetos\ilha"), "ilha");
         let dir = std::env::temp_dir().join(format!("ilha-claude-title-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("s.jsonl");

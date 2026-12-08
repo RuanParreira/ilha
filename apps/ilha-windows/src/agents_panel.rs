@@ -274,6 +274,16 @@ impl State {
                 .is_some_and(|stats| !self.slimes_of(stats).is_empty())
     }
 
+    /// A ilha fechada precisa animar: dormindo (limite esgotado, por horas)
+    /// o mascote fica parado, para não gastar CPU em repouso.
+    pub fn compact_animating(&self) -> bool {
+        self.compact_pose().is_some_and(|p| p != Pose::Sleeping)
+            || self
+                .combined
+                .as_ref()
+                .is_some_and(|stats| !self.slimes_of(stats).is_empty())
+    }
+
     fn pose_of(&self, stats: &AgentStats) -> Option<Pose> {
         if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
             return Some(Pose::Petted);

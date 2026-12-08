@@ -1488,7 +1488,9 @@ impl Ilha {
         } else {
             !self.fullscreen
                 && (matches!(self.notice, Some(Notice::Agent(_)))
-                    || (self.notice.is_none() && self.compact_agents()))
+                    || (self.notice.is_none()
+                        && self.compact_agents()
+                        && self.agents.compact_animating()))
         };
         if agents_shown {
             subscriptions
