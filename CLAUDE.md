@@ -44,6 +44,23 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
 - `Position` do MPRIS não emite sinal: é consultada a cada 1 s **só enquanto expandida** com mídia.
 - libcosmic está fixado num `rev` no `Cargo.toml`; APIs de layer-shell vêm de `cosmic::iced::platform_specific`. Ao atualizar o rev, conferir `get_layer_surface`, `set_input_zone`, `SctkLayerSurfaceSettings`.
 
+## Versões e releases (Windows)
+
+- SemVer `MAIOR.MENOR.CORREÇÃO`, em `0.x.y` enquanto a ilha está em teste com amigos.
+  - **CORREÇÃO** (0.1.0 → 0.1.1): só correções de bug e ajustes visuais, sem função nova.
+  - **MENOR** (0.1.3 → 0.2.0): função nova ou mudança de comportamento visível. A correção volta a 0.
+  - **MAIOR**: 1.0.0 quando estiver estável para qualquer pessoa. Depois disso, sobe só em mudanças que quebram dados ou hábitos.
+- A versão fica num lugar só: `version` em `apps/ilha-windows/Cargo.toml`. O `build.rs` embute no `.exe`, e o `installer.iss` lê do `.exe`. Não repetir a versão em outro arquivo.
+- O pacote COSMIC (`Cargo.toml` da raiz) tem versão própria e não sobe junto.
+- Nunca reaproveitar um número já distribuído. O `AppId` do `installer.iss` nunca muda: é ele que faz o instalador atualizar em vez de duplicar.
+- Para lançar uma versão:
+  1. Ter o trabalho da versão já commitado, com a árvore limpa.
+  2. Rodar `.\scripts\windows.ps1 release -Version X.Y.Z`. Ele muda o `Cargo.toml` e o `Cargo.lock`, compila e gera `target\installer\IlhaSetup-X.Y.Z.exe`.
+  3. O usuário testa o instalador. Os comandos do Claude rodam numa sandbox: o registro que eles gravam (Aplicativos instalados, aviso de "já instalada") não vale no Windows real.
+  4. Commit `chore(windows): versão X.Y.Z` e tag anotada `windows-vX.Y.Z`.
+  5. Push só com autorização: `git push origin master windows windows-vX.Y.Z`.
+  6. Distribuir o instalador. Não há atualização automática, porque a ilha não acessa a rede. Quem já tem a ilha roda o instalador novo.
+
 ## Docs
 
 - `docs/arquitetura.md`: módulos, fluxo de mensagens, modos, animação, integração com o sistema.

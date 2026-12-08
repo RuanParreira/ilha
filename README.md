@@ -39,9 +39,12 @@ preservam a opção existente. Para desativar, remova o atalho Ilha dessa pasta.
 Instalador para distribuir (precisa do Inno Setup 6, `winget install JRSoftware.InnoSetup`):
 
 ```powershell
-cargo build --release -p ilha-windows --locked
-iscc apps\ilha-windows\installer.iss   # gera target\installer\IlhaSetup-<versão>.exe
+.\scripts\windows.ps1 release                  # versão atual
+.\scripts\windows.ps1 release -Version 0.2.0   # muda a versão e gera
 ```
+
+Gera `target\installer\IlhaSetup-<versão>.exe`. Quem já tem a ilha roda o
+instalador novo para atualizar; os dados são mantidos.
 
 O executável já inclui o runtime do Visual C++. O instalador não é assinado:
 o Windows mostra "Fornecedor desconhecido" (Mais informações, Executar assim mesmo).

@@ -1,10 +1,13 @@
 ; Instalador da ilha para Windows (Inno Setup 6).
-; Gerar: cargo build --release -p ilha-windows --locked
-;        iscc apps\ilha-windows\installer.iss
+; Gerar: .\scripts\windows.ps1 release [-Version X.Y.Z] (ver CLAUDE.md)
 ; Saída: target\installer\IlhaSetup-<versão>.exe
 
-#define Version "0.1.0"
 #define Exe "ilha-windows.exe"
+; Versão única em apps/ilha-windows/Cargo.toml; vem do executável compilado.
+#define Version GetStringFileInfo(SourcePath + "/../../target/release/" + Exe, "ProductVersion")
+#if Version == ""
+  #error Compile antes: cargo build --release -p ilha-windows --locked
+#endif
 #define AppId "{6F4B2C1E-8A3D-4E7B-9C51-2D0A7E3F9B14}"
 
 [Setup]

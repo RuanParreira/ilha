@@ -1,13 +1,16 @@
 param(
-    [ValidateSet('install', 'start', 'stop', 'uninstall')]
+    [ValidateSet('install', 'start', 'stop', 'uninstall', 'release')]
     [string] $Action = 'install',
-    [switch] $StartOnLogin
+    [switch] $StartOnLogin,
+    [string] $Version
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:OS -ne 'Windows_NT') { throw 'Este script requer Windows.' }
 if ($StartOnLogin -and $Action -ne 'install') { throw 'Use -StartOnLogin somente com install.' }
+if ($Version -and $Action -ne 'release') { throw 'Use -Version somente com release.' }
+if ($Version -and $Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Versao no formato MAIOR.MENOR.CORRECAO, por exemplo 0.2.0.' }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
 $installDirectory = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\Ilha'
@@ -35,15 +38,19 @@ function Write-Shortcut([string] $Path) {
     $shortcut.Save()
 }
 
+function Get-Cargo {
+    $command = Get-Command cargo -ErrorAction SilentlyContinue
+    $path = if ($command) { $command.Source } else { Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Rust/Cargo nao encontrado. Instale Rust antes de compilar a ilha.' }
+    $path
+}
+
 switch ($Action) {
     'install' {
         # Binarios de desenvolvimento precisam parar antes da recompilacao;
         # a instalacao existente segue ativa ate o novo arquivo estar pronto.
         Stop-Island $buildPaths
-        $cargoCommand = Get-Command cargo -ErrorAction SilentlyContinue
-        $cargo = if ($cargoCommand) { $cargoCommand.Source } else { Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe' }
-        if (-not (Test-Path -LiteralPath $cargo -PathType Leaf)) { throw 'Rust/Cargo nao encontrado. Instale Rust antes de atualizar a ilha.' }
-        & $cargo build --release -p ilha-windows --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
+        & (Get-Cargo) build --release -p ilha-windows --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
         if ($LASTEXITCODE -ne 0) { throw 'A compilacao falhou; a instalacao anterior foi preservada.' }
         New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
         $pendingBinary = Join-Path $installDirectory 'ilha-windows.exe.new'
@@ -60,6 +67,31 @@ switch ($Action) {
         Start-Process -FilePath $executable -WorkingDirectory $installDirectory -WindowStyle Hidden
     }
     'stop' { Stop-Island ($buildPaths + @($executable)) }
+    'release' {
+        # A versao fica so em apps\ilha-windows\Cargo.toml; o instalador a le do .exe.
+        $cargo = Get-Cargo
+        $manifest = Join-Path $projectRoot 'apps\ilha-windows\Cargo.toml'
+        if ($Version) {
+            $text = [IO.File]::ReadAllText($manifest)
+            $text = ([regex] '(?m)^version = "[^"]*"').Replace($text, "version = `"$Version`"", 1)
+            [IO.File]::WriteAllText($manifest, $text)
+            # Atualiza so a versao do proprio pacote no Cargo.lock.
+            & $cargo update --workspace --offline --manifest-path (Join-Path $projectRoot 'Cargo.toml')
+            if ($LASTEXITCODE -ne 0) { throw 'Nao foi possivel atualizar o Cargo.lock.' }
+        }
+        Stop-Island $buildPaths
+        & $cargo build --release -p ilha-windows --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
+        if ($LASTEXITCODE -ne 0) { throw 'A compilacao falhou.' }
+        $iscc = @((Get-Command iscc -ErrorAction SilentlyContinue | ForEach-Object Source),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')) |
+            Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+        if (-not $iscc) { throw 'Inno Setup 6 nao encontrado: winget install JRSoftware.InnoSetup' }
+        & $iscc /Q (Join-Path $projectRoot 'apps\ilha-windows\installer.iss')
+        if ($LASTEXITCODE -ne 0) { throw 'O instalador nao foi gerado.' }
+        $current = (Get-Item -LiteralPath $releaseBinary).VersionInfo.ProductVersion
+        Write-Output "Instalador: $(Join-Path $projectRoot "target\installer\IlhaSetup-$current.exe")"
+    }
     'uninstall' {
         Stop-Island @($executable)
         # Remover somente os arquivos conhecidos; dados e preferencias ficam.
