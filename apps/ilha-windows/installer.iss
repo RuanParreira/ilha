@@ -5,9 +5,10 @@
 
 #define Version "0.1.0"
 #define Exe "ilha-windows.exe"
+#define AppId "{6F4B2C1E-8A3D-4E7B-9C51-2D0A7E3F9B14}"
 
 [Setup]
-AppId={{6F4B2C1E-8A3D-4E7B-9C51-2D0A7E3F9B14}
+AppId={{#AppId}
 AppName=Ilha
 AppVersion={#Version}
 AppVerName=Ilha {#Version}
@@ -54,6 +55,25 @@ Type: dirifempty; Name: "{app}"
 ; Os dados em %LOCALAPPDATA%\Ilha (tarefas, bandeja, preferências) ficam.
 
 [Code]
+// Já instalada: avisa que é uma atualização (ou reinstalação) e deixa desistir.
+function InitializeSetup(): Boolean;
+var
+  Installed, Question: String;
+begin
+  Result := True;
+  if WizardSilent() or not RegQueryStringValue(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1',
+    'DisplayVersion', Installed) then
+    Exit;
+  if Installed = '{#Version}' then
+    Question := 'A Ilha {#Version} já está instalada.' + #13#10#13#10 +
+      'Deseja reinstalar? Suas tarefas, a bandeja e as preferências são mantidas.'
+  else
+    Question := 'A Ilha ' + Installed + ' já está instalada.' + #13#10#13#10 +
+      'Deseja atualizar para a versão {#Version}? Suas tarefas, a bandeja e as preferências são mantidas.';
+  Result := MsgBox(Question, mbConfirmation, MB_YESNO) = IDYES;
+end;
+
 // A ilha roda o tempo todo; precisa fechar antes de trocar o executável.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
