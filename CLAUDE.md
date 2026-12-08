@@ -4,6 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Ilha: dynamic island para o COSMIC desktop (Pop!_OS 24.04, Wayland). Rust + libcosmic, desenhada como layer-shell surface. Projeto pessoal, local. Código, comentários e textos da UI em português.
 
+**Foco atual: a versão Windows (`apps/ilha-windows`).** A versão COSMIC está pausada (não descontinuada): não testar no Pop!_OS a cada mudança, mas ao mexer em código compartilhado (`src/anim.rs`, `Cargo.lock` da raiz) evitar quebrar o build COSMIC e avisar quando puder afetá-lo.
+
 ## Comandos
 
 ```sh

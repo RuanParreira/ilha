@@ -17,7 +17,8 @@ Para atualizar, rode o instalador da versão nova: agenda, tarefas e bandeja
 são mantidas. Para remover, use Configurações > Aplicativos > Aplicativos
 instalados > Ilha.
 
-No COSMIC, a ilha é compilada a partir do código: veja
+A versão COSMIC está pausada; o foco agora é o Windows. Ela é compilada a
+partir do código: veja
 [COSMIC: instalar / atualizar](#cosmic-instalar--atualizar).
 
 ## Windows: o que a ilha faz
@@ -158,6 +159,9 @@ Compile cada aplicativo no seu sistema, selecionando seu pacote; não use
 e Windows. Etapas e critérios: [plano Windows](docs/plano-windows.md).
 
 ## COSMIC: instalar / atualizar
+
+> Pausada: o foco atual é a versão Windows. O código segue aqui e a versão
+> COSMIC volta no futuro, mas pode não compilar com as mudanças recentes.
 
 ```sh
 cargo install --path . --locked
