@@ -67,4 +67,5 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
 
 - `docs/arquitetura.md`: módulos, fluxo de mensagens, modos, animação, integração com o sistema.
 - `docs/roadmap.md`: features futuras e ideias.
+- `docs/roadmap-windows.md`: próximas features da ilha Windows, em ordem (agents, janela de configurações, notificações). Marcar `[x]` ao concluir.
 - `docs/referencias.md`: projetos estudados e por que não foram usados como base.
