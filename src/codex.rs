@@ -29,7 +29,7 @@ pub struct Update {
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".codex")))
+        .or_else(|| std::env::home_dir().map(|p| p.join(".codex")))
 }
 
 pub fn watch() -> impl futures::Stream<Item = Update> {
@@ -37,7 +37,7 @@ pub fn watch() -> impl futures::Stream<Item = Update> {
         let Some(home) = home() else { return };
         let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+            .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))
             .map(|p| p.join("ilha/codex"))
         else {
             return;

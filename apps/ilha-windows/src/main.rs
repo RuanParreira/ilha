@@ -5,6 +5,12 @@
 #[allow(dead_code)]
 mod agenda;
 #[cfg(windows)]
+#[path = "../../../src/agents.rs"]
+#[allow(dead_code)]
+mod agents;
+#[cfg(windows)]
+mod agents_panel;
+#[cfg(windows)]
 #[path = "../../../src/anim.rs"]
 #[allow(dead_code)]
 mod anim;
@@ -19,6 +25,12 @@ mod calendar;
 #[cfg(windows)]
 mod calendar_panel;
 #[cfg(windows)]
+#[path = "../../../src/claude.rs"]
+mod claude;
+#[cfg(windows)]
+#[path = "../../../src/codex.rs"]
+mod codex;
+#[cfg(windows)]
 mod file_drag;
 #[cfg(windows)]
 mod instance;
@@ -27,9 +39,20 @@ mod lasso;
 #[cfg(windows)]
 mod marquee;
 #[cfg(windows)]
+#[path = "../../../src/mascot.rs"]
+#[allow(dead_code)]
+mod mascot;
+#[cfg(windows)]
 mod media;
 #[cfg(windows)]
+#[path = "../../../src/meter.rs"]
+mod meter;
+#[cfg(windows)]
 mod native;
+#[cfg(windows)]
+#[path = "../../../src/pets.rs"]
+#[allow(dead_code)]
+mod pets;
 #[cfg(windows)]
 #[path = "../../../src/shape.rs"]
 mod shape;

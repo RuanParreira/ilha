@@ -430,6 +430,7 @@ pub(crate) struct Ilha {
     /// Seek enviado: sessão, faixa, posição pedida e quando.
     seek_sent: Option<(String, Track, Duration, Instant)>,
     pub wave_start: Instant,
+    pub agents: crate::agents_panel::State,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +441,7 @@ pub enum Page {
     Todo,
     Tray,
     Mixer,
+    Agents,
 }
 
 /// O que um slider ou botão de mudo do mixer controla.
@@ -518,6 +520,12 @@ pub(crate) enum Message {
     MixerReleased,
     MixerMute(MixerTarget),
     MixerScrolled(f32),
+    Claude(crate::agents::AgentStats),
+    Codex(crate::codex::Update),
+    LimitsFetched(Option<crate::claude::Limits>),
+    SelectAgent(crate::agents::Provider),
+    PetMascot,
+    MascotTick,
 }
 
 impl Ilha {
@@ -571,6 +579,7 @@ impl Ilha {
                 seek_drag: None,
                 seek_sent: None,
                 wave_start: Instant::now(),
+                agents: Default::default(),
             },
             task.then(|id| window::run_with_handle(id, NativeWindow::new).map(Message::Ready)),
         )
@@ -591,6 +600,12 @@ impl Ilha {
         ) {
             self.todo.confirm_clear = false;
         }
+        let task = if matches!(message, Message::Page(Page::Agents)) {
+            self.agents
+                .refresh_limits(Some(crate::agents_panel::LIMITS_PAGE))
+        } else {
+            Task::none()
+        };
         let result = match message {
             Message::Ready(Ok(native)) => {
                 if let Err(err) = native.position() {
@@ -1124,6 +1139,35 @@ impl Ilha {
                 }
                 self.layout()
             }
+            Message::Claude(stats) => {
+                self.agents.set_claude(stats);
+                return self.agents.refresh_limits(None);
+            }
+            Message::Codex(update) => {
+                self.agents.set_codex(update);
+                Ok(())
+            }
+            Message::LimitsFetched(limits) => {
+                self.agents.limits_fetched(limits);
+                Ok(())
+            }
+            Message::SelectAgent(provider) => {
+                self.agents.select(provider);
+                if provider == crate::agents::Provider::Claude {
+                    return self
+                        .agents
+                        .refresh_limits(Some(crate::agents_panel::LIMITS_PAGE));
+                }
+                Ok(())
+            }
+            Message::PetMascot => {
+                self.agents.pet();
+                Ok(())
+            }
+            Message::MascotTick => {
+                self.agents.tick();
+                Ok(())
+            }
             Message::Hover(on) => {
                 // Encolhendo para esconder, o cursor pode cruzar a ilha.
                 self.hovered = on && !self.fullscreen;
@@ -1145,7 +1189,7 @@ impl Ilha {
             ));
             return iced::exit();
         }
-        Task::none()
+        task
     }
 
     fn set_open(&mut self, open: bool) -> Result<(), String> {
@@ -1263,6 +1307,10 @@ impl Ilha {
                     + PAGE_BOTTOM,
             ),
             Page::Todo => TODO,
+            Page::Agents => (
+                PAGE_W,
+                TABS + PAGE_TOP + crate::agents_panel::HEIGHT + PAGE_BOTTOM,
+            ),
             _ => OPEN,
         }
     }
@@ -1386,7 +1434,13 @@ impl Ilha {
             Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
             Subscription::run(crate::native::outside_clicks).map(|()| Message::OutsideClick),
             Subscription::run(media::watch).map(Message::Media),
+            Subscription::run(crate::claude::watch).map(Message::Claude),
+            Subscription::run(crate::codex::watch).map(Message::Codex),
         ];
+        if self.open && self.page == Page::Agents && self.agents.pose().is_some() {
+            subscriptions
+                .push(iced::time::every(crate::mascot::FRAME).map(|_| Message::MascotTick));
+        }
         if self.restoring {
             subscriptions.push(iced::time::every(RESTORE_DELAY).map(|_| Message::Restore));
         }

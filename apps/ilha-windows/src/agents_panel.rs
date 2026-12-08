@@ -1,0 +1,780 @@
+//! Aba Agents: consumo do Claude Code e do Codex, limites do plano e o
+//! mascote, seguindo a composição da versão COSMIC.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
+use cosmic::Element;
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
+use cosmic::iced::widget::canvas;
+use cosmic::iced::{Alignment, Border, Color, Length, Padding, mouse};
+use cosmic::widget::{self, button, column, container, mouse_area, row, text};
+
+use crate::agents::{AgentStats, Provider, Tool};
+use crate::app::Message;
+use crate::claude::{self, Limits};
+use crate::mascot::{self, Mascot, Pose};
+use crate::meter::{self, Meter};
+use crate::pets::{self, Busy, Pets};
+
+/// Altura do corpo da aba (seletor + linha com mascote, plano e uso).
+pub const HEIGHT: f32 = 136.0;
+const NOW_W: f32 = 150.0;
+const USAGE_W: f32 = 230.0;
+const DIVIDER_H: f32 = 96.0;
+const TREND_HEIGHT: f32 = 40.0;
+const MASCOT_BIG: f32 = 4.0;
+const MASCOT_MULTI: f32 = 3.0;
+const PETTED: Duration = Duration::from_millis(1500);
+const BORED_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
+const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
+const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
+const RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
+/// Intervalos de consulta dos limites (ver `refresh_limits`).
+const LIMITS_WORKING: Duration = Duration::from_secs(3 * 60);
+const LIMITS_EXHAUSTED: Duration = Duration::from_secs(10 * 60);
+pub const LIMITS_PAGE: Duration = Duration::from_secs(60);
+const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
+const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+
+pub struct State {
+    claude: Option<AgentStats>,
+    codex: Option<AgentStats>,
+    limits: Option<Limits>,
+    codex_limits: Option<Limits>,
+    selected: Provider,
+    /// O usuário escolheu um agente no seletor.
+    chosen: bool,
+    limits_fetching: bool,
+    limits_at: Option<Instant>,
+    petted: Option<Instant>,
+    /// Relógio das animações do mascote (dá a volta a cada hora).
+    mascot_t: f32,
+    start: Instant,
+    /// Quando cada pet entrou na pose atual (o susto conta dali).
+    pose_changes: HashMap<String, (Pose, Instant)>,
+    pets: Pets,
+}
+
+/// Um pet por sessão, quando há duas ou mais com algo acontecendo.
+struct Slime {
+    key: String,
+    pose: Pose,
+    provider: Provider,
+    project: String,
+    tint: Color,
+    ended: Option<SystemTime>,
+    since: Option<SystemTime>,
+    output: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            claude: None,
+            codex: None,
+            limits: None,
+            codex_limits: None,
+            selected: Provider::Claude,
+            chosen: false,
+            limits_fetching: false,
+            limits_at: None,
+            petted: None,
+            mascot_t: 0.0,
+            start: Instant::now(),
+            pose_changes: HashMap::new(),
+            pets: Pets::default(),
+        }
+    }
+}
+
+impl State {
+    /// Há logs de algum agente: a aba aparece.
+    pub fn available(&self) -> bool {
+        self.claude.is_some() || self.codex.is_some()
+    }
+
+    fn stats(&self, provider: Provider) -> Option<&AgentStats> {
+        match provider {
+            Provider::Claude => self.claude.as_ref(),
+            Provider::Codex => self.codex.as_ref(),
+        }
+    }
+
+    fn limits(&self, provider: Provider) -> Option<&Limits> {
+        match provider {
+            Provider::Claude => self.limits.as_ref(),
+            Provider::Codex => self.codex_limits.as_ref(),
+        }
+    }
+
+    pub fn set_claude(&mut self, stats: AgentStats) {
+        self.claude = Some(stats);
+        self.rebuild();
+    }
+
+    pub fn set_codex(&mut self, update: crate::codex::Update) {
+        self.codex = Some(update.stats);
+        self.codex_limits = update.limits;
+        self.rebuild();
+    }
+
+    pub fn select(&mut self, provider: Provider) {
+        self.selected = provider;
+        self.chosen = true;
+    }
+
+    pub fn pet(&mut self) {
+        self.petted = Some(Instant::now());
+    }
+
+    pub fn limits_fetched(&mut self, limits: Option<Limits>) {
+        self.limits_fetching = false;
+        // Falhou: mantém o último valor conhecido.
+        if limits.is_some() {
+            self.limits = limits;
+        }
+    }
+
+    fn rebuild(&mut self) {
+        // Sem escolha sua, o Claude volta a ser o padrão assim que os dados
+        // dele chegam (o Codex pode chegar antes, na partida).
+        if !self.chosen && self.claude.is_some() {
+            self.selected = Provider::Claude;
+        } else if self.stats(self.selected).is_none() {
+            self.selected = if self.claude.is_some() {
+                Provider::Claude
+            } else {
+                Provider::Codex
+            };
+        }
+        let groups = [&self.claude, &self.codex].map(|stats| {
+            stats
+                .iter()
+                .flat_map(|s| &s.sessions)
+                .map(pets::key)
+                .collect()
+        });
+        self.pets.update(groups, Instant::now());
+    }
+
+    /// Avança a animação e registra o começo de cada pose.
+    pub fn tick(&mut self) {
+        self.mascot_t = (self.start.elapsed().as_secs_f64() % 3600.0) as f32;
+        let slimes = self.slimes();
+        let poses: Vec<(String, Pose)> = if slimes.is_empty() {
+            self.pose()
+                .map(|p| (String::new(), p))
+                .into_iter()
+                .collect()
+        } else {
+            slimes.into_iter().map(|s| (s.key, s.pose)).collect()
+        };
+        let now = Instant::now();
+        self.pose_changes
+            .retain(|key, _| poses.iter().any(|(k, _)| k == key));
+        for (key, pose) in poses {
+            if self.pose_changes.get(&key).map(|(p, _)| *p) != Some(pose) {
+                self.pose_changes.insert(key, (pose, now));
+            }
+        }
+    }
+
+    /// Consulta os limites se a última consulta for mais velha que `max_age`
+    /// (ou, sem ela, que o intervalo da situação atual). Parado há muito
+    /// tempo e com limite sobrando, não consulta.
+    pub fn refresh_limits(&mut self, max_age: Option<Duration>) -> cosmic::Task<Message> {
+        let Some(stats) = &self.claude else {
+            return cosmic::Task::none();
+        };
+        if self.limits_fetching {
+            return cosmic::Task::none();
+        }
+        let recent = stats.active
+            || stats
+                .last_activity
+                .is_some_and(|t| Local::now() - t < LIMITS_TAIL);
+        let expired = self.limits.as_ref().is_some_and(|limits| {
+            [&limits.session, &limits.week]
+                .into_iter()
+                .flatten()
+                .any(|window| !window.is_current(Local::now()))
+        });
+        let max_age = max_age.or(if expired {
+            Some(LIMITS_PAGE)
+        } else if recent {
+            Some(LIMITS_WORKING)
+        } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
+            Some(LIMITS_EXHAUSTED)
+        } else {
+            None
+        });
+        let due = match (self.limits_at, max_age) {
+            (None, _) => true,
+            (Some(at), Some(max)) => at.elapsed() >= max,
+            (Some(_), None) => false,
+        };
+        if !due {
+            return cosmic::Task::none();
+        }
+        self.limits_fetching = true;
+        self.limits_at = Some(Instant::now());
+        cosmic::task::future(async { Message::LimitsFetched(claude::fetch_limits().await) })
+    }
+
+    /// Pose do mascote do agente escolhido; `None` sem logs dele.
+    pub fn pose(&self) -> Option<Pose> {
+        let stats = self.stats(self.selected)?;
+        if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
+            return Some(Pose::Petted);
+        }
+        // Sessão encerrada: a despedida passa na frente.
+        if stats.leaving.is_some() {
+            return Some(if stats.cleared {
+                Pose::Cleared
+            } else {
+                Pose::Leaving
+            });
+        }
+        if let Some(pose) = Busy::of_stats(stats).pose() {
+            return Some(pose);
+        }
+        if self.limits(stats.provider).is_some_and(Limits::exhausted) {
+            return Some(Pose::Sleeping);
+        }
+        let quiet = stats.last_activity.map(|t| Local::now() - t);
+        Some(if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
+            Pose::Napping
+        } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
+            Pose::Bored
+        } else {
+            Pose::Idle
+        })
+    }
+
+    /// Com duas ou mais sessões em andamento, um slime para cada; senão,
+    /// vazio e vale o mascote único.
+    fn slimes(&self) -> Vec<Slime> {
+        let list: Vec<Slime> = self
+            .stats(self.selected)
+            .into_iter()
+            .flat_map(|s| &s.sessions)
+            .enumerate()
+            .map(|(i, session)| Slime {
+                key: pets::key(session).to_owned(),
+                pose: pets::session_pose(session),
+                provider: session.provider,
+                project: session.project.clone(),
+                tint: pets::tint(
+                    session.provider,
+                    self.pets.tint(pets::key(session)).unwrap_or(i),
+                ),
+                ended: session.ended,
+                since: session.since,
+                output: session.turn_output,
+            })
+            .collect();
+        if list.len() < 2 {
+            return Vec::new();
+        }
+        // Cada pet no lugar em que chegou; quem espera aprovação nunca fica de fora.
+        let mut list = list;
+        list.sort_by_key(|s| self.pets.order(&s.key));
+        let mut shown = pets::visible(list, pets::MAX_SLIMES, |s| s.pose == Pose::Waiting);
+        let colors = pets::visible_colors(
+            &shown
+                .iter()
+                .map(|s| (s.provider, s.tint))
+                .collect::<Vec<_>>(),
+        );
+        for (slime, color) in shown.iter_mut().zip(colors) {
+            slime.tint = color;
+        }
+        shown
+    }
+
+    /// `ended`: quando a sessão encerrou, para a despedida contar dali.
+    fn mascot(
+        &self,
+        pose: Pose,
+        scale: f32,
+        alpha: f32,
+        (provider, body): (Provider, Color),
+        ended: Option<SystemTime>,
+        key: &str,
+    ) -> Element<'static, Message> {
+        let (w, h) = mascot::size(scale);
+        let t = match (self.petted, ended) {
+            // O carinho conta do clique: o coração sempre sobe do começo.
+            (Some(at), _) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
+            (_, Some(at)) if matches!(pose, Pose::Leaving | Pose::Cleared) => {
+                at.elapsed().unwrap_or_default().as_secs_f32()
+            }
+            _ if pose == Pose::Startled => self
+                .pose_changes
+                .get(key)
+                .filter(|(p, _)| *p == pose)
+                .map_or(0.0, |(_, at)| at.elapsed().as_secs_f32()),
+            _ => self.mascot_t,
+        };
+        canvas(Mascot {
+            provider,
+            pose,
+            t,
+            body,
+            alpha,
+            tired: self.limits(provider).is_some_and(Limits::nearly_out),
+            night: is_night(Local::now()),
+        })
+        .width(Length::Fixed(w))
+        .height(Length::Fixed(h))
+        .into()
+    }
+}
+
+fn white(alpha: f32) -> Color {
+    Color::from_rgba(1.0, 1.0, 1.0, alpha)
+}
+
+fn caption(value: String, color: Color) -> widget::Text<'static, cosmic::Theme> {
+    text::caption(value)
+        .class(cosmic::theme::Text::Color(color))
+        .ellipsize(ONE_LINE)
+}
+
+pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
+    let Some(stats) = state.stats(state.selected) else {
+        return widget::Space::new().into();
+    };
+    let now = Local::now();
+    let today = now.date_naive();
+    let dim = white(0.55 * alpha);
+    let accent = Color {
+        a: alpha,
+        ..mascot::body_color(state.selected)
+    };
+
+    // Plano: sessão e semana, com o tracinho do ritmo.
+    let limits = state.limits(state.selected);
+    let exhausted = limits.filter(|l| l.exhausted());
+    let mut plan: Vec<Element<'_, Message>> = exhausted
+        .map(|_| badge("esgotado", RED, alpha))
+        .into_iter()
+        .collect();
+    match limits {
+        Some(limits) => {
+            let codex = state.selected == Provider::Codex;
+            plan.push(limit_meter(
+                if codex { "Principal" } else { "Sessão" },
+                limits.session.as_ref(),
+                accent,
+                now,
+                alpha,
+            ));
+            plan.push(limit_meter(
+                if codex { "Adicional" } else { "Semana" },
+                limits.week.as_ref(),
+                accent,
+                now,
+                alpha,
+            ));
+        }
+        None => {
+            let note = if state.selected == Provider::Claude
+                && (state.limits_fetching || state.limits_at.is_none())
+            {
+                "consultando os limites…"
+            } else {
+                "limites indisponíveis"
+            };
+            plan.push(caption(note.to_owned(), dim).into());
+        }
+    }
+    let plan = column::with_children(plan)
+        .spacing(if exhausted.is_some() { 4 } else { 14 })
+        .width(Length::Fill);
+
+    // Agora: o mascote e o que ele está fazendo.
+    let ago = if stats.active || stats.waiting {
+        "agora".to_owned()
+    } else {
+        stats
+            .last_activity
+            .map(|t| fmt_ago(now - t))
+            .unwrap_or_else(|| "sem atividade".to_owned())
+    };
+    let pose = state.pose().unwrap_or(Pose::Idle);
+    let status = if let Some(label) = pose_label(pose) {
+        let color = if pose == Pose::Waiting {
+            Color {
+                a: alpha,
+                ..WAITING_AMBER
+            }
+        } else {
+            accent
+        };
+        text::body(label)
+            .class(cosmic::theme::Text::Color(color))
+            .ellipsize(ONE_LINE)
+    } else if let Some(limits) = exhausted {
+        // Dormindo até a janela esgotada zerar.
+        let until = [&limits.session, &limits.week]
+            .into_iter()
+            .flatten()
+            .find(|w| w.percent >= 100)
+            .and_then(|w| w.resets)
+            .map_or_else(
+                || "dormindo".to_owned(),
+                |r| format!("dormindo até {}", claude::fmt_when(r, now)),
+            );
+        text::body(until)
+            .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
+            .ellipsize(ONE_LINE)
+    } else {
+        text::body(match pose {
+            Pose::Bored => "de bobeira",
+            Pose::Napping => "cochilando",
+            _ => "parado",
+        })
+        .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
+    };
+    let project = stats.session.as_ref().map_or_else(
+        || ago.clone(),
+        |session| format!("{} · {ago}", session.project),
+    );
+    let slimes = state.slimes();
+    let agora: Element<'_, Message> = if slimes.is_empty() {
+        let mut items = Vec::new();
+        if let Some(pose) = state.pose() {
+            let body = (state.selected, mascot::body_color(state.selected));
+            // Clique: carinho (pulinho com coração).
+            items.push(
+                mouse_area(
+                    container(state.mascot(pose, MASCOT_BIG, alpha, body, stats.leaving, ""))
+                        .padding(Padding {
+                            left: mascot::center_inset(MASCOT_BIG),
+                            ..Padding::ZERO
+                        }),
+                )
+                .on_press(Message::PetMascot)
+                .interaction(mouse::Interaction::Pointer)
+                .into(),
+            );
+        }
+        items.push(status.into());
+        items.push(caption(project, dim).into());
+        column::with_children(items)
+            .spacing(4)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into()
+    } else {
+        // Várias sessões: um slime por sessão, com o projeto embaixo (âmbar
+        // se ela espera você).
+        row::with_children(
+            slimes
+                .into_iter()
+                .map(|slime| {
+                    let color = if slime.pose == Pose::Waiting {
+                        Color {
+                            a: alpha,
+                            ..WAITING_AMBER
+                        }
+                    } else {
+                        dim
+                    };
+                    let mut items = vec![
+                        state.mascot(
+                            slime.pose,
+                            MASCOT_MULTI,
+                            alpha,
+                            (slime.provider, slime.tint),
+                            slime.ended,
+                            &slime.key,
+                        ),
+                        caption(slime.project, color).into(),
+                    ];
+                    if let Some(since) = slime.since {
+                        let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
+                        let turn = match slime.output {
+                            0 => elapsed,
+                            output => format!("{elapsed} · ↓ {}", claude::fmt_tokens(output)),
+                        };
+                        items.push(caption(turn, dim).font(cosmic::font::mono()).into());
+                    }
+                    column::with_children(items)
+                        .spacing(4)
+                        .width(Length::Fill)
+                        .align_x(Alignment::Center)
+                        .into()
+                })
+                .collect::<Vec<Element<'_, Message>>>(),
+        )
+        .spacing(4)
+        .width(Length::Fill)
+        .into()
+    };
+
+    // Tendência: barras dos últimos 7 dias, hoje na cor do agente.
+    let days: Vec<NaiveDate> = (0..7u64)
+        .rev()
+        .map(|back| today - chrono::Days::new(back))
+        .collect();
+    let max = days
+        .iter()
+        .map(|d| stats.day(*d).total())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let bars = row::with_children(
+        days.iter()
+            .map(|d| {
+                let fraction = stats.day(*d).total() as f32 / max as f32;
+                let color = if *d == today {
+                    accent
+                } else {
+                    white(0.22 * alpha)
+                };
+                trend_bar(fraction, color, weekday_letter(*d), dim)
+            })
+            .collect::<Vec<Element<'_, Message>>>(),
+    );
+    let usage = column::with_children(vec![
+        row::with_children(vec![
+            text::title3(claude::fmt_tokens(stats.day(today).total()))
+                .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
+                .into(),
+            caption("hoje".to_owned(), dim).into(),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into(),
+        bars.into(),
+    ])
+    .spacing(10)
+    .width(Length::Fill);
+
+    let details = row::with_children(vec![
+        container(agora).width(Length::Fixed(NOW_W)).into(),
+        divider(alpha),
+        plan.into(),
+        divider(alpha),
+        container(usage).width(Length::Fixed(USAGE_W)).into(),
+    ])
+    .spacing(14)
+    .align_y(Alignment::Center);
+    let selector = row::with_children(
+        [Provider::Claude, Provider::Codex]
+            .into_iter()
+            .map(|provider| {
+                let selected = provider == state.selected;
+                let available = state.stats(provider).is_some();
+                let color = Color {
+                    a: if !available {
+                        0.3 * alpha
+                    } else if selected {
+                        alpha
+                    } else {
+                        0.55 * alpha
+                    },
+                    ..mascot::body_color(provider)
+                };
+                let style = move |highlighted: bool| button::Style {
+                    background: highlighted.then(|| white(0.12 * alpha).into()),
+                    border_radius: 16.0.into(),
+                    ..Default::default()
+                };
+                button::custom(
+                    text::caption(provider.label()).class(cosmic::theme::Text::Color(color)),
+                )
+                .padding([2, 8])
+                .on_press_maybe(available.then_some(Message::SelectAgent(provider)))
+                .class(cosmic::theme::Button::Custom {
+                    active: Box::new(move |_, _| style(selected)),
+                    disabled: Box::new(move |_| style(false)),
+                    hovered: Box::new(move |_, _| style(true)),
+                    pressed: Box::new(move |_, _| style(true)),
+                })
+                .into()
+            })
+            .collect::<Vec<Element<'_, Message>>>(),
+    )
+    .spacing(4);
+    column::with_children(vec![selector.into(), details.into()])
+        .spacing(8)
+        .into()
+}
+
+/// Uma janela do plano: nome, tempo até zerar, % e a barra com o ritmo.
+fn limit_meter(
+    label: &'static str,
+    window: Option<&claude::Window>,
+    accent: Color,
+    now: DateTime<Local>,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let dim = white(0.55 * alpha);
+    let track = white(0.12 * alpha);
+    let name = text::body(label).class(cosmic::theme::Text::Color(white(0.95 * alpha)));
+    let Some(window) = window.filter(|window| window.is_current(now)) else {
+        let head = row::with_children(vec![
+            name.into(),
+            widget::Space::new().width(Length::Fill).into(),
+            caption("aguardando dados".to_owned(), dim).into(),
+        ])
+        .spacing(4)
+        .align_y(Alignment::Center);
+        return column::with_children(vec![
+            head.into(),
+            meter_bar(Meter::single(0.0, Color::TRANSPARENT, track)),
+        ])
+        .into();
+    };
+    let mut head = vec![name.into()];
+    if let Some(left) = window.left(now) {
+        head.push(caption(format!("↻ {}", claude::fmt_left(left)), dim).into());
+    }
+    head.push(widget::Space::new().width(Length::Fill).into());
+    head.push(
+        text::heading(format!("{}%", window.percent))
+            .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
+            .into(),
+    );
+    let color = if window.percent >= 90 {
+        Color { a: alpha, ..RED }
+    } else {
+        accent
+    };
+    let bar = Meter {
+        marker: window.pace(now).map(|p| (p, white(0.85 * alpha))),
+        ..Meter::single(f32::from(window.percent.min(100)) / 100.0, color, track)
+    };
+    column::with_children(vec![
+        row::with_children(head)
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into(),
+        meter_bar(bar),
+    ])
+    .into()
+}
+
+fn meter_bar(bar: Meter) -> Element<'static, Message> {
+    canvas(bar)
+        .width(Length::Fill)
+        .height(Length::Fixed(meter::HEIGHT))
+        .into()
+}
+
+/// Etiqueta arredondada (ex.: "esgotado") na cor `color`.
+fn badge(label: &'static str, color: Color, alpha: f32) -> Element<'static, Message> {
+    container(text::caption(label).class(cosmic::theme::Text::Color(Color { a: alpha, ..color })))
+        .padding([1, 8])
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(
+                    Color {
+                        a: 0.18 * alpha,
+                        ..color
+                    }
+                    .into(),
+                ),
+                border: Border {
+                    radius: 8.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+fn divider(alpha: f32) -> Element<'static, Message> {
+    container(widget::Space::new())
+        .width(1)
+        .height(DIVIDER_H)
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(white(0.1 * alpha).into()),
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
+/// Uma barra do gráfico de tendência, alinhada por baixo, com a letra do dia.
+fn trend_bar(
+    fraction: f32,
+    color: Color,
+    label: &'static str,
+    dim: Color,
+) -> Element<'static, Message> {
+    let height = (TREND_HEIGHT * fraction).max(3.0).round();
+    let bar = container(widget::Space::new())
+        .width(Length::Fixed(20.0))
+        .height(Length::Fixed(height))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(color.into()),
+                border: Border {
+                    radius: 4.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }));
+    column::with_children(vec![
+        container(bar)
+            .height(Length::Fixed(TREND_HEIGHT))
+            .align_y(Alignment::End)
+            .into(),
+        text::caption(label)
+            .class(cosmic::theme::Text::Color(dim))
+            .into(),
+    ])
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .spacing(2)
+    .into()
+}
+
+fn pose_label(pose: Pose) -> Option<&'static str> {
+    Some(match pose {
+        Pose::Thinking => "pensando",
+        Pose::Working(Tool::Build) => "rodando comandos",
+        Pose::Working(Tool::Write) => "editando",
+        Pose::Working(Tool::Search) => "lendo o código",
+        Pose::Working(Tool::Web) => "na internet",
+        Pose::Working(Tool::Team) => "com ajudantes",
+        Pose::Waiting => "esperando você",
+        Pose::Sweeping => "compactando",
+        Pose::Celebrating => "pronto!",
+        Pose::Oops => "ops, deu erro",
+        Pose::Startled => "interrompido",
+        Pose::Petted => "oi!",
+        Pose::Leaving => "tchau!",
+        Pose::Cleared => "limpinho",
+        Pose::Idle | Pose::Bored | Pose::Napping | Pose::Sleeping => return None,
+    })
+}
+
+fn weekday_letter(day: NaiveDate) -> &'static str {
+    crate::calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize]
+}
+
+/// "agora", "há 5 min", "há 2 h", "há 3 dias".
+fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
+    let minutes = elapsed.num_minutes().max(0);
+    match minutes {
+        0 => "agora".to_owned(),
+        1..60 => format!("há {minutes} min"),
+        60..1440 => format!("há {} h", minutes / 60),
+        _ => format!("há {} dias", minutes / 1440),
+    }
+}
+
+/// Horário da touquinha: das 22h às 6h.
+fn is_night(now: DateTime<Local>) -> bool {
+    !(6..22).contains(&now.hour())
+}

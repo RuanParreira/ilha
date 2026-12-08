@@ -76,8 +76,7 @@ fn tool_name(line: &str) -> Option<&str> {
 /// para de trabalhar).
 pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
     cosmic::iced::stream::channel(4, |mut tx: Sender<ClaudeStats>| async move {
-        let Some(root) = std::env::var_os("HOME").map(|h| Path::new(&h).join(".claude/projects"))
-        else {
+        let Some(root) = std::env::home_dir().map(|h| h.join(".claude/projects")) else {
             return;
         };
         if !root.is_dir() {
@@ -1026,10 +1025,14 @@ impl Limits {
 /// rede. `/usage` é um comando local, não manda mensagem ao modelo, e
 /// `--no-session-persistence` evita um log novo (que pareceria atividade).
 pub async fn fetch_limits() -> Option<Limits> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let home = std::env::home_dir()?;
     // O serviço systemd não tem `~/.local/bin` (onde o instalador põe o
     // `claude`) no PATH.
-    let local = home.join(".local/bin/claude");
+    let local = home.join(if cfg!(windows) {
+        ".local/bin/claude.exe"
+    } else {
+        ".local/bin/claude"
+    });
     let program = if local.is_file() {
         local.into_os_string()
     } else {
@@ -1048,6 +1051,9 @@ pub async fn fetch_limits() -> Option<Limits> {
     .current_dir(home)
     .stdin(std::process::Stdio::null())
     .kill_on_drop(true);
+    // Sem isso o Windows abre uma janela de console a cada consulta.
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => out,
         Ok(Ok(out)) => {

@@ -135,6 +135,18 @@ pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         ),
         widget::Space::new().width(Length::Fill).into(),
     ];
+    // Só com logs do Claude Code ou do Codex neste computador.
+    if ilha.agents.available() {
+        tabs.insert(
+            1,
+            control(
+                "Agents",
+                Message::Page(Page::Agents),
+                ilha.page == Page::Agents,
+                alpha,
+            ),
+        );
+    }
     if ilha.page == Page::Tray && !ilha.tray.files.items.is_empty() {
         tabs.push(chip_action("Limpar", Message::TrayClear, false, alpha));
     }
@@ -152,6 +164,7 @@ pub fn page(ilha: &Ilha, page: Page, alpha: f32) -> Element<'_, Message> {
         Page::Calendar => crate::calendar_panel::view(ilha, alpha),
         Page::Timer => timer_page(ilha, alpha),
         Page::Todo => todo_page(ilha, alpha),
+        Page::Agents => crate::agents_panel::view(&ilha.agents, alpha),
         Page::Tray => tray_page(ilha, alpha),
         Page::Mixer => mixer_page(ilha, alpha),
     };

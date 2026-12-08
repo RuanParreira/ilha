@@ -2674,11 +2674,14 @@ name = "ilha-windows"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "futures",
  "image",
  "libcosmic",
  "lyon_path",
+ "notify",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
  "windows 0.61.3",
  "windows-sys 0.61.2",

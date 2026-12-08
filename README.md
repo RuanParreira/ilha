@@ -81,7 +81,14 @@ A aba **Mixer** mostra o volume geral, o nome da saída padrão e uma linha
 por app tocando som agora, com slider e mudo. Sessões do mesmo app viram uma
 linha só; os sons do sistema ficam de fora. A ilha relê o estado a cada
 segundo, só com a aba aberta. Trocar a saída padrão ainda não é possível
-pela ilha. Agents e pets ainda não foram portados.
+pela ilha.
+A aba **Agents** aparece quando há logs do Claude Code ou do Codex neste
+computador (`%USERPROFILE%\.claude` e `%USERPROFILE%\.codex`). Ela mostra o
+mascote com o que o agente está fazendo, um pet por sessão quando há várias, os tokens de
+hoje com as barras dos últimos 7 dias e, no Claude, a sessão e a semana do
+plano (consultadas com `claude -p /usage`, sem janela de console). Clique no
+mascote para um carinho. A ilha fechada e os avisos de "terminou" ainda não
+mostram o mascote.
 Leitores de tela ainda não têm suporte aos controles: habilitar `a11y` na
 revisão atual falha no adaptador Windows de `accesskit_winit` com `E0782`.
 Os botões podem ser percorridos por Tab; Esc recolhe a ilha.

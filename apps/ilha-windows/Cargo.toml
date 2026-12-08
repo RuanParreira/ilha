@@ -7,8 +7,11 @@ description = "Ilha dinâmica para Windows"
 
 [target.'cfg(windows)'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
+futures = "0.3"
+notify = "8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["macros", "process", "sync", "time"] }
 tracing = "0.1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 windows = { version = "=0.61.3", features = ["ApplicationModel", "Foundation", "Media_Control", "Storage_Streams", "Win32_Devices_FunctionDiscovery", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem"] }
