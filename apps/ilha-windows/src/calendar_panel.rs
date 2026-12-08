@@ -434,33 +434,38 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             ));
         }
         items.push(row::with_children(parts).spacing(6).into());
-    } else if !state.composing {
-        // Com o formulário aberto o aviso sai: o espaço vazio ficava sobrando.
-        items.push(
-            text::caption("Nenhum compromisso")
-                .size(12)
-                .class(cosmic::theme::Text::Color(white(0.45 * alpha)))
-                .into(),
-        );
     }
-    items.push(if state.composing {
-        composer(state, alpha)
-    } else {
-        // Fechado, só um convite discreto: o formulário aparece ao clicar.
-        button::custom(
-            text::body("+ Novo compromisso")
-                .size(12)
-                .class(cosmic::theme::Text::Color(Color {
+    let new =
+        || -> Element<'_, Message> {
+            button::custom(text::body("+ Novo compromisso").size(12).class(
+                cosmic::theme::Text::Color(Color {
                     a: 0.85 * alpha,
                     ..BLUE
-                })),
+                }),
+            ))
+            .padding([6, 0])
+            .on_press_maybe((!state.load_failed).then_some(Message::CalendarCompose(true)))
+            .class(cosmic::theme::Button::Transparent)
+            .into()
+        };
+    items.push(if state.composing {
+        composer(state, alpha)
+    } else if empty {
+        // Dia vazio: o painel ocupa a altura da grade, com o convite dentro.
+        crate::view::empty_state(
+            include_bytes!("../../../data/icons/ilha-calendar-symbolic.svg"),
+            "Nenhum compromisso",
+            Some(new()),
+            Length::Fill,
+            alpha,
         )
-        .padding([6, 0])
-        .on_press_maybe((!state.load_failed).then_some(Message::CalendarCompose(true)))
-        .class(cosmic::theme::Button::Transparent)
-        .into()
+    } else {
+        new()
     });
-    let mut side = column::with_children(items).spacing(10).width(Length::Fill);
+    let mut side = column::with_children(items)
+        .spacing(10)
+        .width(Length::Fill)
+        .height(content_height(state));
     if state.bad_time {
         side = side.push(
             text::caption("Preencha a hora e os minutos para definir o horário.")
@@ -490,6 +495,26 @@ pub fn title_id() -> widget::Id {
     widget::Id::new("agenda-titulo")
 }
 
+/// Altura da grade até a última semana do mês (navegação, dias da semana e
+/// `weeks` linhas): a coluna da direita acompanha, e o painel do dia vazio
+/// termina na última linha de dias, não na 6ª semana vazia.
+fn grid_height(weeks: usize) -> f32 {
+    32.0 + 20.0 + weeks as f32 * 28.0 + (weeks + 1) as f32 * 3.0
+}
+
+/// Semanas da grade com dias do mês (4 a 6).
+fn weeks(month: NaiveDate) -> usize {
+    calendar::grid(month)
+        .iter()
+        .filter(|week| week.iter().any(|day| day.month() == month.month()))
+        .count()
+}
+
+/// Altura do conteúdo da página: a grade, com pelo menos 5 semanas para a
+/// coluna do dia caber três compromissos e o botão (fevereiro pode ter 4).
+pub fn content_height(state: &State) -> f32 {
+    grid_height(weeks(state.month).max(5))
+}
 const EVENT_HEIGHT: f32 = 32.0;
 const EVENT_GAP: f32 = 4.0;
 
@@ -589,7 +614,7 @@ fn composer(state: &State, alpha: f32) -> Element<'_, Message> {
     pill(
         row::with_children(vec![
             field(
-                "Novo compromisso",
+                "Novo compromisso…",
                 &state.draft_title,
                 Message::CalendarTitle,
                 false,

@@ -15,6 +15,8 @@ pub struct State {
     pub close_pending: bool,
     /// Rolagem lateral dos cartões (0 = início, 1 = fim).
     pub scroll: f32,
+    /// Itens marcados com um clique; arrastar um deles leva todos.
+    pub selected: Vec<PathBuf>,
     path: Option<PathBuf>,
     blocked: bool,
 }
@@ -114,12 +116,42 @@ impl State {
     }
 
     pub fn remove(&mut self, path: &Path) {
+        self.remove_all(&[path.to_owned()]);
+    }
+
+    pub fn remove_all(&mut self, paths: &[PathBuf]) {
         let mut files = self.files.clone();
-        files.items.retain(|item| item != path);
+        files.items.retain(|item| !paths.contains(item));
+        self.selected.retain(|item| !paths.contains(item));
         self.save(files);
     }
 
+    /// Marca ou desmarca um item.
+    pub fn toggle(&mut self, path: &Path) {
+        if let Some(index) = self.selected.iter().position(|item| item == path) {
+            self.selected.remove(index);
+        } else if self.files.items.iter().any(|item| item == path) {
+            self.selected.push(path.to_owned());
+        }
+    }
+
+    /// O que arrastar a partir de `path`: a seleção, se ele faz parte dela
+    /// (na ordem da bandeja); senão só ele.
+    pub fn drag_set(&self, path: &Path) -> Vec<PathBuf> {
+        if self.selected.iter().any(|item| item == path) {
+            self.files
+                .items
+                .iter()
+                .filter(|item| self.selected.contains(item))
+                .cloned()
+                .collect()
+        } else {
+            vec![path.to_owned()]
+        }
+    }
+
     pub fn clear(&mut self) {
+        self.selected.clear();
         self.save(Tray::default());
     }
 
@@ -218,6 +250,39 @@ mod tests {
         );
         std::fs::remove_file(kept).unwrap();
         std::fs::remove_file(list).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn dragging_a_selected_item_takes_the_whole_selection() {
+        let dir = directory();
+        let [a, b, c] = ["a.txt", "b.txt", "c.txt"].map(|name| dir.join(name));
+        for path in [&a, &b, &c] {
+            std::fs::write(path, "x").unwrap();
+        }
+        let list = dir.join("bandeja.json");
+        let mut state = State::default();
+        state.open_path(list.clone());
+        state.add(vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(state.drag_set(&b), vec![b.clone()], "sem seleção, só ele");
+        state.toggle(&c);
+        state.toggle(&a);
+        assert_eq!(
+            state.drag_set(&c),
+            vec![a.clone(), c.clone()],
+            "na ordem da bandeja"
+        );
+        assert_eq!(
+            state.drag_set(&b),
+            vec![b.clone()],
+            "fora da seleção, só ele"
+        );
+        state.remove_all(&[a.clone(), c.clone()]);
+        assert!(state.selected.is_empty());
+        assert_eq!(state.files.items, vec![b.clone()]);
+        for path in [a, b, c, list] {
+            std::fs::remove_file(path).unwrap();
+        }
         std::fs::remove_dir(dir).unwrap();
     }
 

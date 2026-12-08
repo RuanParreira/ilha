@@ -96,6 +96,8 @@ pub struct IslandAnim {
     /// Progresso linear do conteúdo antigo: 1 = visível, 0 = sumiu.
     fade_out: f32,
     last_frame: Option<Instant>,
+    /// Último intervalo entre quadros medido, até 1/60 s (ver `frame_dt`).
+    period: f32,
 }
 
 impl IslandAnim {
@@ -107,6 +109,7 @@ impl IslandAnim {
             fade_in: 1.0,
             fade_out: 0.0,
             last_frame: None,
+            period: 1.0 / 60.0,
         }
     }
 
@@ -151,10 +154,7 @@ impl IslandAnim {
     }
 
     pub fn step(&mut self, now: Instant) {
-        // Primeiro quadro após repouso: assume 1 quadro a 60 Hz.
-        let dt = self.last_frame.map_or(1.0 / 60.0, |t| {
-            now.duration_since(t).as_secs_f32().min(0.05)
-        });
+        let dt = frame_dt(self.last_frame, &mut self.period, now);
         self.last_frame = Some(now);
 
         self.w.step(dt);
@@ -189,4 +189,41 @@ fn smootherstep(x: f32) -> f32 {
     // Em f32 o polinômio passa de 1 perto do fim (1.0000001), e o tiny-skia
     // entra em pânico com alpha acima de 1.
     (t * t * t * (t * (t * 6.0 - 15.0) + 10.0)).min(1.0)
+}
+
+/// Segundos desde o último quadro. Logo após o repouso não há quadro anterior:
+/// usa o último intervalo medido (até 1/60 s). Um 1/60 fixo, num monitor de
+/// 180 Hz, andava três quadros de uma vez e a ilha dava um salto ao começar.
+pub fn frame_dt(last: Option<Instant>, period: &mut f32, now: Instant) -> f32 {
+    match last {
+        Some(last) => {
+            let dt = now.saturating_duration_since(last).as_secs_f32().min(0.05);
+            *period = dt.min(1.0 / 60.0);
+            dt
+        }
+        None => *period,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn first_frame_after_rest_uses_the_measured_frame() {
+        let start = Instant::now();
+        let mut period = 1.0 / 60.0;
+        assert_eq!(frame_dt(None, &mut period, start), 1.0 / 60.0);
+        let dt = frame_dt(
+            Some(start),
+            &mut period,
+            start + Duration::from_micros(5_555),
+        );
+        assert!((dt - 0.005_555).abs() < 1e-6);
+        assert_eq!(frame_dt(None, &mut period, start), dt);
+        // Um quadro lento não vira o passo do próximo começo.
+        frame_dt(Some(start), &mut period, start + Duration::from_millis(40));
+        assert_eq!(period, 1.0 / 60.0);
+    }
 }

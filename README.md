@@ -86,8 +86,13 @@ automática. A entrada guarda somente referências: os originais continuam
 nas suas pastas. A lista persiste em `%LOCALAPPDATA%\Ilha\bandeja.json`,
 inclusive depois de reiniciar o PC, e não tem limite: os cartões ficam numa
 fileira com rolagem lateral (a roda do mouse também rola). Arraste um item
-da bandeja para uma pasta para copiá-lo; depois da cópia o item sai da
-lista, e cancelar o arrasto o mantém. **×** e **Limpar** retiram somente
+da bandeja para uma pasta como no Explorador: no mesmo disco ele é movido,
+em outro disco é copiado (Shift força mover; Ctrl, copiar). Depois disso o
+item sai da lista, e cancelar o arrasto o mantém. Um clique marca o item; arrastar a partir
+de um espaço vazio da bandeja desenha um retângulo e marca os cartões que ele
+cobre, como na área de trabalho (clique no vazio desmarca); arrastar um item marcado leva todos os
+marcados juntos. Depois de soltar, a ilha continua aberta enquanto sobrar
+item e fecha com um clique fora dela. **×** e **Limpar** retiram somente
 referências, sem apagar os arquivos. Itens cujo
 arquivo foi apagado ou movido fora da ilha saem da lista ao abri-la. Anexos
 virtuais sem caminho de arquivo local ainda não são aceitos.

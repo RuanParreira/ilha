@@ -156,10 +156,10 @@ pub fn page(ilha: &Ilha, page: Page, alpha: f32) -> Element<'_, Message> {
         Page::Mixer => mixer_page(ilha, alpha),
     };
     column::with_children(vec![
-        widget::Space::new().height(40).into(),
+        widget::Space::new().height(crate::app::TABS).into(),
         container(body)
-            .padding([0, 16])
-            .height(Ilha::page_size(page).1 - 40.0)
+            .padding([crate::app::PAGE_TOP, 16.0, crate::app::PAGE_BOTTOM, 16.0])
+            .height(ilha.page_size(page).1 - crate::app::TABS)
             .align_y(Alignment::Center)
             .into(),
     ])
@@ -213,7 +213,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .into(),
         label(
             match (total, done) {
-                (0, _) => "Nenhuma tarefa ainda".to_owned(),
+                (0, _) => "Lista vazia".to_owned(),
                 (t, d) if d == t => "Tudo feito".to_owned(),
                 (t, d) => format!("{d} de {t} feitas"),
             },
@@ -245,7 +245,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let input = pill(
         row::with_children(vec![
             field(
-                "Adicionar tarefa",
+                "Adicionar tarefa…",
                 &todo.draft,
                 Message::TodoDraft,
                 false,
@@ -263,13 +263,13 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&index| todo.items[index].done);
     let list: Element<'_, Message> = if total == 0 {
-        container(label(
+        empty_state(
+            include_bytes!("../../../data/icons/ilha-check-symbolic.svg"),
             "Escreva acima e aperte Enter",
-            12,
-            white(0.4 * alpha),
-        ))
-        .padding([8, 4])
-        .into()
+            None,
+            Length::Fixed(TODO_LIST_HEIGHT),
+            alpha,
+        )
     } else {
         let scroll = widget::scrollable(
             column::with_children(
@@ -325,13 +325,10 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .align_y(Alignment::Start),
     )
     .height(Length::Fill)
-    // Folga das abas em cima e da borda embaixo: colado parecia apertado.
-    .padding([10, 4, 18, 4])
-    .align_y(Alignment::Center)
     .into()
 }
 
-const MIXER_ROW: f32 = 32.0;
+const MIXER_ROW: f32 = 28.0;
 const MIXER_VISIBLE: usize = 4;
 
 /// Mixer: à esquerda o volume geral e a saída, à direita uma linha por app.
@@ -370,9 +367,13 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .spacing(6)
     .width(190);
     let apps: Element<'_, Message> = if mixer.apps.is_empty() {
-        container(label("Nenhum app tocando som", 12, white(0.45 * alpha)))
-            .center_x(Length::Fill)
-            .into()
+        empty_state(
+            include_bytes!("../../../data/icons/ilha-volume-symbolic.svg"),
+            "Nenhum app tocando som",
+            None,
+            Length::Fixed(MIXER_ROW * MIXER_VISIBLE as f32),
+            alpha,
+        )
     } else {
         let rows = mixer.apps.iter().map(|app| {
             let target = MixerTarget::App(app.name.clone());
@@ -673,21 +674,17 @@ fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, M
 fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let count = ilha.tray.files.items.len();
     let inside: Element<'_, Message> = if count == 0 {
-        column::with_children(vec![
-            symbol("ilha-tray-symbolic", 28, 0.45 * alpha),
-            label(
-                if ilha.tray.hovered {
-                    "Solte para guardar aqui"
-                } else {
-                    "Arraste arquivos até a ilha"
-                },
-                12,
-                white(0.55 * alpha),
-            ),
-        ])
-        .spacing(6)
-        .align_x(Alignment::Center)
-        .into()
+        empty_state(
+            include_bytes!("../../../data/icons/ilha-tray-symbolic.svg"),
+            if ilha.tray.hovered {
+                "Solte para guardar aqui"
+            } else {
+                "Arraste arquivos até a ilha"
+            },
+            None,
+            Length::Fill,
+            alpha,
+        )
     } else {
         // Todos os cartões numa fileira que rola para o lado (a roda do mouse
         // também rola); antes os mais antigos viravam só um "+N" inacessível.
@@ -697,7 +694,7 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .items
             .iter()
             .rev()
-            .map(|path| tray_tile(path, alpha))
+            .map(|path| tray_tile(path, ilha.tray.selected.contains(path), alpha))
             .collect();
         let strip = cosmic::iced::widget::scrollable(row::with_children(tiles).spacing(TRAY_GAP))
             .id(tray_scroll_id())
@@ -709,12 +706,16 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 Message::TrayScrolled(if x.is_finite() { x } else { 0.0 })
             })
             .width(Length::Fill);
+        // Seleção por área por dentro da mouse_area: a do libcosmic captura todo
+        // clique, e o vazio da fileira é onde o retângulo começa.
+        let strip = crate::lasso::lasso(strip.into(), alpha);
         let strip = cosmic::iced::widget::mouse_area(strip).on_scroll(|delta| {
             Message::TrayWheel(match delta {
                 cosmic::iced::mouse::ScrollDelta::Lines { x, y } => -(x + y) * 60.0,
                 cosmic::iced::mouse::ScrollDelta::Pixels { x, y } => -(x + y),
             })
         });
+
         let content = count as f32 * TRAY_TILE + (count.saturating_sub(1)) as f32 * TRAY_GAP;
         let visible = TRAY_VIEW / content;
         let mut parts = vec![strip.into()];
@@ -742,7 +743,7 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .height(Length::Fill)
         .into(),
         container(inside)
-            .padding([0, 8])
+            .padding([0, if count == 0 { 0 } else { 8 }])
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(if count == 0 {
@@ -765,10 +766,9 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .into(),
         );
     }
-    container(column::with_children(content).spacing(4))
+    column::with_children(content)
+        .spacing(4)
         .height(Length::Fill)
-        // Respiro sob as abas: o tracejado encostava no tracinho da aba ativa.
-        .padding([6, 0, 8, 0])
         .into()
 }
 
@@ -795,7 +795,7 @@ fn file_icon(name: &str, size: u16, alpha: f32) -> Element<'static, Message> {
         .into()
 }
 
-fn tray_tile(path: &std::path::Path, alpha: f32) -> Element<'static, Message> {
+fn tray_tile(path: &std::path::Path, selected: bool, alpha: f32) -> Element<'static, Message> {
     let name = path
         .file_name()
         .unwrap_or(path.as_os_str())
@@ -858,18 +858,38 @@ fn tray_tile(path: &std::path::Path, alpha: f32) -> Element<'static, Message> {
             .height(30)
             .into(),
     ])
-    .spacing(4)
+    .spacing(3)
     .width(Length::Fill)
     .align_x(Alignment::Center);
+    // 102 + a barra de rolagem (6 + 3) cabem nos 112 do conteúdo da página.
     crate::file_drag::source(
         container(tile)
-            .padding(8)
+            .padding([6, 8])
             .width(TRAY_TILE)
-            .height(108)
+            .height(102)
             .into(),
         path.to_owned(),
+        selected,
         alpha,
     )
+}
+
+/// Cartões cobertos pelo trecho horizontal `from`..`to` da fileira (posições
+/// na tela, da esquerda), com a rolagem `scroll` (0..1). Índices na ordem
+/// exibida, a mais recente primeiro.
+pub fn lasso_hits(count: usize, scroll: f32, from: f32, to: f32) -> Vec<usize> {
+    let (low, high) = (from.min(to), from.max(to));
+    if high - low < 1.0 {
+        return Vec::new();
+    }
+    let content = count as f32 * TRAY_TILE + count.saturating_sub(1) as f32 * TRAY_GAP;
+    let offset = scroll.clamp(0.0, 1.0) * (content - TRAY_VIEW).max(0.0);
+    (0..count)
+        .filter(|&index| {
+            let left = index as f32 * (TRAY_TILE + TRAY_GAP) - offset;
+            left < high && left + TRAY_TILE > low
+        })
+        .collect()
 }
 
 /// Fileira de cartões da bandeja, rolada pela roda do mouse.
@@ -947,9 +967,9 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .spacing(10)
     .width(Length::Fill);
     let corner = button::custom(
-        container(timer_ring(ilha, 96.0, true, alpha))
-            .width(96)
-            .height(96),
+        container(timer_ring(ilha, 112.0, true, alpha))
+            .width(112)
+            .height(112),
     )
     .padding(0)
     .on_press(Message::Page(Page::Timer))
@@ -1256,7 +1276,7 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         );
     }
     row::with_children(vec![
-        art(player, 96.0, alpha),
+        art(player, 112.0, alpha),
         column::with_children(details)
             .spacing(3)
             .width(Length::Fill)
@@ -1599,6 +1619,51 @@ pub fn agenda_notice(
     .into()
 }
 
+/// Estado vazio de uma lista (agenda, tarefas, mixer): painel arredondado com
+/// a altura reservada à lista e ícone, texto e ação no centro, na mesma
+/// linguagem dos blocos do timer. Sem ele a coluna virava um vão escuro.
+pub(crate) fn empty_state<'a>(
+    svg: &'static [u8],
+    title: &'static str,
+    action: Option<Element<'a, Message>>,
+    height: Length,
+    alpha: f32,
+) -> Element<'a, Message> {
+    let mut items = vec![
+        {
+            // Simbólico: ícones com `currentColor` saíam pretos sobre o painel.
+            let mut handle = icon::from_svg_bytes(svg);
+            handle.symbolic = true;
+            handle
+        }
+        .icon()
+        .size(18)
+        .opacity(0.35 * alpha)
+        .into(),
+        label(title, 12, white(0.5 * alpha)),
+    ];
+    items.extend(action);
+    container(
+        column::with_children(items)
+            .spacing(6)
+            .align_x(Alignment::Center),
+    )
+    .center_x(Length::Fill)
+    .center_y(height)
+    .class(cosmic::theme::Container::custom(move |_| {
+        container::Style {
+            background: Some(white(0.035 * alpha).into()),
+            border: Border {
+                radius: 14.0.into(),
+                width: 1.0,
+                color: white(0.05 * alpha),
+            },
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
 // Campos e rolagem compartilhados pelas páginas (calendário e tarefas).
 
 /// Caixa arredondada que contém o campo e seus botões, como um só controle.
@@ -1678,6 +1743,16 @@ pub(crate) fn field<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lasso_marks_the_tiles_it_covers() {
+        // Cartões de 104 com 8 entre eles: 0..104, 112..216, 224..328.
+        assert_eq!(lasso_hits(3, 0.0, 400.0, 150.0), vec![1, 2]);
+        assert_eq!(lasso_hits(3, 0.0, 105.0, 111.0), Vec::<usize>::new());
+        assert_eq!(lasso_hits(3, 0.0, 50.0, 50.0), Vec::<usize>::new());
+        // Dez cartões (1112) numa fileira de 624: no fim, a rolagem desloca 488.
+        assert_eq!(lasso_hits(10, 1.0, 0.0, 10.0), vec![4]);
+    }
 
     #[test]
     fn media_time_shows_elapsed_seconds_hours_and_clamps_at_the_end() {

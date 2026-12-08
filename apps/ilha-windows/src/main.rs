@@ -23,6 +23,8 @@ mod file_drag;
 #[cfg(windows)]
 mod instance;
 #[cfg(windows)]
+mod lasso;
+#[cfg(windows)]
 mod marquee;
 #[cfg(windows)]
 mod media;

@@ -347,8 +347,14 @@ texto sem respiro (`small_action`) saiu. O tracejado da bandeja ao arrastar
 arquivo passou de laranja para o azul da navegação.
 
 Revisão geral (correções):
-- Arrastar da bandeja para fora só copia (`DROPEFFECT_COPY`): mover tirava o
-  original da pasta dele quando soltava no mesmo disco.
+- Arrastar da bandeja para fora segue o Explorador (`DROPEFFECT_COPY | DROPEFFECT_MOVE`):
+  no mesmo disco move, em outro copia. Antes só copiava, e o original ficava
+  duplicado em Downloads.
+- Depois de arrastar para fora, a pasta de destino fica com o foco e o Windows
+  não o devolve à ilha (pegar o foco de volta não funcionou). Com item sobrando, a
+  ilha ignora a perda de foco e fecha com um clique fora, visto por um gancho
+  `WH_MOUSE_LL` ligado só nesse estado. Um clique marca itens; arrastar um
+  marcado leva a seleção num `IShellItemArray` (`BHID_DataObject`).
 - Abrir a ilha com um aviso de compromisso na tela leva ao Calendário de hoje.
 - Lista de compromissos do dia com a barra fina quando há mais do que cabe.
 - Uma barra de rolagem só (`view::scroll_bar`, vertical ou horizontal) para
@@ -369,6 +375,26 @@ síncrona na thread da interface. Mais de 4 apps rolam com a barra fina.
 Testado com um WAV silencioso tocando: slider foi a 49% e o mudo ficou no
 Windows depois da releitura. Fora deste incremento: trocar a saída padrão
 (o Windows não tem API pública para isso), microfone e ícone do app.
+
+Ilha acima de tudo, com a barra de tarefas no topo: um monitor da ordem das
+janelas (amostras a cada 100 ms, só a área da pílula) rodou 75 s com cliques na
+barra, nos ícones, no Iniciar e na ilha, e nada ficou acima dela; a barra só
+sobe por um instante e o gancho de reordenação a devolve. Clique perdido: com o
+Iniciar (ou a pesquisa) aberto, o Windows consome o clique que o fecha, mesmo
+sobre a ilha (ela só recebia `WM_MOUSELEAVE`), e era preciso clicar duas vezes.
+Enquanto uma `Windows.UI.Core.CoreWindow` está em primeiro plano, um gancho
+`WH_MOUSE_LL` anota o clique sobre a região da ilha; quando o painel fecha, a
+ilha repete o clique com `SendInput` 80 ms depois (mensagem simulada abria a
+ilha, mas o Windows recusava o foco e o clique fora não a fechava). Central de
+notificações e configurações rápidas não consomem o clique.
+
+Animações medidas quadro a quadro (monitor de 180 Hz, 5,5 ms): hover, abrir,
+trocar de aba e fechar sem quadros atrasados, exceto um de 11,7 ms na primeira
+vez que o calendário aparece. O primeiro quadro após o repouso supunha 1/60 s
+e, a 180 Hz, andava três quadros de uma vez: o fechamento começava com um salto
+de 14 px e a opacidade caía três vezes mais. `anim::frame_dt` usa o último
+intervalo medido (até 1/60 s), na mola (`IslandAnim`) e no `reveal`; a 60 Hz,
+como no Linux, nada muda.
 
 Miniaturas recebidas como capa também usam o enquadramento de logo quando a
 imagem original é quase quadrada e pelo menos 20% dos pixels da miniatura são

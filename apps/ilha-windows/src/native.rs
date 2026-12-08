@@ -93,11 +93,19 @@ pub struct NativeWindow {
 }
 
 impl NativeWindow {
-    pub fn drag_file(&self, path: &std::path::Path) -> Result<bool, String> {
-        use windows::Win32::System::Ole::{DROPEFFECT_COPY, OleInitialize, OleUninitialize};
+    /// Arrasta os arquivos juntos, como uma seleção do Explorador. `true` se
+    /// foram copiados ou movidos.
+    pub fn drag_files(&self, paths: &[std::path::PathBuf]) -> Result<bool, String> {
+        use windows::Win32::System::Ole::{
+            DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, OleInitialize, OleUninitialize,
+        };
         use windows::Win32::UI::Shell::SHDoDragDrop;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
-        if !path.is_absolute() || !(path.is_file() || path.is_dir()) {
+        if paths.is_empty()
+            || paths
+                .iter()
+                .any(|path| !path.is_absolute() || !(path.is_file() || path.is_dir()))
+        {
             return Err(
                 "Este item não está disponível. Verifique se ele foi movido ou removido.".into(),
             );
@@ -110,18 +118,25 @@ impl NativeWindow {
         unsafe { OleInitialize(None) }
             .map_err(|_| "Não foi possível iniciar o arrasto de arquivos.".to_owned())?;
         let result = (|| -> windows::core::Result<bool> {
-            let data = file_data_object(path)?;
+            let data = file_data_object(paths)?;
             // SAFETY: o Shell mantém os objetos vivos durante o loop modal e fornece IDropSource.
             let effect = unsafe {
                 SHDoDragDrop(
                     Some(windows::Win32::Foundation::HWND(self.hwnd as _)),
                     &data,
                     None,
-                    // Só cópia: mover tiraria o original da pasta dele sem o usuário notar.
-                    DROPEFFECT_COPY,
+                    // Como um arrasto do Explorador: no mesmo disco move, em
+                    // outro copia; Shift força mover e Ctrl, copiar.
+                    DROPEFFECT_COPY | DROPEFFECT_MOVE,
                 )?
             };
-            Ok(effect == DROPEFFECT_COPY)
+            // Solto sobre a própria ilha (que aceita arquivos): nada saiu dela.
+            if cursor_over_island(self.hwnd as HWND) {
+                return Ok(false);
+            }
+            // No mover otimizado o próprio Explorador move e pode devolver
+            // DROPEFFECT_NONE; os arquivos sumidos da origem confirmam.
+            Ok(effect != DROPEFFECT_NONE || paths.iter().all(|path| !path.exists()))
         })();
         unsafe {
             OleUninitialize();
@@ -372,23 +387,41 @@ impl NativeWindow {
 }
 
 fn file_data_object(
-    path: &std::path::Path,
+    paths: &[std::path::PathBuf],
 ) -> windows::core::Result<windows::Win32::System::Com::IDataObject> {
     use std::os::windows::ffi::OsStrExt;
-    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
-    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if !path.is_absolute() || wide.contains(&0) {
-        return Err(windows::core::Error::from_hresult(
-            windows::Win32::Foundation::E_INVALIDARG,
-        ));
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{
+        BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists,
+    };
+    let mut items: Vec<*mut ITEMIDLIST> = Vec::with_capacity(paths.len());
+    let result = (|| {
+        for path in paths {
+            let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+            if !path.is_absolute() || wide.contains(&0) {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_INVALIDARG,
+                ));
+            }
+            let wide: Vec<u16> = wide.into_iter().chain(Some(0)).collect();
+            // SAFETY: caminho UTF-16 terminado em NUL; o PIDL é liberado abaixo.
+            let item = unsafe { ILCreateFromPathW(windows::core::PCWSTR(wide.as_ptr())) };
+            if item.is_null() {
+                return Err(windows::core::Error::from_hresult(
+                    windows::Win32::Foundation::E_FAIL,
+                ));
+            }
+            items.push(item);
+        }
+        let list: Vec<*const ITEMIDLIST> = items.iter().map(|item| item.cast_const()).collect();
+        // SAFETY: PIDLs absolutos e vivos até o fim; o Shell copia o que precisa.
+        unsafe { SHCreateShellItemArrayFromIDLists(&list)?.BindToHandler(None, &BHID_DataObject) }
+    })();
+    for item in items {
+        // SAFETY: PIDL criado por ILCreateFromPathW acima.
+        unsafe { ILFree(Some(item.cast_const())) };
     }
-    let wide: Vec<u16> = wide.into_iter().chain(Some(0)).collect();
-    // SAFETY: caminho UTF-16 terminado em NUL, válido até o Shell criar seu próprio objeto.
-    unsafe {
-        let item: IShellItem =
-            SHCreateItemFromParsingName(windows::core::PCWSTR(wide.as_ptr()), None)?;
-        item.BindToHandler(None, &BHID_DataObject)
-    }
+    result
 }
 
 fn class_name(window: HWND) -> String {
@@ -540,7 +573,7 @@ fn check_fullscreen() {
 unsafe extern "system" fn raise_island(
     _hook: HWINEVENTHOOK,
     _event: u32,
-    _hwnd: HWND,
+    hwnd: HWND,
     _object: i32,
     _child: i32,
     _thread: u32,
@@ -549,6 +582,7 @@ unsafe extern "system" fn raise_island(
     watch_foreground_process();
     check_fullscreen();
     raise();
+    watch_swallowed_click(hwnd);
 }
 
 /// Ao sair da tela cheia o Explorer reexibe a barra de tarefas no topo, já
@@ -570,6 +604,194 @@ unsafe extern "system" fn tray_changed(
     if class_name(hwnd) == "Shell_TrayWnd" {
         raise();
     }
+}
+
+static OUTSIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static OUTSIDE: Mutex<Option<UnboundedSender<()>>> = Mutex::new(None);
+
+/// Cliques fora da ilha enquanto `watch_outside_clicks(true)`.
+pub fn outside_clicks() -> UnboundedReceiver<()> {
+    let (tx, rx) = unbounded();
+    *OUTSIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// Depois de soltar um item numa pasta, o Windows não devolve o foco à ilha
+/// e ela não saberia quando o usuário clica em outro lugar: um gancho de
+/// mouse de baixo nível avisa os cliques fora dela, só enquanto preciso.
+pub fn watch_outside_clicks(on: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    };
+    let hook = OUTSIDE_HOOK.load(Ordering::Relaxed);
+    // SAFETY: gancho desta thread, que tem o loop de mensagens da ilha.
+    unsafe {
+        if on && hook == 0 {
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(outside_click), std::ptr::null_mut(), 0);
+            OUTSIDE_HOOK.store(hook as isize, Ordering::Relaxed);
+        } else if !on && hook != 0 {
+            UnhookWindowsHookEx(hook as _);
+            OUTSIDE_HOOK.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+unsafe extern "system" fn outside_click(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    };
+    if code >= 0
+        && matches!(
+            wparam as u32,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
+        )
+    {
+        let island = ISLAND.load(Ordering::Relaxed) as HWND;
+        // SAFETY: em WH_MOUSE_LL, lParam aponta para um MSLLHOOKSTRUCT válido.
+        let point = unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).pt };
+        if !island.is_null()
+            && !over_island(island, point)
+            && let Some(tx) = &*OUTSIDE.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            let _ = tx.unbounded_send(());
+        }
+    }
+    // SAFETY: repassa ao próximo gancho com os mesmos argumentos.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+static FLYOUT_HOOK: AtomicIsize = AtomicIsize::new(0);
+/// Clique sobre a ilha visto pelo gancho (`x`, `y` na tela); `i64::MIN` = nenhum.
+static SWALLOWED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(i64::MIN);
+
+/// Com o Iniciar, a pesquisa ou outro painel do shell em primeiro plano, o
+/// Windows consome o clique que o fecha, mesmo em cima da ilha: ela não
+/// recebe nem o botão nem a ativação, e o clique se perdia. Enquanto um
+/// painel desses está à frente, um gancho de mouse de baixo nível anota o
+/// clique sobre a ilha; quando o painel fecha, a ilha repete o clique em si.
+fn watch_swallowed_click(foreground: HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL,
+    };
+    let flyout = !foreground.is_null() && class_name(foreground) == "Windows.UI.Core.CoreWindow";
+    let hook = FLYOUT_HOOK.load(Ordering::Relaxed);
+    // SAFETY: gancho desta thread, que tem o loop de mensagens da ilha.
+    unsafe {
+        if flyout && hook == 0 {
+            let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(flyout_click), std::ptr::null_mut(), 0);
+            FLYOUT_HOOK.store(hook as isize, Ordering::Relaxed);
+        } else if !flyout && hook != 0 {
+            UnhookWindowsHookEx(hook as _);
+            FLYOUT_HOOK.store(0, Ordering::Relaxed);
+        }
+    }
+    let at = SWALLOWED.swap(i64::MIN, Ordering::Relaxed);
+    if flyout || at == i64::MIN {
+        return;
+    }
+    let island = ISLAND.load(Ordering::Relaxed) as HWND;
+    if island.is_null() || foreground == island {
+        return;
+    }
+    let (island, point) = (
+        island as isize,
+        POINT {
+            x: (at >> 32) as i32,
+            y: at as i32,
+        },
+    );
+    // O painel ainda está fechando quando o primeiro plano muda: antes disso
+    // o Windows ainda não vê a ilha sob o cursor e o clique se perderia de novo.
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        send_click(island as HWND, point);
+    });
+}
+
+/// Repete o clique como entrada real: uma mensagem simulada abria a ilha, mas
+/// o Windows recusava o foco a ela, e clicar fora não a fechava mais.
+fn send_click(island: HWND, point: POINT) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+    let mut now = POINT { x: 0, y: 0 };
+    // SAFETY: só consultas, com ponteiro local.
+    let still_there = unsafe {
+        GetCursorPos(&mut now) != 0
+            && WindowFromPoint(now) == island
+            && (now.x - point.x).abs() <= 4
+            && (now.y - point.y).abs() <= 4
+    };
+    if !still_there {
+        return;
+    }
+    let click = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [click(MOUSEEVENTF_LEFTDOWN), click(MOUSEEVENTF_LEFTUP)];
+    // SAFETY: vetor local com o tamanho de cada item informado.
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+}
+
+/// Cursor agora sobre a forma da ilha.
+fn cursor_over_island(island: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut point = POINT { x: 0, y: 0 };
+    // SAFETY: só consulta, com ponteiro local.
+    let found = unsafe { GetCursorPos(&mut point) != 0 };
+    found && over_island(island, point)
+}
+
+/// Ponto da tela dentro da forma da ilha (a região da janela).
+fn over_island(island: HWND, point: POINT) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, GetWindowRgn, PtInRegion};
+    let mut rect = RECT::default();
+    // SAFETY: região criada e apagada aqui; janela viva.
+    unsafe {
+        if GetWindowRect(island, &mut rect) == 0 {
+            return false;
+        }
+        let region = CreateRectRgn(0, 0, 0, 0);
+        let inside = GetWindowRgn(island, region) != 0
+            && PtInRegion(region, point.x - rect.left, point.y - rect.top) != 0;
+        DeleteObject(region);
+        inside
+    }
+}
+
+unsafe extern "system" fn flyout_click(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONDOWN,
+    };
+    if code >= 0 && wparam as u32 == WM_LBUTTONDOWN {
+        let island = ISLAND.load(Ordering::Relaxed) as HWND;
+        // SAFETY: em WH_MOUSE_LL, lParam aponta para um MSLLHOOKSTRUCT válido.
+        let point = unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).pt };
+        if !island.is_null() && over_island(island, point) {
+            let at = (i64::from(point.x) << 32) | i64::from(point.y as u32);
+            SWALLOWED.store(at, Ordering::Relaxed);
+        }
+    }
+    // SAFETY: repassa ao próximo gancho com os mesmos argumentos.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 fn raise() {
@@ -665,7 +887,8 @@ mod tests {
             OleInitialize(None).unwrap();
         }
         {
-            let data = file_data_object(&path).unwrap();
+            // Dois itens de pastas diferentes, como uma seleção da bandeja.
+            let data = file_data_object(&[path.clone(), std::env::current_exe().unwrap()]).unwrap();
             let format = FORMATETC {
                 cfFormat: CF_HDROP.0,
                 dwAspect: DVASPECT_CONTENT.0,

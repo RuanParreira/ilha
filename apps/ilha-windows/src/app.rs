@@ -30,6 +30,9 @@ const NOTICE_DURATION: Duration = Duration::from_secs(3);
 /// Quanto o painel fica sendo desenhado invisível depois de iniciar.
 const WARM_UP: Duration = Duration::from_millis(500);
 const TRAY_LEAVE_DELAY: Duration = Duration::from_millis(350);
+/// Depois de arrastar um item para fora, quanto os avisos de arquivo da
+/// própria ilha são eco desse arrasto (chegam logo em seguida, enfileirados).
+const OWN_DRAG_ECHO: Duration = Duration::from_millis(250);
 /// Depois de um seek, a barra mostra o ponto escolhido até o player confirmar
 /// (posição a menos de `SEEK_MATCH` dele) ou passar este tempo.
 const SEEK_CONFIRM: Duration = Duration::from_secs(2);
@@ -63,10 +66,17 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         vec![frame.into_geometry()]
     }
 }
-pub const OPEN: (f32, f32) = (672.0, 176.0);
-pub const CALENDAR: (f32, f32) = (672.0, 296.0);
-/// Tarefas: um pouco mais alta que a ilha aberta, para respirar entre campo e lista.
-pub const TODO: (f32, f32) = (672.0, 220.0);
+/// Aberta: o conteúdo mais alto é o aro do timer e seus blocos (112).
+pub const OPEN: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 112.0 + PAGE_BOTTOM);
+/// Faixa das abas no topo do painel.
+pub const TABS: f32 = 40.0;
+/// Margens do conteúdo de toda página: 8 sob as abas, 16 na base (as mesmas
+/// das laterais). A altura de cada página é o conteúdo mais essas margens.
+pub const PAGE_TOP: f32 = 8.0;
+pub const PAGE_BOTTOM: f32 = 16.0;
+const PAGE_W: f32 = 672.0;
+/// Tarefas: campo (34) + 10 + três linhas da lista.
+pub const TODO: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 146.0 + PAGE_BOTTOM);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Notice {
@@ -304,9 +314,9 @@ mod tests {
         ilha.set_open(true).unwrap();
         let start = Instant::now();
         for (index, page, size) in [
-            (0, Page::Calendar, CALENDAR),
+            (0, Page::Calendar, ilha.page_size(Page::Calendar)),
             (1, Page::Home, OPEN),
-            (2, Page::Calendar, CALENDAR),
+            (2, Page::Calendar, ilha.page_size(Page::Calendar)),
         ] {
             let _ = ilha.update(Message::Page(page));
             for frame in 0..180 {
@@ -331,6 +341,22 @@ mod tests {
         let _ = ilha.update(Message::Page(Page::Calendar));
         assert_eq!(ilha.calendar.draft_title, "Rascunho");
         assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+    }
+
+    #[test]
+    fn echo_of_our_own_drag_out_neither_reopens_nor_readds() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.drag_out_end = Some(Instant::now());
+        let _ = ilha.update(Message::TrayEnter);
+        let _ = ilha.update(Message::TrayDrop(vec![PathBuf::from(r"C:\x.txt")]));
+        assert!(!ilha.open && !ilha.tray.hovered);
+        assert!(ilha.tray.files.items.is_empty());
+        ilha.drag_out_end = Some(Instant::now() - OWN_DRAG_ECHO);
+        let _ = ilha.update(Message::TrayEnter);
+        assert!(
+            ilha.open,
+            "depois do eco, arrastar para a ilha volta a abrir"
+        );
     }
 
     #[test]
@@ -374,9 +400,16 @@ pub(crate) struct Ilha {
     /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
     reveal: f32,
     last_frame: Option<Instant>,
+    frame_period: f32,
     pub page: Page,
     pub calendar: crate::calendar_panel::State,
     pub tray: crate::tray::State,
+    /// Aberta depois de arrastar itens da bandeja para fora: a pasta onde eles
+    /// caíram fica com o foco, então a ilha fecha com um clique fora dela
+    /// (gancho de mouse), não pela perda de foco.
+    keep_open: bool,
+    /// Fim do último arrasto de itens da bandeja (ver `OWN_DRAG_ECHO`).
+    drag_out_end: Option<Instant>,
     pub todo: crate::todo::State,
     /// Último estado lido do mixer; `None` antes da primeira leitura.
     pub mixer: Option<Result<crate::audio::Mixer, String>>,
@@ -421,6 +454,8 @@ pub(crate) enum Message {
     Ready(Result<NativeWindow, String>),
     Toggle,
     Close,
+    /// A janela perdeu o foco do teclado.
+    Unfocused,
     Quit,
     Frame,
     Layout,
@@ -457,6 +492,12 @@ pub(crate) enum Message {
     TodoClearAll,
     TodoScrolled(f32),
     TrayDrag(PathBuf),
+    /// Clique sem arrastar num item da bandeja: marca ou desmarca.
+    TraySelect(PathBuf),
+    /// Seleção por área: trecho horizontal coberto na fileira de cartões.
+    TrayLasso(f32, f32),
+    /// Clique fora da ilha visto pelo gancho de mouse (ver `keep_open`).
+    OutsideClick,
     Start(Kind, Duration),
     Pause,
     Cancel,
@@ -510,9 +551,12 @@ impl Ilha {
                 leaving: None,
                 reveal: 0.0,
                 last_frame: None,
+                frame_period: 1.0 / 60.0,
                 page: Page::Home,
                 calendar: crate::calendar_panel::State::new(Local::now().date_naive()),
                 tray: crate::tray::State::default(),
+                keep_open: false,
+                drag_out_end: None,
                 todo: crate::todo::State::default(),
                 mixer: None,
                 mixer_drag: None,
@@ -784,6 +828,16 @@ impl Ilha {
                 }
                 Ok(())
             }
+            // Eco do nosso próprio arrasto: a ilha também é alvo de arquivos e
+            // recebe esses avisos só depois que o arrasto termina; tratados, ela
+            // reabria vazia ou guardava de novo o item solto sobre ela.
+            Message::TrayEnter | Message::TrayLeave | Message::TrayDrop(_)
+                if self
+                    .drag_out_end
+                    .is_some_and(|end| end.elapsed() < OWN_DRAG_ECHO) =>
+            {
+                Ok(())
+            }
             Message::TrayEnter => {
                 if !self.fullscreen {
                     self.tray.enter();
@@ -873,11 +927,26 @@ impl Ilha {
                 Ok(())
             }
             Message::TrayDrag(path) => {
+                // Um marcado apagado por fora recusaria o arrasto de todos.
+                self.tray.prune();
                 if self.tray.files.items.contains(&path)
                     && let Some(native) = &self.native
                 {
-                    match native.drag_file(&path) {
-                        Ok(true) => self.tray.remove(&path),
+                    let paths = self.tray.drag_set(&path);
+                    let result = native.drag_files(&paths);
+                    self.drag_out_end = Some(Instant::now());
+                    match result {
+                        Ok(true) => {
+                            self.tray.remove_all(&paths);
+                            self.tray.selected.clear();
+                            // Bandeja vazia: acabou. Sobrou item: fica aberta para
+                            // o próximo, mesmo sem o foco, que a pasta tomou.
+                            if self.tray.files.items.is_empty() {
+                                return self.update(Message::Close);
+                            }
+                            self.keep_open = true;
+                            crate::native::watch_outside_clicks(true);
+                        }
                         Ok(false) => {}
                         Err(error) => self.tray.error = Some(error),
                     }
@@ -886,10 +955,12 @@ impl Ilha {
             }
             Message::CalendarMonth(delta) => {
                 self.calendar.shift(delta);
+                self.retarget_calendar();
                 Ok(())
             }
             Message::CalendarToday => {
                 self.calendar.today(Local::now().date_naive());
+                self.retarget_calendar();
                 Ok(())
             }
             Message::CalendarPick(day) => {
@@ -1014,6 +1085,23 @@ impl Ilha {
             }
             Message::Focus(_) => Ok(()),
             Message::Toggle => self.set_open(!self.open),
+            Message::Unfocused if self.keep_open => Ok(()),
+            Message::Unfocused => return self.update(Message::Close),
+            Message::OutsideClick if self.keep_open => return self.update(Message::Close),
+            Message::OutsideClick => Ok(()),
+            Message::TraySelect(path) => {
+                self.tray.toggle(&path);
+                Ok(())
+            }
+            Message::TrayLasso(from, to) => {
+                // Exibidos do mais recente para o mais antigo (ver `tray_page`).
+                let count = self.tray.files.items.len();
+                self.tray.selected = crate::view::lasso_hits(count, self.tray.scroll, from, to)
+                    .into_iter()
+                    .map(|shown| self.tray.files.items[count - 1 - shown].clone())
+                    .collect();
+                Ok(())
+            }
             Message::Close if self.tray.hovered => Ok(()),
             Message::Close => self.set_open(false),
             Message::Frame => {
@@ -1070,6 +1158,9 @@ impl Ilha {
         self.open = open;
         if !open {
             self.tray.auto_opened = false;
+            self.tray.selected.clear();
+            self.keep_open = false;
+            crate::native::watch_outside_clicks(false);
             self.tray.hovered = false;
             self.tray.close_pending = false;
         }
@@ -1140,22 +1231,37 @@ impl Ilha {
         }
     }
 
+    /// Mês com outro número de semanas muda a altura do calendário.
+    fn retarget_calendar(&mut self) {
+        if self.open && self.page == Page::Calendar {
+            self.anim.set_target(self.target_size(), Motion::SOFT);
+        }
+    }
+
     pub fn panel_size(&self) -> (f32, f32) {
-        Self::page_size(self.page)
+        self.page_size(self.page)
     }
 
     /// Camada do painel no tamanho da página, centrada no topo.
-    fn centered(content: cosmic::Element<'_, Message>, page: Page) -> cosmic::Element<'_, Message> {
-        let (w, h) = Self::page_size(page);
+    fn centered(
+        content: cosmic::Element<'_, Message>,
+        (w, h): (f32, f32),
+    ) -> cosmic::Element<'_, Message> {
         container(container(content).width(w).height(h))
             .width(Length::Fill)
             .align_x(iced::Alignment::Center)
             .into()
     }
 
-    pub fn page_size(page: Page) -> (f32, f32) {
+    /// Tamanho da página; o calendário acompanha as semanas do mês.
+    pub fn page_size(&self, page: Page) -> (f32, f32) {
         match page {
-            Page::Calendar => CALENDAR,
+            Page::Calendar => (
+                PAGE_W,
+                TABS + PAGE_TOP
+                    + crate::calendar_panel::content_height(&self.calendar)
+                    + PAGE_BOTTOM,
+            ),
             Page::Todo => TODO,
             _ => OPEN,
         }
@@ -1221,9 +1327,7 @@ impl Ilha {
     }
 
     fn step(&mut self, now: Instant) {
-        let dt = self.last_frame.map_or(1.0 / 60.0, |t| {
-            now.saturating_duration_since(t).as_secs_f32().min(0.05)
-        });
+        let dt = crate::anim::frame_dt(self.last_frame, &mut self.frame_period, now);
         self.anim.step(now);
         self.reveal = if self.open {
             (self.reveal + dt / REVEAL_IN_SECS).min(1.0)
@@ -1265,7 +1369,7 @@ impl Ilha {
                 modifiers,
                 ..
             }) => Some(Message::Focus(modifiers.shift())),
-            Event::Window(window::Event::Unfocused) => Some(Message::Close),
+            Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
             Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
             Event::Window(window::Event::FileHovered(_)) => Some(Message::TrayEnter),
             Event::Window(window::Event::FilesHoveredLeft) => Some(Message::TrayLeave),
@@ -1280,6 +1384,7 @@ impl Ilha {
         let mut subscriptions = vec![
             events,
             Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
+            Subscription::run(crate::native::outside_clicks).map(|()| Message::OutsideClick),
             Subscription::run(media::watch).map(Message::Media),
         ];
         if self.restoring {
@@ -1341,7 +1446,7 @@ impl Ilha {
         let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
         // Conteúdo só aparece com a ilha quase do tamanho da página.
         let coverage = |page: Page| {
-            let (w, h) = Self::page_size(page);
+            let (w, h) = self.page_size(page);
             crate::anim::smoothstep(0.85, 1.0, ((width + 8.0) / w).min((height + 8.0) / h))
         };
         let reveal = self.reveal_alpha();
@@ -1358,20 +1463,26 @@ impl Ilha {
         if let Some(old) = self.leaving {
             let alpha = reveal * self.anim.fade_out() * coverage(old);
             if alpha > 0.0 {
-                layers.push(Self::centered(crate::view::page(self, old, alpha), old));
+                layers.push(Self::centered(
+                    crate::view::page(self, old, alpha),
+                    self.page_size(old),
+                ));
             }
         }
         let alpha = warm(reveal * coverage(self.page) * self.anim.fade_in());
         if alpha > 0.0 {
             layers.push(Self::centered(
                 crate::view::page(self, self.page, alpha),
-                self.page,
+                self.panel_size(),
             ));
         }
         // Abas pela menor página: crescendo para o calendário, elas não somem.
         let tabs = warm(reveal * coverage(Page::Home));
         if tabs > 0.0 {
-            layers.push(Self::centered(crate::view::tabs(self, tabs), self.page));
+            layers.push(Self::centered(
+                crate::view::tabs(self, tabs),
+                self.panel_size(),
+            ));
         }
         // O aviso passa na frente do contador e do player, como no COSMIC.
         if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {

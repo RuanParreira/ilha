@@ -11,14 +11,18 @@ use cosmic::{Element, Renderer, Theme};
 
 use crate::app::Message;
 
+const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
+
 pub fn source<'a>(
     content: Element<'a, Message>,
     path: PathBuf,
+    selected: bool,
     alpha: f32,
 ) -> Element<'a, Message> {
     Element::new(Source {
         content,
         path,
+        selected,
         alpha,
     })
 }
@@ -33,6 +37,8 @@ struct State {
 struct Source<'a> {
     content: Element<'a, Message>,
     path: PathBuf,
+    /// Marcado na seleção da bandeja: borda e fundo azuis.
+    selected: bool,
     alpha: f32,
 }
 
@@ -79,21 +85,36 @@ impl Widget<Message, Theme, Renderer> for Source<'_> {
                 border: Border {
                     radius: 12.0.into(),
                     width: 1.0,
-                    color: Color::from_rgba(
-                        1.0,
-                        1.0,
-                        1.0,
-                        if hovered { 0.16 } else { 0.07 } * self.alpha,
-                    ),
+                    color: if self.selected {
+                        // Azul translúcido: a borda cheia ficava dura no fundo preto.
+                        Color {
+                            a: if hovered { 0.75 } else { 0.5 } * self.alpha,
+                            ..BLUE
+                        }
+                    } else {
+                        Color::from_rgba(
+                            1.0,
+                            1.0,
+                            1.0,
+                            if hovered { 0.16 } else { 0.07 } * self.alpha,
+                        )
+                    },
                 },
                 ..Default::default()
             },
-            Color::from_rgba(
-                1.0,
-                1.0,
-                1.0,
-                if hovered { 0.075 } else { 0.035 } * self.alpha,
-            ),
+            if self.selected {
+                Color {
+                    a: if hovered { 0.16 } else { 0.1 } * self.alpha,
+                    ..BLUE
+                }
+            } else {
+                Color::from_rgba(
+                    1.0,
+                    1.0,
+                    1.0,
+                    if hovered { 0.075 } else { 0.035 } * self.alpha,
+                )
+            },
         );
         self.content.as_widget().draw(
             &tree.children[0],
@@ -154,8 +175,14 @@ impl Widget<Message, Theme, Renderer> for Source<'_> {
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
-            | Event::Window(window::Event::Unfocused) => *pressed = None,
+            // Clique sem arrastar marca ou desmarca o item.
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if pressed.take().is_some() && hovered {
+                    shell.publish(Message::TraySelect(self.path.clone()));
+                    shell.capture_event();
+                }
+            }
+            Event::Window(window::Event::Unfocused) => *pressed = None,
             _ => {}
         }
     }

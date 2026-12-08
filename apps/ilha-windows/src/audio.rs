@@ -206,6 +206,9 @@ pub fn snapshot() -> Result<Mixer, String> {
                 .map(|value| value.to_string())
                 .unwrap_or_default()
         };
+        // "Monitor (AMD High Definition Audio Device)": o parêntese é o driver
+        // e cortava o nome; fica só "Monitor", como nas configurações rápidas.
+        let name = name.split(" (").next().unwrap_or_default().to_owned();
         let apps = sessions(&device)?
             .into_iter()
             .filter_map(|(name, volume)| unsafe {
