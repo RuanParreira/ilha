@@ -4,10 +4,76 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Local, TimeDelta, Timelike};
 use cosmic::iced::Color;
 
-use crate::agents::{AgentStats, Doing, LiveSession, Provider};
+use crate::agents::{AgentStats, Doing, LiveSession, Provider, Tool};
 use crate::mascot::{Pose, body_color};
+
+/// Parado há tanto tempo, o mascote fica de bobeira; depois, cochila.
+const BORED_AFTER: TimeDelta = TimeDelta::minutes(30);
+const NAPPING_AFTER: TimeDelta = TimeDelta::hours(2);
+
+/// Pose do mascote pelo estado do agente (sem carinho nem debug): a
+/// despedida passa na frente, depois o que está acontecendo, o limite
+/// esgotado (dormindo) e, parado, há quanto tempo.
+pub fn stats_pose(stats: &AgentStats, exhausted: bool, now: DateTime<Local>) -> Pose {
+    if stats.leaving.is_some() {
+        return if stats.cleared {
+            Pose::Cleared
+        } else {
+            Pose::Leaving
+        };
+    }
+    if let Some(pose) = Busy::of_stats(stats).pose() {
+        return pose;
+    }
+    if exhausted {
+        return Pose::Sleeping;
+    }
+    let quiet = stats.last_activity.map(|t| now - t);
+    if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
+        Pose::Napping
+    } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
+        Pose::Bored
+    } else {
+        Pose::Idle
+    }
+}
+
+/// Pose de quem está no meio de um turno (conta para as bolinhas).
+pub fn is_working(pose: Pose) -> bool {
+    matches!(
+        pose,
+        Pose::Thinking | Pose::Working(_) | Pose::Waiting | Pose::Sweeping | Pose::Oops
+    )
+}
+
+/// O que o mascote está fazendo, em palavras; `None` parado.
+pub fn pose_label(pose: Pose) -> Option<&'static str> {
+    Some(match pose {
+        Pose::Thinking => "pensando",
+        Pose::Working(Tool::Build) => "rodando comandos",
+        Pose::Working(Tool::Write) => "editando",
+        Pose::Working(Tool::Search) => "lendo o código",
+        Pose::Working(Tool::Web) => "na internet",
+        Pose::Working(Tool::Team) => "com ajudantes",
+        Pose::Waiting => "esperando você",
+        Pose::Sweeping => "compactando",
+        Pose::Celebrating => "pronto!",
+        Pose::Oops => "ops, deu erro",
+        Pose::Startled => "interrompido",
+        Pose::Petted => "oi!",
+        Pose::Leaving => "tchau!",
+        Pose::Cleared => "limpinho",
+        Pose::Idle | Pose::Bored | Pose::Napping | Pose::Sleeping => return None,
+    })
+}
+
+/// Horário da touquinha: das 22h às 6h.
+pub fn is_night(now: DateTime<Local>) -> bool {
+    !(6..22).contains(&now.hour())
+}
 
 /// Quantos pets cabem lado a lado.
 pub const MAX_SLIMES: usize = 3;
@@ -254,6 +320,32 @@ pub fn dot_colors(working: &[(Provider, bool)], amber: Color) -> Option<[Color; 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pose_by_stats() {
+        let now = Local::now();
+        let quiet = |minutes| AgentStats {
+            last_activity: Some(now - TimeDelta::minutes(minutes)),
+            ..Default::default()
+        };
+        assert_eq!(stats_pose(&quiet(5), false, now), Pose::Idle);
+        assert_eq!(stats_pose(&quiet(30), false, now), Pose::Bored);
+        assert_eq!(stats_pose(&quiet(120), false, now), Pose::Napping);
+        assert_eq!(stats_pose(&quiet(5), true, now), Pose::Sleeping);
+        // Trabalhando vale mais que o limite esgotado.
+        let busy = AgentStats {
+            active: true,
+            ..quiet(5)
+        };
+        assert_eq!(stats_pose(&busy, true, now), Pose::Thinking);
+        // A despedida passa na frente de tudo.
+        let leaving = AgentStats {
+            leaving: Some(std::time::SystemTime::now()),
+            cleared: true,
+            ..busy
+        };
+        assert_eq!(stats_pose(&leaving, true, now), Pose::Cleared);
+    }
 
     #[test]
     fn colors_and_places_stay_put() {

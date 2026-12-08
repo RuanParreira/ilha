@@ -42,7 +42,7 @@ use crate::mascot::{self, Mascot, Pose};
 use crate::media::{self, Command, Media};
 use crate::meter::{self, Meter};
 use crate::notifications::{self, Notification};
-use crate::pets::{self, Busy, Pets};
+use crate::pets::{self, Pets};
 use crate::shape::IslandShape;
 use crate::timer::{self, Ring};
 use crate::tray::{self, DragFiles, DropZone, Tray};
@@ -113,9 +113,6 @@ const TRAY_SHOWN: usize = 5;
 const TRAY_TILE: f32 = 72.0;
 /// Quanto dura o carinho depois de um clique no mascote.
 const PETTED: Duration = Duration::from_millis(1500);
-/// Parado há este tempo, o mascote senta e boceja; depois, cochila.
-const BORED_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
-const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
 /// Intervalo mínimo entre consultas de `claude /usage`, por situação.
 /// Mascote esperando aprovação.
 const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
@@ -1094,7 +1091,7 @@ impl Ilha {
             };
             let working: Vec<(Provider, bool)> = poses
                 .into_iter()
-                .filter(|(_, pose)| is_working(*pose))
+                .filter(|(_, pose)| pets::is_working(*pose))
                 .map(|(provider, pose)| (provider, pose == Pose::Waiting))
                 .collect();
             if let Some(colors) = pets::dot_colors(&working, WAITING_AMBER) {
@@ -1231,35 +1228,12 @@ impl Ilha {
         if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
             return Some(Pose::Petted);
         }
-        // Sessão encerrada: a despedida passa na frente (dura 1,5 s).
-        if stats.leaving.is_some() {
-            return Some(if stats.cleared {
-                Pose::Cleared
-            } else {
-                Pose::Leaving
-            });
-        }
-        if let Some(pose) = Busy::of_stats(stats).pose() {
-            return Some(pose);
-        }
-        Some(
-            if self
-                .limits_for(stats.provider)
-                .is_some_and(Limits::exhausted)
-            {
-                Pose::Sleeping
-            } else {
-                // Parado há quanto tempo (só muda a cada minuto, com `now`).
-                let quiet = stats.last_activity.map(|t| self.now - t);
-                if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
-                    Pose::Napping
-                } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
-                    Pose::Bored
-                } else {
-                    Pose::Idle
-                }
-            },
-        )
+        // Sessão encerrada: a despedida passa na frente; parado, há quanto
+        // tempo (só muda a cada minuto, com `now`).
+        let exhausted = self
+            .limits_for(stats.provider)
+            .is_some_and(Limits::exhausted);
+        Some(pets::stats_pose(stats, exhausted, self.now))
     }
 
     /// Com duas ou mais sessões em andamento, um slime para cada (pose,
@@ -1296,7 +1270,7 @@ impl Ilha {
                 .map(|(i, pose)| Slime {
                     key: format!("debug-{i}"),
                     pose: *pose,
-                    since: is_working(*pose)
+                    since: pets::is_working(*pose)
                         .then(|| SystemTime::now() - Duration::from_secs(60 * (i as u64 + 1))),
                     output: 0,
                     provider: self.selected_agent,
@@ -1383,7 +1357,7 @@ impl Ilha {
             body,
             alpha,
             tired: self.debug_tired || self.limits_for(provider).is_some_and(Limits::nearly_out),
-            night: self.debug_night || is_night(self.now),
+            night: self.debug_night || pets::is_night(self.now),
         })
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
@@ -1491,11 +1465,11 @@ impl Ilha {
         } else {
             stats
                 .last_activity
-                .map(|t| fmt_ago(self.now - t))
+                .map(|t| claude::fmt_ago(self.now - t))
                 .unwrap_or_else(|| "sem atividade".to_owned())
         };
         let pose = self.mascot_pose().unwrap_or(Pose::Idle);
-        let status = if let Some(label) = pose_label(pose) {
+        let status = if let Some(label) = pets::pose_label(pose) {
             let color = if pose == Pose::Waiting {
                 Color {
                     a: alpha,
@@ -3351,28 +3325,6 @@ fn agenda_field<'a>(
         })
 }
 
-/// O que o mascote está fazendo, em palavras; `None` parado ou dormindo
-/// (o texto deles depende de mais coisa).
-fn pose_label(pose: Pose) -> Option<&'static str> {
-    Some(match pose {
-        Pose::Thinking => "pensando",
-        Pose::Working(agents::Tool::Build) => "rodando comandos",
-        Pose::Working(agents::Tool::Write) => "editando",
-        Pose::Working(agents::Tool::Search) => "lendo o código",
-        Pose::Working(agents::Tool::Web) => "na internet",
-        Pose::Working(agents::Tool::Team) => "com ajudantes",
-        Pose::Waiting => "esperando você",
-        Pose::Sweeping => "compactando",
-        Pose::Celebrating => "pronto!",
-        Pose::Oops => "ops, deu erro",
-        Pose::Startled => "interrompido",
-        Pose::Petted => "oi!",
-        Pose::Leaving => "tchau!",
-        Pose::Cleared => "limpinho",
-        Pose::Idle | Pose::Bored | Pose::Napping | Pose::Sleeping => return None,
-    })
-}
-
 /// Etiqueta arredondada (ex.: "esgotado") na cor `color`.
 fn pill(label: &'static str, color: Color, alpha: f32) -> Element<'static, Message> {
     container(text::caption(label).class(cosmic::theme::Text::Color(Color { a: alpha, ..color })))
@@ -3434,17 +3386,6 @@ fn trend_bar(
 
 fn weekday_letter(day: NaiveDate) -> &'static str {
     calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize]
-}
-
-/// "agora", "há 5 min", "há 2 h", "há 3 dias".
-fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
-    let minutes = elapsed.num_minutes().max(0);
-    match minutes {
-        0 => "agora".to_owned(),
-        1..60 => format!("há {minutes} min"),
-        60..1440 => format!("há {} h", minutes / 60),
-        _ => format!("há {} dias", minutes / 1440),
-    }
 }
 
 /// Barra branca de espessura `girth`, com opacidade `alpha`.
@@ -4298,14 +4239,6 @@ struct Slime {
     output: u64,
 }
 
-/// Pose de quem está no meio de um turno (conta para as bolinhas).
-fn is_working(pose: Pose) -> bool {
-    matches!(
-        pose,
-        Pose::Thinking | Pose::Working(_) | Pose::Waiting | Pose::Sweeping | Pose::Oops
-    )
-}
-
 /// Pose pelo nome usado nas variáveis de debug.
 fn pose_named(name: &str) -> Option<Pose> {
     match name {
@@ -4375,11 +4308,6 @@ fn tour_at(elapsed: Duration) -> (Pose, Duration) {
 /// mês, o passo passa de um quadro). A volta causa um soluço por hora.
 fn anim_clock(start: Instant) -> f32 {
     (start.elapsed().as_secs_f64() % 3600.0) as f32
-}
-
-/// Horário da touquinha: das 22h às 6h.
-fn is_night(now: DateTime<Local>) -> bool {
-    !(6..22).contains(&now.hour())
 }
 
 fn launch_app(desktop_entry: &str) {

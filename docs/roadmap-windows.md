@@ -20,7 +20,8 @@ aparece e nada roda.
       sessão, até 3) e aviso de "pronto!" quando o turno termina com você fora
       do terminal/app. Fecha a 0.2.0.
 - [ ] **Fase 3: hooks no Windows.** `ilha-windows.exe --hook <tipo>` grava as
-      marcas de "esperando aprovação", "compactando" e "sessão encerrada", sem
+      marcas de "esperando aprovação", "compactando" e "sessão encerrada" em
+      `%LOCALAPPDATA%\Ilha\claude` (a ilha já observa essa pasta), sem
       `jq`. Instalar e remover pela janela de configurações. Os hooks são
       opcionais: sem eles, só esses três estados não aparecem.
 - [ ] **Fase 4: focar a sessão.** Clicar no aviso ou num slime traz o terminal

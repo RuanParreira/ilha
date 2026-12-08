@@ -4,19 +4,19 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
+use chrono::{DateTime, Datelike, Local, NaiveDate};
 use cosmic::Element;
 use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::widget::canvas;
 use cosmic::iced::{Alignment, Border, Color, Length, Padding, mouse};
 use cosmic::widget::{self, button, column, container, mouse_area, row, text};
 
-use crate::agents::{AgentStats, Provider, Tool};
+use crate::agents::{AgentStats, Provider};
 use crate::app::Message;
 use crate::claude::{self, Limits};
 use crate::mascot::{self, Mascot, Pose};
 use crate::meter::{self, Meter};
-use crate::pets::{self, Busy, Pets};
+use crate::pets::{self, Pets};
 
 /// Altura do corpo da aba (seletor + linha com mascote, plano e uso).
 pub const HEIGHT: f32 = 136.0;
@@ -27,8 +27,6 @@ const TREND_HEIGHT: f32 = 40.0;
 const MASCOT_BIG: f32 = 4.0;
 const MASCOT_MULTI: f32 = 3.0;
 const PETTED: Duration = Duration::from_millis(1500);
-const BORED_AFTER: chrono::TimeDelta = chrono::TimeDelta::minutes(30);
-const NAPPING_AFTER: chrono::TimeDelta = chrono::TimeDelta::hours(2);
 const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
 const RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
 /// Intervalos de consulta dos limites (ver `refresh_limits`).
@@ -280,28 +278,8 @@ impl State {
         if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
             return Some(Pose::Petted);
         }
-        // Sessão encerrada: a despedida passa na frente.
-        if stats.leaving.is_some() {
-            return Some(if stats.cleared {
-                Pose::Cleared
-            } else {
-                Pose::Leaving
-            });
-        }
-        if let Some(pose) = Busy::of_stats(stats).pose() {
-            return Some(pose);
-        }
-        if self.limits(stats.provider).is_some_and(Limits::exhausted) {
-            return Some(Pose::Sleeping);
-        }
-        let quiet = stats.last_activity.map(|t| Local::now() - t);
-        Some(if quiet.is_some_and(|d| d >= NAPPING_AFTER) {
-            Pose::Napping
-        } else if quiet.is_some_and(|d| d >= BORED_AFTER) {
-            Pose::Bored
-        } else {
-            Pose::Idle
-        })
+        let exhausted = self.limits(stats.provider).is_some_and(Limits::exhausted);
+        Some(pets::stats_pose(stats, exhausted, Local::now()))
     }
 
     /// Com duas ou mais sessões em andamento, um slime para cada; senão,
@@ -375,7 +353,7 @@ impl State {
             body,
             alpha,
             tired: self.limits(provider).is_some_and(Limits::nearly_out),
-            night: is_night(Local::now()),
+            night: pets::is_night(Local::now()),
         })
         .width(Length::Fixed(w))
         .height(Length::Fixed(h))
@@ -451,11 +429,11 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
     } else {
         stats
             .last_activity
-            .map(|t| fmt_ago(now - t))
+            .map(|t| claude::fmt_ago(now - t))
             .unwrap_or_else(|| "sem atividade".to_owned())
     };
     let pose = state.pose().unwrap_or(Pose::Idle);
-    let status = if let Some(label) = pose_label(pose) {
+    let status = if let Some(label) = pets::pose_label(pose) {
         let color = if pose == Pose::Waiting {
             Color {
                 a: alpha,
@@ -789,52 +767,8 @@ fn trend_bar(
     .into()
 }
 
-fn pose_label(pose: Pose) -> Option<&'static str> {
-    Some(match pose {
-        Pose::Thinking => "pensando",
-        Pose::Working(Tool::Build) => "rodando comandos",
-        Pose::Working(Tool::Write) => "editando",
-        Pose::Working(Tool::Search) => "lendo o código",
-        Pose::Working(Tool::Web) => "na internet",
-        Pose::Working(Tool::Team) => "com ajudantes",
-        Pose::Waiting => "esperando você",
-        Pose::Sweeping => "compactando",
-        Pose::Celebrating => "pronto!",
-        Pose::Oops => "ops, deu erro",
-        Pose::Startled => "interrompido",
-        Pose::Petted => "oi!",
-        Pose::Leaving => "tchau!",
-        Pose::Cleared => "limpinho",
-        Pose::Idle | Pose::Bored | Pose::Napping | Pose::Sleeping => return None,
-    })
-}
-
 fn weekday_letter(day: NaiveDate) -> &'static str {
     crate::calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize]
-}
-
-/// "agora", "há 5 min", "há 2 h", "há 3 dias".
-fn fmt_ago(elapsed: chrono::TimeDelta) -> String {
-    let minutes = elapsed.num_minutes().max(0);
-    match minutes {
-        0 => "agora".to_owned(),
-        1..60 => format!("há {minutes} min"),
-        60..1440 => format!("há {} h", minutes / 60),
-        _ => format!("há {} dias", minutes / 1440),
-    }
-}
-
-/// Horário da touquinha: das 22h às 6h.
-fn is_night(now: DateTime<Local>) -> bool {
-    !(6..22).contains(&now.hour())
-}
-
-/// Pose de quem está no meio de um turno (conta para as bolinhas).
-fn is_working(pose: Pose) -> bool {
-    matches!(
-        pose,
-        Pose::Thinking | Pose::Working(_) | Pose::Waiting | Pose::Sweeping | Pose::Oops
-    )
 }
 
 /// Ilha fechada: o mascote (ou um pet por sessão) à esquerda e, à direita,
@@ -875,7 +809,7 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
     let turns: Vec<_> = stats
         .sessions
         .iter()
-        .filter(|s| is_working(pets::session_pose(s)))
+        .filter(|s| pets::is_working(pets::session_pose(s)))
         .collect();
     let working: Vec<(Provider, bool)> = turns.iter().map(|s| (s.provider, s.waiting)).collect();
     if let Some(colors) = pets::dot_colors(&working, WAITING_AMBER) {

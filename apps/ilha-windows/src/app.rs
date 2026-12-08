@@ -424,6 +424,8 @@ pub(crate) struct Ilha {
     notice: Option<Notice>,
     /// Avisos de agenda esperando a vez (ilha aberta ou outro aviso na tela).
     notices: std::collections::VecDeque<crate::calendar_panel::Alert>,
+    /// Aviso de agent que chegou com outro aviso na tela; sai na vez dele.
+    agent_notice: Option<crate::agents_panel::Notice>,
     pub media: Option<media::Update>,
     media_linger: media::Linger,
     media_selection: media::Selection,
@@ -574,6 +576,7 @@ impl Ilha {
                 timer: None,
                 notice: None,
                 notices: Default::default(),
+                agent_notice: None,
                 media: None,
                 media_linger: media::Linger::default(),
                 media_selection: media::Selection::default(),
@@ -1153,6 +1156,10 @@ impl Ilha {
             }
             Message::LimitsFetched(limits) => {
                 self.agents.limits_fetched(limits);
+                // Esgotado, o mascote dormindo passa a ocupar a ilha fechada.
+                if !self.open {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
                 Ok(())
             }
             Message::SelectAgent(provider) => {
@@ -1220,10 +1227,12 @@ impl Ilha {
         self.update_media_selection(Instant::now());
         // Abrir com um aviso de compromisso na tela leva ao dia dele.
         let agenda_notice = open && matches!(self.notice, Some(Notice::Agenda(_)));
-        let agent_notice = open && matches!(self.notice, Some(Notice::Agent(_)));
+        let agent_notice =
+            open && (matches!(self.notice, Some(Notice::Agent(_))) || self.agent_notice.is_some());
         if open {
             // Aberta, a página do timer mostra o estado; o aviso sai.
             self.notice = None;
+            self.agent_notice = None;
         } else {
             self.seek_drag = None;
             self.mixer_drag = None;
@@ -1280,14 +1289,16 @@ impl Ilha {
     /// Dados novos de um agente: mostra o aviso (se você não está olhando a
     /// sessão) e ajusta a largura da ilha fechada.
     fn agent_changed(&mut self, notice: Option<crate::agents_panel::Notice>) {
+        // Aberta, a aba Agents já mostra o estado.
         if let Some(notice) = notice
             && !self.open
             && !self.fullscreen
-            && self.notice.is_none()
             && !crate::native::foreground_exe()
                 .is_some_and(|exe| crate::agents_panel::watching(&notice, &exe))
         {
-            self.notice = Some(Notice::Agent(notice));
+            // Com outro aviso na tela, espera a vez (fica só o mais novo).
+            self.agent_notice = Some(notice);
+            self.show_next_notice();
         }
         if !self.open {
             self.anim.set_target(self.target_size(), Motion::SOFT);
@@ -1301,8 +1312,12 @@ impl Ilha {
         }
         if let Some(alert) = self.notices.pop_front() {
             self.notice = Some(Notice::Agenda(alert));
-            self.anim.set_target(self.target_size(), Motion::SOFT);
+        } else if let Some(notice) = self.agent_notice.take() {
+            self.notice = Some(Notice::Agent(notice));
+        } else {
+            return;
         }
+        self.anim.set_target(self.target_size(), Motion::SOFT);
     }
 
     /// Mês com outro número de semanas muda a altura do calendário.

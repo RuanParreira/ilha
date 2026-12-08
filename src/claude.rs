@@ -56,9 +56,11 @@ const CLEAR_LINK: Duration = Duration::from_secs(10);
 const ENDED_KEEP: Duration = Duration::from_secs(24 * 3600);
 /// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
 /// (`<sessão>.waiting`), compactações em curso (`<sessão>.compacting`) e
-/// sessões encerradas (`<sessão>.ended`), relativo ao HOME. Ver
-/// docs/arquitetura.md.
+/// sessões encerradas (`<sessão>.ended`), relativo ao HOME (no Windows,
+/// `%LOCALAPPDATA%\Ilha\claude`). Ver docs/arquitetura.md.
 const WAITING_DIR: &str = ".cache/ilha/claude";
+/// Sem `~/.claude/projects`, de quanto em quanto tempo ver se apareceu.
+const INSTALL_CHECK: Duration = Duration::from_secs(5 * 60);
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
@@ -79,9 +81,13 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         let Some(root) = std::env::home_dir().map(|h| h.join(".claude/projects")) else {
             return;
         };
+        // Sem Claude Code ainda: confere de tempos em tempos, para quem o
+        // instala com a ilha aberta não precisar reiniciá-la.
         if !root.is_dir() {
             tracing::info!("sem logs do Claude Code");
-            return;
+            while !root.is_dir() {
+                tokio::time::sleep(INSTALL_CHECK).await;
+            }
         }
 
         // O watcher é criado antes da leitura inicial para não perder escritas.
@@ -115,6 +121,10 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             return;
         }
         // Pasta dos hooks: criada já para o inotify poder observá-la.
+        #[cfg(windows)]
+        let waiting_dir = crate::agents::windows_dir("claude")
+            .unwrap_or_else(|| root.join("../../").join(WAITING_DIR));
+        #[cfg(not(windows))]
         let waiting_dir = root.join("../../").join(WAITING_DIR);
         forget_old_ends(&waiting_dir);
         if std::fs::create_dir_all(&waiting_dir).is_ok()
@@ -356,9 +366,16 @@ impl Tracker {
         {
             return;
         }
-        state.offset = len;
+        // O que foi lido de fato: o arquivo pode ter crescido depois do `len`.
+        state.offset += buf.len() as u64;
 
-        let text = std::mem::take(&mut state.partial) + &buf;
+        // Sem resto anterior (o caso comum), usa a leitura sem copiar: a
+        // concatenação duplicava na memória um log inteiro na partida.
+        let text = if state.partial.is_empty() {
+            buf
+        } else {
+            std::mem::take(&mut state.partial) + &buf
+        };
         let (complete, rest) = match text.rfind('\n') {
             Some(i) => text.split_at(i + 1),
             None => ("", text.as_str()),
@@ -1183,6 +1200,17 @@ pub fn fmt_tokens(n: u64) -> String {
         format!("{value:.0}")
     };
     format!("{}{unit}", text.trim_end_matches(".0"))
+}
+
+/// "agora", "há 5 min", "há 2 h", "há 3 dias".
+pub fn fmt_ago(elapsed: TimeDelta) -> String {
+    let minutes = elapsed.num_minutes().max(0);
+    match minutes {
+        0 => "agora".to_owned(),
+        1..60 => format!("há {minutes} min"),
+        60..1440 => format!("há {} h", minutes / 60),
+        _ => format!("há {} dias", minutes / 1440),
+    }
 }
 
 /// Tempo de trabalho do mascote: "10s", "1m 9s", "1h 2m".

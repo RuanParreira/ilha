@@ -35,13 +35,14 @@ pub fn home() -> Option<PathBuf> {
 pub fn watch() -> impl futures::Stream<Item = Update> {
     cosmic::iced::stream::channel(4, |mut tx: Sender<Update>| async move {
         let Some(home) = home() else { return };
-        let Some(cache) = std::env::var_os("XDG_CACHE_HOME")
+        #[cfg(windows)]
+        let cache = crate::agents::windows_dir("codex");
+        #[cfg(not(windows))]
+        let cache = std::env::var_os("XDG_CACHE_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))
-            .map(|p| p.join("ilha/codex"))
-        else {
-            return;
-        };
+            .map(|p| p.join("ilha/codex"));
+        let Some(cache) = cache else { return };
         if let Err(error) = std::fs::create_dir_all(&cache) {
             tracing::warn!(?error, "não consegui criar a pasta dos eventos do Codex");
         }
@@ -282,9 +283,17 @@ impl Tracker {
             return;
         }
         state.offset += bytes.len() as u64;
-        state.partial.extend(bytes);
+        // Sem resto anterior (o caso comum), usa a leitura sem copiar.
+        if state.partial.is_empty() {
+            state.partial = bytes;
+        } else {
+            state.partial.extend(bytes);
+        }
         if let Some(end) = state.partial.iter().rposition(|b| *b == b'\n') {
-            let complete: Vec<u8> = state.partial.drain(..=end).collect();
+            // O resto fica num buffer novo e pequeno: com `drain`, o `partial`
+            // guardava para sempre a capacidade do log inteiro (dezenas de MB).
+            let rest = state.partial.split_off(end + 1);
+            let complete = std::mem::replace(&mut state.partial, rest);
             state.modern_usage |= complete
                 .windows(b"\"token_usage_record\"".len())
                 .any(|w| w == b"\"token_usage_record\"");
