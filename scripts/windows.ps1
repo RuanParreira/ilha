@@ -90,7 +90,10 @@ switch ($Action) {
         & $iscc /Q (Join-Path $projectRoot 'apps\ilha-windows\installer.iss')
         if ($LASTEXITCODE -ne 0) { throw 'O instalador nao foi gerado.' }
         $current = (Get-Item -LiteralPath $releaseBinary).VersionInfo.ProductVersion
-        Write-Output "Instalador: $(Join-Path $projectRoot "target\installer\IlhaSetup-$current.exe")"
+        $installer = Join-Path $projectRoot "target\installer\IlhaSetup-$current.exe"
+        Write-Output "Instalador: $installer"
+        Write-Output "Depois de testar, commitar e criar a tag windows-v$current, publique:"
+        Write-Output "  gh release create windows-v$current `"$installer`" --title `"Ilha para Windows $current`" --notes `"...`""
     }
     'uninstall' {
         Stop-Island @($executable)

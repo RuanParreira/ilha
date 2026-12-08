@@ -1,61 +1,28 @@
 # Ilha
 
-Uma ilha dinâmica para o COSMIC desktop (Rust + libcosmic, layer-shell).
+Uma ilha dinâmica no topo da tela, para Windows 10/11 (64 bits) e para o
+COSMIC desktop (Pop!_OS). Feita em Rust com libcosmic.
 
-## Windows (protótipo)
+## Download (Windows)
 
-A versão Windows está em `apps/ilha-windows`, no mesmo workspace. O pacote
-`ilha` e sua instalação no Pop!_OS continuam na raiz. Alvo inicial: Windows 11 x64.
+1. Baixe o `IlhaSetup-<versão>.exe` da versão mais recente em
+   [Releases](https://github.com/RuanParreira/ilha/releases/latest).
+2. Abra o instalador. O instalador não é assinado; se o Windows mostrar
+   "O Windows protegeu o computador", clique em **Mais informações** e depois
+   em **Executar assim mesmo**.
+3. Escolha se a ilha inicia junto com o Windows e conclua. Ela aparece no
+   topo da tela; clique nela para abrir.
 
-Com Rust e as ferramentas C++ do Visual Studio Build Tools instalados:
+Para atualizar, rode o instalador da versão nova: agenda, tarefas e bandeja
+são mantidas. Para remover, use Configurações > Aplicativos > Aplicativos
+instalados > Ilha.
 
-```powershell
-cd C:\Projetos\ilha
-.\scripts\windows.ps1 install
-```
+No COSMIC, a ilha é compilada a partir do código: veja
+[COSMIC: instalar / atualizar](#cosmic-instalar--atualizar).
 
-O comando compila, instala ou atualiza em `%LOCALAPPDATA%\Programs\Ilha`,
-cria o atalho **Ilha** no menu Iniciar e abre o aplicativo sem console.
-No uso diário, abra pelo atalho; não precisa manter PowerShell ou Cargo
-rodando. Depois de alterar o código, repita `install`, como a reinstalação
-seguida de restart no Linux. A atualização reinicia a ilha e zera o timer
-em memória; uma falha de compilação preserva a instalação anterior.
+## Windows: o que a ilha faz
 
-Para iniciar automaticamente ao entrar na conta, instale com:
-
-```powershell
-.\scripts\windows.ps1 install -StartOnLogin
-```
-
-Essa opção cria um atalho na pasta Inicializar do usuário. Atualizações
-preservam a opção existente. Para desativar, remova o atalho Ilha dessa pasta.
-
-```powershell
-.\scripts\windows.ps1 start      # abrir a instalação existente
-.\scripts\windows.ps1 stop       # encerrar versões deste projeto/instalação
-.\scripts\windows.ps1 uninstall  # remover aplicativo e atalhos; manter dados
-```
-
-Instalador para distribuir (precisa do Inno Setup 6, `winget install JRSoftware.InnoSetup`):
-
-```powershell
-.\scripts\windows.ps1 release                  # versão atual
-.\scripts\windows.ps1 release -Version 0.2.0   # muda a versão e gera
-```
-
-Gera `target\installer\IlhaSetup-<versão>.exe`. Quem já tem a ilha roda o
-instalador novo para atualizar; os dados são mantidos.
-
-O executável já inclui o runtime do Visual C++. O instalador não é assinado:
-o Windows mostra "Fornecedor desconhecido" (Mais informações, Executar assim mesmo).
-
-Para desenvolvimento, `cargo run --release -p ilha-windows --locked` ainda
-funciona, mas não instala. Ctrl+C interrompe o comando no terminal; para
-encerrar o aplicativo gráfico, use Alt+F4 com a ilha aberta ou
-`.\scripts\windows.ps1 stop`. A ilha permite uma
-instância por usuário, inclusive entre a versão instalada e a do projeto.
-
-O protótipo mostra a ilha no topo da tela, com o contorno e as molas da versão
+A ilha fica no topo da tela, com o contorno e as molas da versão
 COSMIC. Clique para abrir; Esc ou a perda de foco recolhem a ilha. Alt+F4
 com ela aberta encerra. Não usa serviço de sistema Windows.
 A tela inicial usa a composição da versão COSMIC, com faixa de dias e timer.
@@ -120,6 +87,59 @@ Os botões podem ser percorridos por Tab; Esc recolhe a ilha.
 Use `--release` para avaliar a fluidez: o renderer em modo de desenvolvimento
 não representa o desempenho da versão distribuída.
 
+## Windows: desenvolvimento
+
+A versão Windows está em `apps/ilha-windows`, no mesmo workspace. O pacote
+`ilha` e sua instalação no Pop!_OS continuam na raiz. Alvo inicial: Windows 11 x64.
+
+Com Rust e as ferramentas C++ do Visual Studio Build Tools instalados:
+
+```powershell
+cd C:\Projetos\ilha
+.\scripts\windows.ps1 install
+```
+
+O comando compila, instala ou atualiza em `%LOCALAPPDATA%\Programs\Ilha`,
+cria o atalho **Ilha** no menu Iniciar e abre o aplicativo sem console.
+No uso diário, abra pelo atalho; não precisa manter PowerShell ou Cargo
+rodando. Depois de alterar o código, repita `install`, como a reinstalação
+seguida de restart no Linux. A atualização reinicia a ilha e zera o timer
+em memória; uma falha de compilação preserva a instalação anterior.
+
+Para iniciar automaticamente ao entrar na conta, instale com:
+
+```powershell
+.\scripts\windows.ps1 install -StartOnLogin
+```
+
+Essa opção cria um atalho na pasta Inicializar do usuário. Atualizações
+preservam a opção existente. Para desativar, remova o atalho Ilha dessa pasta.
+
+```powershell
+.\scripts\windows.ps1 start      # abrir a instalação existente
+.\scripts\windows.ps1 stop       # encerrar versões deste projeto/instalação
+.\scripts\windows.ps1 uninstall  # remover aplicativo e atalhos; manter dados
+```
+
+Instalador para distribuir (precisa do Inno Setup 6, `winget install JRSoftware.InnoSetup`):
+
+```powershell
+.\scripts\windows.ps1 release                  # versão atual
+.\scripts\windows.ps1 release -Version 0.2.0   # muda a versão e gera
+```
+
+Gera `target\installer\IlhaSetup-<versão>.exe`. Quem já tem a ilha roda o
+instalador novo para atualizar; os dados são mantidos.
+
+O executável já inclui o runtime do Visual C++. O instalador não é assinado:
+o Windows mostra "Fornecedor desconhecido" (Mais informações, Executar assim mesmo).
+
+Para desenvolvimento, `cargo run --release -p ilha-windows --locked` ainda
+funciona, mas não instala. Ctrl+C interrompe o comando no terminal; para
+encerrar o aplicativo gráfico, use Alt+F4 com a ilha aberta ou
+`.\scripts\windows.ps1 stop`. A ilha permite uma
+instância por usuário, inclusive entre a versão instalada e a do projeto.
+
 ```powershell
 cargo test -p ilha-windows --locked
 cargo clippy -p ilha-windows --all-targets --locked -- -D warnings
@@ -137,7 +157,7 @@ Compile cada aplicativo no seu sistema, selecionando seu pacote; não use
 `cargo build --workspace` para compilar simultaneamente os aplicativos Linux
 e Windows. Etapas e critérios: [plano Windows](docs/plano-windows.md).
 
-## Instalar / atualizar
+## COSMIC: instalar / atualizar
 
 ```sh
 cargo install --path . --locked

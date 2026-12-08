@@ -59,7 +59,7 @@ Dependências de sistema para compilar: `libxkbcommon-dev libexpat1-dev libfontc
   3. O usuário testa o instalador. Os comandos do Claude rodam numa sandbox: o registro que eles gravam (Aplicativos instalados, aviso de "já instalada") não vale no Windows real.
   4. Commit `chore(windows): versão X.Y.Z` e tag anotada `windows-vX.Y.Z`.
   5. Push só com autorização: `git push origin master windows windows-vX.Y.Z`.
-  6. Distribuir o instalador. Não há atualização automática, porque a ilha não acessa a rede. Quem já tem a ilha roda o instalador novo.
+  6. Com autorização, publicar o GitHub Release: `gh release create windows-vX.Y.Z target\installer\IlhaSetup-X.Y.Z.exe --title "Ilha para Windows X.Y.Z"`, com notas curtas sobre o que mudou. O link de Download do README (`releases/latest`) passa a apontar para ele. Não há atualização automática, porque a ilha não acessa a rede. Quem já tem a ilha roda o instalador novo.
 
 ## Docs
 
