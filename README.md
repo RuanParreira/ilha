@@ -36,6 +36,16 @@ preservam a opção existente. Para desativar, remova o atalho Ilha dessa pasta.
 .\scripts\windows.ps1 uninstall  # remover aplicativo e atalhos; manter dados
 ```
 
+Instalador para distribuir (precisa do Inno Setup 6, `winget install JRSoftware.InnoSetup`):
+
+```powershell
+cargo build --release -p ilha-windows --locked
+iscc apps\ilha-windows\installer.iss   # gera target\installer\IlhaSetup-<versão>.exe
+```
+
+O executável já inclui o runtime do Visual C++. O instalador não é assinado:
+o Windows mostra "Fornecedor desconhecido" (Mais informações, Executar assim mesmo).
+
 Para desenvolvimento, `cargo run --release -p ilha-windows --locked` ainda
 funciona, mas não instala. Ctrl+C interrompe o comando no terminal; para
 encerrar o aplicativo gráfico, use Alt+F4 com a ilha aberta ou

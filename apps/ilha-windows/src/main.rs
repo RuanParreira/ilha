@@ -54,6 +54,13 @@ mod wave;
 
 #[cfg(windows)]
 fn main() {
+    // Sem console no release: sem isso um pânico fecha a ilha sem aviso.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        static SHOWN: std::sync::Once = std::sync::Once::new();
+        SHOWN.call_once(|| native::show_error(&format!("Erro inesperado: {info}")));
+    }));
     if let Err(err) = run() {
         native::show_error(&err.to_string());
         std::process::exit(1);

@@ -1,0 +1,4 @@
+# Embute o runtime do Visual C++ no executável: a ilha abre em PCs sem o
+# "Visual C++ Redistributable" instalado.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
