@@ -552,6 +552,35 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
+        let scale = (bounds.width / COLS as f32).floor().max(1.0);
+        self.geometry(renderer, bounds, scale, COLS)
+    }
+}
+
+/// Colunas do corpo: à direita delas ficam o balão e os acessórios.
+#[allow(dead_code)] // só a ilha Windows usa
+pub const BODY_COLS: i32 = 12;
+
+impl Mascot {
+    /// Só o corpo, sem o balão de ação, na escala dada (inteira: fracionária
+    /// borra o pixel art), num espaço menor que o desenho inteiro.
+    #[allow(dead_code)] // só a ilha Windows usa
+    pub fn body(
+        &self,
+        renderer: &Renderer,
+        bounds: Rectangle,
+        scale: f32,
+    ) -> Vec<Geometry<Renderer>> {
+        self.geometry(renderer, bounds, scale, BODY_COLS)
+    }
+
+    fn geometry(
+        &self,
+        renderer: &Renderer,
+        bounds: Rectangle,
+        scale: f32,
+        max_cols: i32,
+    ) -> Vec<Geometry<Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
         // Centralizado, o pet pode cair em meio pixel: cada borda entre duas
         // cores vira duas meias coberturas sobre o fundo e escurece (uma
@@ -560,7 +589,6 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
             bounds.x.round() - bounds.x,
             bounds.y.round() - bounds.y,
         ));
-        let scale = (bounds.width / COLS as f32).floor().max(1.0);
         let index = (self.t / FRAME.as_secs_f32()) as u32;
         // Um caminho por cor: com o pet numa posição de meio pixel, um
         // retângulo por pixel deixava frestas (listras) entre as linhas.
@@ -570,6 +598,9 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
         let mut last: HashMap<(i32, i32), u32> = HashMap::new();
         let mut order: Vec<(i32, i32)> = Vec::new();
         for (x, y, rgb) in pixels(self.provider, self.pose, index, self.tired, self.night) {
+            if x >= max_cols {
+                continue;
+            }
             if last.insert((x, y), rgb).is_none() {
                 order.push((x, y));
             }

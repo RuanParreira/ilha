@@ -41,8 +41,28 @@ const SEEK_MATCH: Duration = Duration::from_millis(1500);
 /// Silhueta com opacidade: some esmaecendo em vez de virar uma linha.
 struct Island {
     shape: IslandShape,
+    /// Bolinha da segunda atividade (`x0`, lado).
+    bubble: Option<(f32, f32)>,
     alpha: f32,
 }
+
+/// Segunda atividade da ilha fechada, numa bolinha ao lado (como no HyperOS).
+/// A pílula fica com timer, depois agents, depois mídia (a música, longa,
+/// vai para a bolinha quando há outra atividade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bubble {
+    Media,
+    Agents,
+}
+
+pub(crate) const BUBBLE: f32 = 32.0;
+const BUBBLE_GAP: f32 = 8.0;
+/// Folga da região clicável da bolinha, para o antialias da borda.
+pub(crate) const BUBBLE_MARGIN: f32 = 2.0;
+const BUBBLE_SECS: f32 = 0.3;
+/// Com o cursor em cima, a bolinha cresce como a ilha no hover.
+const BUBBLE_GROW: f32 = 6.0;
+const BUBBLE_HOVER_SECS: f32 = 0.15;
 
 impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Island {
     type State = ();
@@ -59,10 +79,11 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
             return vec![];
         }
         let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
-        frame.fill(
-            &self.shape.path(bounds.width),
-            Color::from_rgba(0.0, 0.0, 0.0, self.alpha),
-        );
+        let color = Color::from_rgba(0.0, 0.0, 0.0, self.alpha);
+        frame.fill(&self.shape.path(bounds.width), color);
+        if let Some((x0, side)) = self.bubble {
+            frame.fill(&crate::native::bubble_path(x0, side, 0.0), color);
+        }
         vec![frame.into_geometry()]
     }
 }
@@ -401,6 +422,13 @@ pub(crate) struct Ilha {
     /// Progresso linear do conteúdo da ilha aberta (0 = sumiu, 1 = visível).
     /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
     reveal: f32,
+    /// Progresso linear da bolinha (0 = escondida, 1 = inteira) e o que ela
+    /// mostra; o tipo fica até ela terminar de sumir.
+    bubble: f32,
+    bubble_kind: Option<Bubble>,
+    /// Cursor sobre a bolinha (ela cresce, a pílula não) e o progresso disso.
+    on_bubble: bool,
+    bubble_hover: f32,
     last_frame: Option<Instant>,
     frame_period: f32,
     pub page: Page,
@@ -459,6 +487,8 @@ pub enum MixerTarget {
 pub(crate) enum Message {
     Ready(Result<NativeWindow, String>),
     Toggle,
+    /// Clique na bolinha: abre direto na página dela.
+    OpenAt(Page),
     Close,
     /// A janela perdeu o foco do teclado.
     Unfocused,
@@ -466,6 +496,8 @@ pub(crate) enum Message {
     Frame,
     Layout,
     Hover(bool),
+    /// Cursor sobre a janela: separa o hover da pílula do da bolinha.
+    Cursor(iced::Point),
     Focus(bool),
     Page(Page),
     CalendarMonth(i32),
@@ -562,6 +594,10 @@ impl Ilha {
                 warm_up: true,
                 leaving: None,
                 reveal: 0.0,
+                bubble: 0.0,
+                bubble_kind: None,
+                on_bubble: false,
+                bubble_hover: 0.0,
                 last_frame: None,
                 frame_period: 1.0 / 60.0,
                 page: Page::Home,
@@ -605,7 +641,10 @@ impl Ilha {
         ) {
             self.todo.confirm_clear = false;
         }
-        let task = if matches!(message, Message::Page(Page::Agents)) {
+        let task = if matches!(
+            message,
+            Message::Page(Page::Agents) | Message::OpenAt(Page::Agents)
+        ) {
             self.agents
                 .refresh_limits(Some(crate::agents_panel::LIMITS_PAGE))
         } else {
@@ -1105,6 +1144,12 @@ impl Ilha {
             }
             Message::Focus(_) => Ok(()),
             Message::Toggle => self.set_open(!self.open),
+            Message::OpenAt(page) => self.set_open(true).map(|()| {
+                if self.page != page {
+                    self.page = page;
+                    self.anim.set_target(self.target_size(), Motion::SNAPPY);
+                }
+            }),
             Message::Unfocused if self.keep_open => Ok(()),
             Message::Unfocused => return self.update(Message::Close),
             Message::OutsideClick if self.keep_open => return self.update(Message::Close),
@@ -1179,9 +1224,30 @@ impl Ilha {
                 self.agents.tick();
                 Ok(())
             }
+            Message::Cursor(at) => {
+                // Com a bolinha, a pílula não cresce para os lados (ver
+                // `target_size`): a bolinha não sai de baixo do cursor.
+                self.on_bubble = !self.open
+                    && self.bubble_rect().is_some_and(|(x0, side)| {
+                        // O mesmo raio da região da bolinha (`NativeWindow::layout`):
+                        // a janela só tem pílula e bolinha, então fora deste raio
+                        // o cursor está na pílula.
+                        let r = side / 2.0 + BUBBLE_MARGIN;
+                        let (dx, dy) = (at.x - (x0 + side / 2.0), at.y - BUBBLE.max(side) / 2.0);
+                        dx * dx + dy * dy <= r * r
+                    });
+                // Também decide o hover da entrada (ver `Hover`).
+                if !self.open {
+                    self.anim.set_target(self.target_size(), Motion::HOVER);
+                }
+                Ok(())
+            }
             Message::Hover(on) => {
                 // Encolhendo para esconder, o cursor pode cruzar a ilha.
                 self.hovered = on && !self.fullscreen;
+                if !on {
+                    self.on_bubble = false;
+                }
                 if !on && self.tray.auto_opened && !self.tray.hovered {
                     self.tray.close_pending = true;
                 }
@@ -1189,7 +1255,12 @@ impl Ilha {
                     if on && let Some(native) = &mut self.native {
                         native.remember_focus();
                     }
-                    self.anim.set_target(self.target_size(), Motion::HOVER);
+                    // Entrando com a bolinha na tela, quem decide é o `Cursor`
+                    // (na bolinha, a pílula não cresce); senão a pílula começava
+                    // a crescer antes de saber onde o cursor está.
+                    if !on || self.bubble_kind.is_none() {
+                        self.anim.set_target(self.target_size(), Motion::HOVER);
+                    }
                 }
                 Ok(())
             }
@@ -1246,6 +1317,8 @@ impl Ilha {
             // Abre no que a ilha fechada mostrava.
             self.page = if agent_notice || self.compact_agents() {
                 Page::Agents
+            } else if self.timer.is_some() {
+                Page::Timer
             } else if !self.tray.files.items.is_empty()
                 && self.timer.is_none()
                 && self.compact_media().is_none()
@@ -1274,16 +1347,29 @@ impl Ilha {
             return self.panel_size();
         }
         let (w, h) = self.closed_size();
-        if self.hovered {
-            (w + HOVER_GROW.0, h + HOVER_GROW.1)
+        // Na bolinha, só ela cresce. Com a bolinha na tela, a pílula cresce só
+        // para baixo: crescendo para os lados, empurraria a bolinha.
+        if self.hovered && !self.on_bubble {
+            let grow = if self.bubble_kind.is_some() {
+                0.0
+            } else {
+                HOVER_GROW.0
+            };
+            (w + grow, h + HOVER_GROW.1)
         } else {
             (w, h)
         }
     }
 
-    /// A ilha fechada mostra os agents (o timer e a mídia passam na frente).
+    /// A pílula mostra os agents (só o timer passa na frente; a mídia vai
+    /// para a bolinha).
     fn compact_agents(&self) -> bool {
-        self.timer.is_none() && self.compact_media().is_none() && self.agents.compact_active()
+        self.timer.is_none() && self.agents.compact_active()
+    }
+
+    /// A pílula mostra a mídia: sem timer nem agents.
+    fn pill_media(&self) -> bool {
+        self.timer.is_none() && !self.agents.compact_active() && self.compact_media().is_some()
     }
 
     /// Dados novos de um agente: mostra o aviso (se você não está olhando a
@@ -1417,7 +1503,46 @@ impl Ilha {
     }
 
     fn running(&self) -> bool {
-        self.anim.running() || self.reveal != if self.open { 1.0 } else { 0.0 }
+        self.anim.running()
+            || self.reveal != if self.open { 1.0 } else { 0.0 }
+            || self.bubble
+                != if self.bubble_wanted().is_some() {
+                    1.0
+                } else {
+                    0.0
+                }
+            || self.bubble_hover != if self.on_bubble { 1.0 } else { 0.0 }
+    }
+
+    /// O que vai na bolinha: a segunda atividade, quando há duas. Um aviso na
+    /// pílula esconde a bolinha até passar.
+    fn bubble_wanted(&self) -> Option<Bubble> {
+        if self.open || self.fullscreen || self.notice.is_some() {
+            return None;
+        }
+        let media = self.compact_media().is_some();
+        let agents = self.agents.compact_active();
+        // Pílula: timer, depois agents, depois mídia. Com três, a mídia some.
+        match (self.timer.is_some(), agents, media) {
+            (true, true, _) => Some(Bubble::Agents),
+            (true, false, true) | (false, true, true) => Some(Bubble::Media),
+            _ => None,
+        }
+    }
+
+    /// Posição (`x0`) e lado da bolinha agora, colada à direita da ilha.
+    fn bubble_rect(&self) -> Option<(f32, f32)> {
+        self.bubble_kind?;
+        let p = crate::anim::smoothstep(0.0, 1.0, self.bubble);
+        let grow = BUBBLE_GROW * crate::anim::smoothstep(0.0, 1.0, self.bubble_hover);
+        let side = ((BUBBLE + grow) * p).round();
+        if side < 1.0 {
+            return None;
+        }
+        let (width, _) = self.anim.size();
+        // Centro fixo: o círculo cresce no lugar.
+        let x0 = (SURFACE.width / 2.0 + width / 2.0 + BUBBLE_GAP + (BUBBLE - side) / 2.0).round();
+        Some((x0, side))
     }
 
     fn step(&mut self, now: Instant) {
@@ -1427,6 +1552,21 @@ impl Ilha {
             (self.reveal + dt / REVEAL_IN_SECS).min(1.0)
         } else {
             (self.reveal - dt / REVEAL_OUT_SECS).max(0.0)
+        };
+        let wanted = self.bubble_wanted();
+        if wanted.is_some() {
+            self.bubble_kind = wanted;
+            self.bubble = (self.bubble + dt / BUBBLE_SECS).min(1.0);
+        } else {
+            self.bubble = (self.bubble - dt / BUBBLE_SECS).max(0.0);
+            if self.bubble == 0.0 {
+                self.bubble_kind = None;
+            }
+        }
+        self.bubble_hover = if self.on_bubble {
+            (self.bubble_hover + dt / BUBBLE_HOVER_SECS).min(1.0)
+        } else {
+            (self.bubble_hover - dt / BUBBLE_HOVER_SECS).max(0.0)
         };
         self.last_frame = self.running().then_some(now);
     }
@@ -1445,9 +1585,10 @@ impl Ilha {
 
     fn layout(&mut self) -> Result<(), String> {
         let shape = self.shape();
+        let bubble = self.bubble_rect();
         let hide = self.fullscreen && shape.height < 1.0;
         if let Some(native) = &mut self.native {
-            native.layout(shape, hide)?;
+            native.layout(shape, bubble, hide)?;
         }
         Ok(())
     }
@@ -1473,6 +1614,7 @@ impl Ilha {
             ) => Some(Message::Layout),
             Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
             Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
+            Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Cursor(position)),
             _ => None,
         });
         let mut subscriptions = vec![
@@ -1489,7 +1631,7 @@ impl Ilha {
             !self.fullscreen
                 && (matches!(self.notice, Some(Notice::Agent(_)))
                     || (self.notice.is_none()
-                        && self.compact_agents()
+                        && (self.compact_agents() || self.bubble_kind == Some(Bubble::Agents))
                         && self.agents.compact_animating()))
         };
         if agents_shown {
@@ -1519,7 +1661,8 @@ impl Ilha {
             subscriptions
                 .push(iced::time::every(Duration::from_millis(100)).map(|_| Message::MediaTick));
         } else if !self.fullscreen && self.player().is_some_and(|player| player.playing) {
-            let interval = if !self.open && self.timer.is_none() {
+            // Rápido só com a onda à vista (mídia na pílula).
+            let interval = if !self.open && self.pill_media() {
                 Duration::from_millis(33)
             } else {
                 Duration::from_secs(1)
@@ -1548,6 +1691,7 @@ impl Ilha {
         let (width, height) = self.anim.size();
         let background = iced::widget::canvas(Island {
             shape: self.shape(),
+            bubble: self.bubble_rect(),
             alpha: crate::anim::smoothstep(0.0, FADE_HEIGHT, height),
         })
         .width(Length::Fill)
@@ -1625,11 +1769,7 @@ impl Ilha {
                 .into(),
             );
         }
-        if reveal < 1.0
-            && self.timer.is_none()
-            && self.notice.is_none()
-            && self.compact_media().is_some()
-        {
+        if reveal < 1.0 && self.notice.is_none() && self.pill_media() {
             layers.push(
                 container(crate::view::compact_player(
                     self,
@@ -1644,12 +1784,7 @@ impl Ilha {
                 .into(),
             );
         }
-        if reveal < 1.0
-            && self.timer.is_none()
-            && self.notice.is_none()
-            && self.compact_media().is_none()
-            && self.agents.compact_active()
-        {
+        if reveal < 1.0 && self.notice.is_none() && self.compact_agents() {
             layers.push(
                 container(crate::agents_panel::compact(
                     &self.agents,
@@ -1677,6 +1812,30 @@ impl Ilha {
                 .width(Length::Fill)
                 .height(CLOSED.1)
                 .align_x(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if let (Some(kind), Some((x0, side))) = (self.bubble_kind, self.bubble_rect()) {
+            // Conteúdo só com a bolinha quase inteira, como na pílula.
+            let alpha = crate::anim::smoothstep(0.6, 1.0, self.bubble);
+            let (content, page) = match kind {
+                Bubble::Media => (crate::view::bubble_media(self, alpha), Page::Home),
+                Bubble::Agents => (
+                    crate::agents_panel::bubble(&self.agents, alpha),
+                    Page::Agents,
+                ),
+            };
+            layers.push(
+                container(
+                    mouse_area(container(content).center(side))
+                        .on_press(Message::OpenAt(page))
+                        .interaction(mouse::Interaction::Pointer),
+                )
+                .padding(
+                    iced::Padding::ZERO
+                        .left(x0)
+                        .top(((BUBBLE.max(side) - side) / 2.0).round()),
+                )
                 .into(),
             );
         }

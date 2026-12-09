@@ -88,9 +88,13 @@ fn control(
 }
 
 fn divider(alpha: f32) -> Element<'static, Message> {
+    divider_h(96.0, alpha)
+}
+
+fn divider_h(height: f32, alpha: f32) -> Element<'static, Message> {
     container(widget::Space::new())
         .width(1)
-        .height(96)
+        .height(height)
         .class(cosmic::theme::Container::custom(move |_| {
             container::Style {
                 background: Some(white(0.1 * alpha).into()),
@@ -190,71 +194,86 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     } else {
         done as f32 / total as f32
     };
-    let summary = column::with_children(vec![
-        row::with_children(vec![
+    // Anel do mesmo tamanho do Timer, com as pendentes no meio.
+    let ring = cosmic::iced::widget::stack(vec![
+        cosmic::iced::widget::canvas(timer::Ring {
+            fraction: progress,
+            color: Color { a: alpha, ..BLUE },
+            track: white(0.1 * alpha),
+            width: 5.0,
+        })
+        .width(112)
+        .height(112)
+        .into(),
+        container(if pending == 0 {
+            // Nada pendente: um ✓, apagado com a lista vazia.
+            Element::from(
+                icon::from_svg_bytes(include_bytes!(
+                    "../../../data/icons/ilha-check-symbolic.svg"
+                ))
+                .icon()
+                .size(32)
+                .opacity(if total == 0 { 0.3 * alpha } else { alpha }),
+            )
+        } else {
             text::title1(pending.to_string())
                 .size(34)
                 .font(cosmic::font::bold())
                 .class(cosmic::theme::Text::Color(white(alpha)))
-                .into(),
-            label(
-                if pending == 1 {
-                    "pendente"
-                } else {
-                    "pendentes"
-                },
-                12,
-                white(0.55 * alpha),
-            ),
-        ])
-        .spacing(8)
-        .align_y(Alignment::Center)
+                .into()
+        })
+        .center(112)
         .into(),
-        cosmic::iced::widget::progress_bar(0.0..=1.0, progress)
-            .girth(4)
-            .length(Length::Fill)
-            .class(cosmic::theme::ProgressBar::custom(move |_| {
-                cosmic::iced::widget::progress_bar::Style {
-                    background: white(0.1 * alpha).into(),
-                    bar: Color { a: alpha, ..BLUE }.into(),
-                    border: Border {
-                        radius: 2.0.into(),
-                        ..Default::default()
-                    },
-                }
-            }))
-            .into(),
+    ]);
+    let mut info = vec![
+        label(
+            match pending {
+                0 => "Tarefas",
+                1 => "Pendente",
+                _ => "Pendentes",
+            },
+            15,
+            white(alpha),
+        ),
         label(
             match (total, done) {
                 (0, _) => "Lista vazia".to_owned(),
                 (t, d) if d == t => "Tudo feito".to_owned(),
                 (t, d) => format!("{d} de {t} feitas"),
             },
-            11,
-            white(0.45 * alpha),
+            12,
+            white(0.55 * alpha),
         ),
-        // Ações da lista ficam sob o contador, longe das abas.
-        row::with_children(
-            [
-                (done > 0)
-                    .then(|| chip_action("Limpar feitas", Message::TodoClearDone, false, alpha)),
-                (total > 0).then(|| {
-                    if todo.confirm_clear {
-                        chip_action("Confirmar?", Message::TodoClearAll, true, alpha)
-                    } else {
-                        chip_action("Limpar tudo", Message::TodoClearAll, false, alpha)
-                    }
-                }),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>(),
-        )
-        .spacing(6)
-        .into(),
+    ];
+    // Ações da lista ficam sob o contador, longe das abas.
+    let actions: Vec<Element<'_, Message>> = [
+        (done > 0).then(|| chip_action("Limpar feitas", Message::TodoClearDone, false, alpha)),
+        (total > 0).then(|| {
+            if todo.confirm_clear {
+                chip_action("Confirmar?", Message::TodoClearAll, true, alpha)
+            } else {
+                chip_action("Limpar tudo", Message::TodoClearAll, false, alpha)
+            }
+        }),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !actions.is_empty() {
+        info.push(widget::Space::new().height(6).into());
+        info.push(row::with_children(actions).spacing(6).into());
+    }
+    let summary = row::with_children(vec![
+        ring.into(),
+        column::with_children(info)
+            .width(Length::Fill)
+            .spacing(4)
+            .into(),
     ])
-    .spacing(10)
-    .width(160);
+    .spacing(14)
+    // Largura para os dois botões de limpar caberem lado a lado.
+    .width(320)
+    .align_y(Alignment::Center);
     let input = pill(
         row::with_children(vec![
             field(
@@ -327,7 +346,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     container(
         row::with_children(vec![
             summary.into(),
-            divider(alpha),
+            divider_h(128.0, alpha),
             column::with_children(right)
                 .spacing(10)
                 .width(Length::Fill)
@@ -335,7 +354,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .into(),
         ])
         .spacing(24)
-        .align_y(Alignment::Start),
+        .align_y(Alignment::Center),
     )
     .height(Length::Fill)
     .into()
@@ -1005,17 +1024,20 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
 }
 
 fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static, Message> {
+    // Proporcional ao do player (22 em 112); nas capas pequenas da ilha fechada
+    // esse raio quase some, então elas ficam mais redondas.
+    let radius = if size < 40.0 {
+        size * 0.3
+    } else {
+        size * 22.0 / 112.0
+    };
     let content = if let Some(art) = player.and_then(|player| player.art.as_ref()) {
         let framed_logo = art.is_app_icon && size >= 40.0;
         let image_size = if framed_logo { size * 0.46 } else { size };
         let image = cosmic::iced::widget::image(art.handle.clone())
             .width(image_size)
             .height(image_size)
-            .border_radius(if framed_logo {
-                0.0
-            } else {
-                size * 22.0 / 112.0
-            })
+            .border_radius(if framed_logo { 0.0 } else { radius })
             .opacity(alpha);
         image.into()
     } else {
@@ -1034,7 +1056,7 @@ fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static
             container::Style {
                 background: Some(white(0.04 * alpha).into()),
                 border: Border {
-                    radius: (size * 22.0 / 112.0).into(),
+                    radius: radius.into(),
                     width: if size >= 40.0 { 1.0 } else { 0.0 },
                     color: white(0.07 * alpha),
                 },
@@ -1328,6 +1350,13 @@ fn media_progress(fraction: f32, alpha: f32) -> Element<'static, Message> {
     .height(12)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// Capa na bolinha ao lado da ilha fechada (a pílula está com o timer).
+/// Lado múltiplo de 4: o iced reduz a imagem para o múltiplo de 4 acima e
+/// trunca a posição nessa escala; com 18 px a capa subia ~0,7 px.
+pub fn bubble_media(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
+    art(ilha.compact_media(), 16.0, alpha)
 }
 
 pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {

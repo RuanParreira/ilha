@@ -14,8 +14,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, CreatePolygonRgn, DeleteObject, GetMonitorInfoW, GetStockObject, HRGN,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, SetWindowRgn, WINDING,
+    BLACK_BRUSH, CombineRgn, CreatePolygonRgn, DeleteObject, GetMonitorInfoW, GetStockObject, HRGN,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn, WINDING,
 };
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -37,6 +37,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::SURFACE;
 use crate::shape::IslandShape;
+
+/// Contorno já aplicado: ilha (largura, altura), DPI e bolinha (x0, lado), em bits.
+type RegionKey = (u32, u32, u32, Option<(u32, u32)>);
 
 pub fn animations_enabled() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -87,7 +90,7 @@ pub struct NativeWindow {
     // O runtime mantém a janela viva; isize permite transportar o handle no Task.
     hwnd: isize,
     previous: isize,
-    last_region: Option<(u32, u32, u32)>,
+    last_region: Option<RegionKey>,
     /// Invisível: ainda não mostrada ou com altura zero (ver `layout`).
     hidden: bool,
 }
@@ -319,7 +322,13 @@ impl NativeWindow {
     /// topmost vazia sobre o app. Decidido pelo app, não pela altura: voltando,
     /// os primeiros quadros também têm altura < 1 e, escondida de novo, a
     /// janela não recebia mais quadros e travava invisível.
-    pub fn layout(&mut self, shape: IslandShape, hide: bool) -> Result<(), String> {
+    /// `bubble`: bolinha ao lado da ilha fechada (`x0`, lado), também clicável.
+    pub fn layout(
+        &mut self,
+        shape: IslandShape,
+        bubble: Option<(f32, f32)>,
+        hide: bool,
+    ) -> Result<(), String> {
         let hwnd = self.hwnd as HWND;
         // SAFETY: janela viva; região transferida somente após sucesso.
         unsafe {
@@ -337,7 +346,12 @@ impl NativeWindow {
             if dpi == 0 {
                 return Err(error("GetDpiForWindow"));
             }
-            let key = (shape.width.to_bits(), shape.height.to_bits(), dpi);
+            let key = (
+                shape.width.to_bits(),
+                shape.height.to_bits(),
+                dpi,
+                bubble.map(|(x0, side)| (x0.to_bits(), side.to_bits())),
+            );
             if self.last_region == Some(key) {
                 return Ok(());
             }
@@ -346,11 +360,24 @@ impl NativeWindow {
                 width: shape.width + 4.0,
                 height: shape.height + 2.0,
             };
-            let region = region(grown, dpi as f32 / 96.0)?;
+            let scale = dpi as f32 / 96.0;
+            let island = region(grown.path(SURFACE.width), scale)?;
+            if let Some((x0, side)) = bubble {
+                let extra = region(bubble_path(x0, side, crate::app::BUBBLE_MARGIN), scale);
+                let combined = extra.map(|extra| {
+                    let ok = CombineRgn(island, island, extra, RGN_OR) != 0;
+                    DeleteObject(extra);
+                    ok
+                });
+                if combined != Ok(true) {
+                    DeleteObject(island);
+                    return Err(error("CombineRgn"));
+                }
+            }
             // O renderer apresenta o quadro; não forçar um segundo repaint
             // nativo com erase entre a mudança do contorno e o desenho.
-            if SetWindowRgn(hwnd, region, 0) == 0 {
-                DeleteObject(region);
+            if SetWindowRgn(hwnd, island, 0) == 0 {
+                DeleteObject(island);
                 return Err(error("SetWindowRgn"));
             }
             // SetWindowRgn transfere a propriedade da região ao Windows.
@@ -855,8 +882,18 @@ unsafe extern "system" fn no_frame(
     }
 }
 
-fn region(shape: IslandShape, scale: f32) -> Result<HRGN, String> {
-    let path = shape.path(SURFACE.width);
+/// Bolinha redonda e solta, começando em `x0`, no meio da altura da ilha
+/// fechada: cresce a partir do centro. `margin` aumenta só o raio (a região
+/// clicável tem folga para o antialias), com o mesmo centro do desenho.
+pub fn bubble_path(x0: f32, side: f32, margin: f32) -> cosmic::iced::widget::canvas::Path {
+    cosmic::iced::widget::canvas::Path::circle(
+        // Crescendo no hover, desce para não passar da borda de cima.
+        cosmic::iced::Point::new(x0 + side / 2.0, crate::app::BUBBLE.max(side) / 2.0),
+        side / 2.0 + margin,
+    )
+}
+
+fn region(path: cosmic::iced::widget::canvas::Path, scale: f32) -> Result<HRGN, String> {
     let points: Vec<POINT> = path
         .raw()
         .iter()
@@ -973,7 +1010,9 @@ mod tests {
             );
         }
         for (width, height) in [(160.0, 32.0), (160.0, 32.0), (672.0, 176.0), (672.0, 176.0)] {
-            native.layout(IslandShape { width, height }, false).unwrap();
+            native
+                .layout(IslandShape { width, height }, None, false)
+                .unwrap();
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         }
     }
@@ -982,7 +1021,8 @@ mod tests {
     fn input_region_excludes_surface_and_rounded_corners_at_each_scale() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (width, height) in [(160.0, 32.0), (672.0, 176.0)] {
-                let region = region(IslandShape { width, height }, scale).unwrap();
+                let region =
+                    region(IslandShape { width, height }.path(SURFACE.width), scale).unwrap();
                 let inside = |x: f32, y: f32| unsafe {
                     PtInRegion(
                         region,

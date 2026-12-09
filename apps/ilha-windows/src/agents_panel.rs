@@ -37,6 +37,12 @@ const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 /// Mascote da ilha fechada (40×26 px).
 const MASCOT_SMALL: f32 = 2.0;
+/// Pet da bolinha: só o corpo (colunas 0..12 do desenho; o balão de ação
+/// fica de fora). Escala inteira: fracionária borra ou deforma o pixel art.
+const BUBBLE_SCALE: f32 = MASCOT_SMALL;
+/// Caixa centrada no corpo: ele ocupa as colunas 1..=11 e as linhas 2..=10,
+/// então 13 células deixam uma de folga de cada lado (centro na 6,5).
+const BUBBLE_BODY: f32 = (mascot::BODY_COLS + 1) as f32 * BUBBLE_SCALE;
 /// Chaves do mascote único em `pose_changes` (as sessões usam `pets::key`).
 const PAGE_KEY: &str = "";
 const COMPACT_KEY: &str = "*";
@@ -338,11 +344,25 @@ impl State {
         pose: Pose,
         scale: f32,
         alpha: f32,
-        (provider, body): (Provider, Color),
+        body: (Provider, Color),
         ended: Option<SystemTime>,
         key: &str,
     ) -> Element<'static, Message> {
         let (w, h) = mascot::size(scale);
+        canvas(self.mascot_program(pose, alpha, body, ended, key))
+            .width(Length::Fixed(w))
+            .height(Length::Fixed(h))
+            .into()
+    }
+
+    fn mascot_program(
+        &self,
+        pose: Pose,
+        alpha: f32,
+        (provider, body): (Provider, Color),
+        ended: Option<SystemTime>,
+        key: &str,
+    ) -> Mascot {
         let t = match (self.petted, ended) {
             // O carinho conta do clique: o coração sempre sobe do começo.
             (Some(at), _) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
@@ -356,7 +376,7 @@ impl State {
                 .map_or(0.0, |(_, at)| at.elapsed().as_secs_f32()),
             _ => self.mascot_t,
         };
-        canvas(Mascot {
+        Mascot {
             provider,
             pose,
             t,
@@ -364,10 +384,7 @@ impl State {
             alpha,
             tired: self.limits(provider).is_some_and(Limits::nearly_out),
             night: pets::is_night(Local::now()),
-        })
-        .width(Length::Fixed(w))
-        .height(Length::Fixed(h))
-        .into()
+        }
     }
 }
 
@@ -835,19 +852,50 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
             .height(Length::Fixed(h))
             .into(),
         );
-    } else if let Some(since) = turns.iter().filter_map(|s| s.since).min() {
-        let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
-        let label = match turns.iter().map(|s| s.turn_output).sum::<u64>() {
-            0 => elapsed,
-            output => format!("{elapsed} · ↓ {}", claude::fmt_tokens(output)),
-        };
+    } else if let Some(turn) = turns
+        .iter()
+        .filter(|s| s.since.is_some())
+        .min_by_key(|s| s.since)
+    {
+        // Uma só trabalhando: de qual projeto e há quanto tempo (os tokens
+        // ficam na aba Agents).
+        let elapsed = claude::fmt_elapsed(
+            turn.since
+                .and_then(|since| since.elapsed().ok())
+                .unwrap_or_default(),
+        );
         let color = if stats.waiting {
             WAITING_AMBER
         } else {
             mascot::body_color(stats.provider)
         };
         items.push(
-            text::caption(label)
+            container(
+                text::caption(turn.project.clone())
+                    .size(12)
+                    .ellipsize(ONE_LINE)
+                    .class(cosmic::theme::Text::Color(Color {
+                        a: 0.55 * alpha,
+                        ..Color::WHITE
+                    })),
+            )
+            .max_width(120)
+            .into(),
+        );
+        items.push(
+            container(
+                text::caption("·")
+                    .size(12)
+                    .class(cosmic::theme::Text::Color(Color {
+                        a: 0.5 * alpha,
+                        ..Color::WHITE
+                    })),
+            )
+            .padding([0, 4])
+            .into(),
+        );
+        items.push(
+            text::caption(elapsed)
                 .size(12)
                 .font(cosmic::font::mono())
                 .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
@@ -860,6 +908,53 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
         .padding([0, 16])
         .align_y(Alignment::Center)
         .into()
+}
+
+/// Mascote da bolinha ao lado da ilha fechada (a pílula está com o timer ou a
+/// mídia). Uma pose só: o detalhe de cada sessão fica na aba.
+pub fn bubble(state: &State, alpha: f32) -> Element<'_, Message> {
+    let Some(stats) = state.combined.as_ref() else {
+        return widget::Space::new().into();
+    };
+    let pose = state
+        .compact_pose()
+        .or_else(|| state.slimes_of(stats).first().map(|s| s.pose));
+    let Some(pose) = pose else {
+        return widget::Space::new().into();
+    };
+    let program = state.mascot_program(
+        pose,
+        alpha,
+        (stats.provider, mascot::body_color(stats.provider)),
+        stats.leaving,
+        COMPACT_KEY,
+    );
+    container(
+        canvas(BodyOnly(program))
+            .width(BUBBLE_BODY)
+            .height(BUBBLE_BODY),
+    )
+    .clip(true)
+    .into()
+}
+
+/// Pet na escala do compacto num espaço do tamanho do corpo: desenha só o
+/// corpo, sem o balão de ação.
+struct BodyOnly(Mascot);
+
+impl canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for BodyOnly {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: cosmic::iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry<cosmic::Renderer>> {
+        self.0.body(renderer, bounds, BUBBLE_SCALE)
+    }
 }
 
 /// Aviso na ilha fechada quando uma sessão termina ou pede aprovação.
