@@ -191,6 +191,15 @@ mod tests {
     }
 
     #[test]
+    fn opening_with_media_in_the_pill_shows_the_music_page() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Media);
+    }
+
+    #[test]
     fn manual_player_choice_applies_only_while_open() {
         use crate::media::tests::{player, update};
         let (mut ilha, _) = Ilha::new();
@@ -468,6 +477,7 @@ pub(crate) struct Ilha {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
+    Media,
     Calendar,
     Timer,
     Todo,
@@ -870,7 +880,7 @@ impl Ilha {
                 if page == Page::Tray {
                     self.tray.prune();
                 }
-                if page == Page::Mixer {
+                if matches!(page, Page::Mixer | Page::Media) {
                     self.mixer = Some(crate::audio::snapshot());
                 }
                 self.tray.auto_opened = false;
@@ -1147,6 +1157,9 @@ impl Ilha {
             Message::OpenAt(page) => self.set_open(true).map(|()| {
                 if self.page != page {
                     self.page = page;
+                    if page == Page::Media {
+                        self.mixer = Some(crate::audio::snapshot());
+                    }
                     self.anim.set_target(self.target_size(), Motion::SNAPPY);
                 }
             }),
@@ -1319,6 +1332,8 @@ impl Ilha {
                 Page::Agents
             } else if self.timer.is_some() {
                 Page::Timer
+            } else if self.pill_media() {
+                Page::Media
             } else if !self.tray.files.items.is_empty()
                 && self.timer.is_none()
                 && self.compact_media().is_none()
@@ -1330,6 +1345,10 @@ impl Ilha {
             if agenda_notice {
                 self.page = Page::Calendar;
                 self.calendar.today(Local::now().date_naive());
+            }
+            // O volume do app na aba Música vem do mixer.
+            if self.page == Page::Media {
+                self.mixer = Some(crate::audio::snapshot());
             }
         }
         // Fechou: avisos que chegaram com ela aberta aparecem agora.
@@ -1645,7 +1664,7 @@ impl Ilha {
             subscriptions.push(iced::time::every(WARM_UP).map(|_| Message::WarmedUp));
         }
         // O Windows não avisa a ilha sem callbacks COM: relê só com a aba à vista.
-        if self.open && self.page == Page::Mixer {
+        if self.open && matches!(self.page, Page::Mixer | Page::Media) {
             subscriptions
                 .push(iced::time::every(Duration::from_secs(1)).map(|_| Message::MixerTick));
         }
@@ -1819,7 +1838,7 @@ impl Ilha {
             // Conteúdo só com a bolinha quase inteira, como na pílula.
             let alpha = crate::anim::smoothstep(0.6, 1.0, self.bubble);
             let (content, page) = match kind {
-                Bubble::Media => (crate::view::bubble_media(self, alpha), Page::Home),
+                Bubble::Media => (crate::view::bubble_media(self, alpha), Page::Media),
                 Bubble::Agents => (
                     crate::agents_panel::bubble(&self.agents, alpha),
                     Page::Agents,

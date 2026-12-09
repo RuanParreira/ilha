@@ -14,10 +14,10 @@ use crate::app::Message;
 const DELAY: Duration = Duration::from_millis(700);
 const SPEED: f32 = 28.0;
 
-pub fn title(value: &str, alpha: f32) -> Element<'_, Message> {
+pub fn title(value: &str, size: u16, alpha: f32) -> Element<'_, Message> {
     let heading = || {
         text::heading(value)
-            .size(14)
+            .size(size)
             .class(cosmic::theme::Text::Color(Color::from_rgba(
                 1.0, 1.0, 1.0, alpha,
             )))

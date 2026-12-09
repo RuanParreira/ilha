@@ -110,7 +110,7 @@ pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         control(
             "Início",
             Message::Page(Page::Home),
-            matches!(ilha.page, Page::Home | Page::Calendar),
+            matches!(ilha.page, Page::Home | Page::Calendar | Page::Media),
             alpha,
         ),
         control(
@@ -165,6 +165,7 @@ pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
 pub fn page(ilha: &Ilha, page: Page, alpha: f32) -> Element<'_, Message> {
     let body = match page {
         Page::Home => home(ilha, alpha),
+        Page::Media => media_page(ilha, alpha),
         Page::Calendar => crate::calendar_panel::view(ilha, alpha),
         Page::Timer => timer_page(ilha, alpha),
         Page::Todo => todo_page(ilha, alpha),
@@ -1101,6 +1102,7 @@ fn transport(
     action: media::Action,
     enabled: bool,
     playing: bool,
+    big: bool,
     alpha: f32,
 ) -> Element<'static, Message> {
     let (svg, title): (&'static [u8], _) = match action {
@@ -1122,18 +1124,25 @@ fn transport(
         ),
     };
     let primary = matches!(action, media::Action::PlayPause);
+    // Grande na aba Música; o círculo do play envolve o ícone e o padding.
+    let (size, padding) = match (big, primary) {
+        (false, true) => (18, 6),
+        (false, false) => (16, 4),
+        (true, true) => (24, 10),
+        (true, false) => (20, 6),
+    };
     let primary_style = move |opacity: f32| button::Style {
         background: Some(white(opacity * alpha).into()),
-        border_radius: 16.0.into(),
+        border_radius: f32::from(size / 2 + padding).into(),
         ..Default::default()
     };
     let button = button::custom(
         icon::from_svg_bytes(svg)
             .icon()
-            .size(if primary { 18 } else { 16 })
+            .size(size)
             .opacity(if enabled { alpha } else { 0.2 * alpha }),
     )
-    .padding(if primary { 6 } else { 4 })
+    .padding(padding)
     .on_press_maybe(enabled.then_some(Message::MediaCommand(action)))
     .class(if primary && enabled {
         cosmic::theme::Button::Custom {
@@ -1152,137 +1161,77 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let player = ilha.player();
     let mut details: Vec<Element<'_, Message>> = Vec::new();
     if let Some(player) = player {
-        details.push(crate::marquee::title(player.display_title(), alpha));
-        if let Some(value) = [&player.track.artist, &player.track.album]
-            .into_iter()
-            .find(|value| !value.is_empty())
-        {
-            details.push(
-                text::caption(value)
-                    .size(11)
-                    .class(cosmic::theme::Text::Color(white(0.55 * alpha)))
-                    .ellipsize(ONE_LINE)
-                    .into(),
-            );
-        }
-        let transport_controls = row::with_children(vec![
-            transport(media::Action::Previous, player.previous, false, alpha),
-            transport(
-                media::Action::PlayPause,
-                player.toggle,
-                player.playing,
-                alpha,
-            ),
-            transport(media::Action::Next, player.next, false, alpha),
-        ])
-        .spacing(3)
-        .align_y(Alignment::Center)
-        .width(Length::Shrink);
-        let mut controls: Vec<Element<'_, Message>> = vec![transport_controls.into()];
-        if ilha.media.as_ref().is_some_and(|update| {
-            update
-                .players
-                .iter()
-                .any(|other| other.id != player.id || other.track != player.track)
-        }) {
-            let selector = button::custom(
+        details.push(crate::marquee::title(player.display_title(), 14, alpha));
+        // Artista na linha do título; a troca de player, só o ícone, ao lado.
+        let mut subtitle: Vec<Element<'_, Message>> = vec![
+            text::caption(
+                [&player.track.artist, &player.track.album]
+                    .into_iter()
+                    .find(|value| !value.is_empty())
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+            .size(11)
+            .class(cosmic::theme::Text::Color(white(0.55 * alpha)))
+            .ellipsize(ONE_LINE)
+            .width(Length::Fill)
+            .into(),
+        ];
+        subtitle.extend(player_selector(ilha, player, true, alpha));
+        details.push(
+            row::with_children(subtitle)
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .into(),
+        );
+        // Como na aba Música: controles no meio, tempos sob as pontas da barra.
+        details.push(
+            container(
                 row::with_children(vec![
-                    icon::from_svg_bytes(include_bytes!(
-                        "../../../data/icons/ilha-media-switch-symbolic.svg"
-                    ))
-                    .icon()
-                    .size(10)
-                    .opacity(0.6 * alpha)
-                    .into(),
-                    text::caption(&player.app_name)
-                        .size(11)
-                        .class(cosmic::theme::Text::Color(white(0.6 * alpha)))
-                        .ellipsize(ONE_LINE)
-                        .width(Length::Fill)
-                        .into(),
+                    transport(
+                        media::Action::Previous,
+                        player.previous,
+                        false,
+                        false,
+                        alpha,
+                    ),
+                    transport(
+                        media::Action::PlayPause,
+                        player.toggle,
+                        player.playing,
+                        false,
+                        alpha,
+                    ),
+                    transport(media::Action::Next, player.next, false, false, alpha),
                 ])
-                .spacing(5)
+                .spacing(14)
                 .align_y(Alignment::Center),
             )
-            .padding([2, 0])
-            .height(20)
             .width(Length::Fill)
-            .on_press(Message::NextPlayer)
-            .class(cosmic::theme::Button::Transparent);
-            controls.push(hint(selector, "Trocar player", alpha));
-        }
-        details.push(
-            row::with_children(controls)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .width(Length::Fill)
-                .into(),
+            .align_x(Alignment::Center)
+            .into(),
         );
         if let Some(length) = player.length.filter(|length| !length.is_zero()) {
             let position = ilha
                 .seek_position(player)
-                .unwrap_or_else(|| player.position());
-            let dragging = ilha
-                .seek_drag
-                .as_ref()
-                .filter(|(id, track, _)| *id == player.id && *track == player.track);
-            let fraction = dragging
-                .map_or(
-                    position.as_secs_f32() / length.as_secs_f32(),
-                    |(_, _, value)| *value,
+                .unwrap_or_else(|| player.position())
+                .min(length);
+            let time = |value: Duration| {
+                label(
+                    timer::fmt(Duration::from_secs(value.as_secs())),
+                    10,
+                    white(0.5 * alpha),
                 )
-                .clamp(0.0, 1.0);
-            let progress: Element<'_, Message> = if player.seek {
-                let style = move |_: &cosmic::Theme| cosmic::iced::widget::slider::Style {
-                    rail: cosmic::iced::widget::slider::Rail {
-                        backgrounds: (white(alpha).into(), white(0.2 * alpha).into()),
-                        width: 3.0,
-                        border: Border {
-                            radius: 1.5.into(),
-                            ..Default::default()
-                        },
-                    },
-                    handle: cosmic::iced::widget::slider::Handle {
-                        shape: cosmic::iced::widget::slider::HandleShape::Circle { radius: 0.0 },
-                        background: white(alpha).into(),
-                        border_width: 0.0,
-                        border_color: Color::TRANSPARENT,
-                    },
-                    breakpoint: cosmic::iced::widget::slider::Breakpoint {
-                        color: Color::TRANSPARENT,
-                    },
-                };
-                widget::slider(0.0..=1.0f32, fraction, Message::Seek)
-                    // Fino o bastante para o seek cair no segundo que a dica mostra.
-                    .step(0.0001_f32)
-                    .handle_width(0.0)
-                    .height(12.0)
-                    .on_release(Message::SeekReleased)
-                    .width(Length::Fill)
-                    .class(cosmic::theme::iced::Slider::Custom {
-                        active: Rc::new(style),
-                        hovered: Rc::new(style),
-                        dragging: Rc::new(style),
-                    })
-                    .into()
-            } else {
-                media_progress(fraction, alpha)
             };
-            // Arrastando: o ponto escolhido; com seek: o tempo sob o cursor; senão: o atual.
-            let dragged = dragging.map(|_| fraction);
-            let seek = player.seek;
-            let tip = move |hover: f32| -> Element<'_, Message> {
-                let shown = match dragged {
-                    Some(fraction) => length.mul_f64(f64::from(fraction)),
-                    None if seek => length.mul_f64(f64::from(hover)),
-                    None => position,
-                };
-                container(label(media_time(shown, length), 11, white(0.9 * alpha)))
-                    .padding([2, 6])
-                    .class(cosmic::theme::Container::custom(move |_| hint_style(alpha)))
-                    .into()
-            };
-            details.push(crate::time_hint::show(progress, tip));
+            details.push(seek_bar(ilha, player, length, alpha));
+            details.push(
+                row::with_children(vec![
+                    time(position),
+                    widget::Space::new().width(Length::Fill).into(),
+                    time(length),
+                ])
+                .into(),
+            );
         } else if player.playing {
             details.push(hint(
                 media_progress(0.0, alpha),
@@ -1310,8 +1259,13 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .into(),
         );
     }
+    // A capa abre a aba Música.
+    let cover = button::custom(art(player, 112.0, alpha))
+        .padding(0)
+        .on_press_maybe(player.is_some().then_some(Message::Page(Page::Media)))
+        .class(cosmic::theme::Button::Transparent);
     row::with_children(vec![
-        art(player, 112.0, alpha),
+        cover.into(),
         column::with_children(details)
             .spacing(3)
             .width(Length::Fill)
@@ -1321,6 +1275,247 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .width(280)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// Aba Música: o player completo. Capa grande à esquerda; à direita, no
+/// desenho do widget do HyperOS, título, controles e tempos ao lado da barra.
+fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
+    let Some(player) = ilha.player() else {
+        return container(label("Nada tocando", 14, white(0.55 * alpha)))
+            .center(Length::Fill)
+            .into();
+    };
+    let subtitle = [&player.track.artist, &player.track.album]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let mut top: Vec<Element<'_, Message>> = vec![
+        column::with_children(vec![
+            crate::marquee::title(player.display_title(), 18, alpha),
+            text::body(subtitle)
+                .size(13)
+                .class(cosmic::theme::Text::Color(white(0.55 * alpha)))
+                .ellipsize(ONE_LINE)
+                .into(),
+        ])
+        .spacing(2)
+        .width(Length::Fill)
+        .into(),
+    ];
+    if let Some(selector) = player_selector(ilha, player, false, alpha) {
+        top.push(container(selector).width(120).into());
+    }
+    // Volume do app que toca, quando o mixer o acha pelo nome; senão o geral
+    // (apps de navegador, como o YouTube Music, tocam pelo processo do Chrome).
+    if let Some(Ok(mixer)) = &ilha.mixer {
+        let (target, percent, muted) = match mixer
+            .apps
+            .iter()
+            .find(|app| app.name.eq_ignore_ascii_case(&player.app_name))
+        {
+            Some(app) => (MixerTarget::App(app.name.clone()), app.percent, app.muted),
+            None => (MixerTarget::System, mixer.percent, mixer.muted),
+        };
+        let percent = match &ilha.mixer_drag {
+            Some((dragging, value)) if *dragging == target => *value,
+            _ => percent,
+        };
+        top.push(mute_button(muted, target.clone(), alpha));
+        top.push(
+            container(volume_slider(target, percent, 4.0, alpha))
+                .width(100)
+                .into(),
+        );
+    }
+    let controls = row::with_children(vec![
+        transport(media::Action::Previous, player.previous, false, true, alpha),
+        transport(
+            media::Action::PlayPause,
+            player.toggle,
+            player.playing,
+            true,
+            alpha,
+        ),
+        transport(media::Action::Next, player.next, false, true, alpha),
+    ])
+    .spacing(32)
+    .align_y(Alignment::Center);
+    let time = |value: Duration| {
+        container(label(
+            timer::fmt(Duration::from_secs(value.as_secs())),
+            12,
+            white(0.5 * alpha),
+        ))
+        .width(40)
+        .align_x(Alignment::Center)
+        .into()
+    };
+    let bar: Element<'_, Message> = match player.length.filter(|length| !length.is_zero()) {
+        Some(length) => {
+            let position = ilha
+                .seek_position(player)
+                .unwrap_or_else(|| player.position())
+                .min(length);
+            row::with_children(vec![
+                time(position),
+                container(seek_bar(ilha, player, length, alpha))
+                    .width(Length::Fill)
+                    .into(),
+                time(length),
+            ])
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+        }
+        None => media_progress(0.0, alpha),
+    };
+    let right = column::with_children(vec![
+        row::with_children(top)
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
+        widget::Space::new().height(Length::Fill).into(),
+        container(controls)
+            .width(Length::Fill)
+            .align_x(Alignment::Center)
+            .into(),
+        widget::Space::new().height(Length::Fill).into(),
+        bar,
+    ])
+    .height(112)
+    .width(Length::Fill);
+    row::with_children(vec![art(Some(player), 112.0, alpha), right.into()])
+        .spacing(20)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Troca de player, quando há outro tocando algo diferente.
+fn player_selector<'a>(
+    ilha: &'a Ilha,
+    player: &'a media::Player,
+    icon_only: bool,
+    alpha: f32,
+) -> Option<Element<'a, Message>> {
+    if !ilha.media.as_ref().is_some_and(|update| {
+        update
+            .players
+            .iter()
+            .any(|other| other.id != player.id || other.track != player.track)
+    }) {
+        return None;
+    }
+    let switch = icon::from_svg_bytes(include_bytes!(
+        "../../../data/icons/ilha-media-switch-symbolic.svg"
+    ))
+    .icon()
+    .size(10)
+    .opacity(0.6 * alpha);
+    if icon_only {
+        let selector = button::custom(switch)
+            .padding(4)
+            .on_press(Message::NextPlayer)
+            .class(cosmic::theme::Button::Transparent);
+        return Some(hint(
+            selector,
+            format!("Trocar player ({})", player.app_name),
+            alpha,
+        ));
+    }
+    let selector = button::custom(
+        row::with_children(vec![
+            switch.into(),
+            text::caption(&player.app_name)
+                .size(11)
+                .class(cosmic::theme::Text::Color(white(0.6 * alpha)))
+                .ellipsize(ONE_LINE)
+                .width(Length::Fill)
+                .into(),
+        ])
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([2, 0])
+    .height(20)
+    .width(Length::Fill)
+    .on_press(Message::NextPlayer)
+    .class(cosmic::theme::Button::Transparent);
+    Some(hint(selector, "Trocar player", alpha))
+}
+
+/// Barra de progresso; com seek, arrastável. A dica mostra o tempo.
+fn seek_bar<'a>(
+    ilha: &'a Ilha,
+    player: &'a media::Player,
+    length: Duration,
+    alpha: f32,
+) -> Element<'a, Message> {
+    let position = ilha
+        .seek_position(player)
+        .unwrap_or_else(|| player.position());
+    let dragging = ilha
+        .seek_drag
+        .as_ref()
+        .filter(|(id, track, _)| *id == player.id && *track == player.track);
+    let fraction = dragging
+        .map_or(
+            position.as_secs_f32() / length.as_secs_f32(),
+            |(_, _, value)| *value,
+        )
+        .clamp(0.0, 1.0);
+    let progress: Element<'_, Message> = if player.seek {
+        let style = move |_: &cosmic::Theme| cosmic::iced::widget::slider::Style {
+            rail: cosmic::iced::widget::slider::Rail {
+                backgrounds: (white(alpha).into(), white(0.2 * alpha).into()),
+                width: 3.0,
+                border: Border {
+                    radius: 1.5.into(),
+                    ..Default::default()
+                },
+            },
+            handle: cosmic::iced::widget::slider::Handle {
+                shape: cosmic::iced::widget::slider::HandleShape::Circle { radius: 0.0 },
+                background: white(alpha).into(),
+                border_width: 0.0,
+                border_color: Color::TRANSPARENT,
+            },
+            breakpoint: cosmic::iced::widget::slider::Breakpoint {
+                color: Color::TRANSPARENT,
+            },
+        };
+        widget::slider(0.0..=1.0f32, fraction, Message::Seek)
+            // Fino o bastante para o seek cair no segundo que a dica mostra.
+            .step(0.0001_f32)
+            .handle_width(0.0)
+            .height(12.0)
+            .on_release(Message::SeekReleased)
+            .width(Length::Fill)
+            .class(cosmic::theme::iced::Slider::Custom {
+                active: Rc::new(style),
+                hovered: Rc::new(style),
+                dragging: Rc::new(style),
+            })
+            .into()
+    } else {
+        media_progress(fraction, alpha)
+    };
+    // Arrastando: o ponto escolhido; com seek: o tempo sob o cursor; senão: o atual.
+    let dragged = dragging.map(|_| fraction);
+    let seek = player.seek;
+    let tip = move |hover: f32| -> Element<'_, Message> {
+        let shown = match dragged {
+            Some(fraction) => length.mul_f64(f64::from(fraction)),
+            None if seek => length.mul_f64(f64::from(hover)),
+            None => position,
+        };
+        container(label(media_time(shown, length), 11, white(0.9 * alpha)))
+            .padding([2, 6])
+            .class(cosmic::theme::Container::custom(move |_| hint_style(alpha)))
+            .into()
+    };
+    crate::time_hint::show(progress, tip)
 }
 
 fn media_time(position: Duration, length: Duration) -> String {
