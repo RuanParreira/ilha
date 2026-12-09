@@ -363,13 +363,16 @@ impl NativeWindow {
             let scale = dpi as f32 / 96.0;
             let island = region(grown.path(SURFACE.width), scale)?;
             if let Some((x0, side)) = bubble {
-                let extra = region(bubble_path(x0, side, crate::app::BUBBLE_MARGIN), scale);
-                let combined = extra.map(|extra| {
-                    let ok = CombineRgn(island, island, extra, RGN_OR) != 0;
-                    DeleteObject(extra);
-                    ok
-                });
-                if combined != Ok(true) {
+                let extra = match region(bubble_path(x0, side, crate::app::BUBBLE_MARGIN), scale) {
+                    Ok(extra) => extra,
+                    Err(err) => {
+                        DeleteObject(island);
+                        return Err(err);
+                    }
+                };
+                let combined = CombineRgn(island, island, extra, RGN_OR) != 0;
+                DeleteObject(extra);
+                if !combined {
                     DeleteObject(island);
                     return Err(error("CombineRgn"));
                 }

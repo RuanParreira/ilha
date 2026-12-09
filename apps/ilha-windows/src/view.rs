@@ -1212,10 +1212,7 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .into(),
         );
         if let Some(length) = player.length.filter(|length| !length.is_zero()) {
-            let position = ilha
-                .seek_position(player)
-                .unwrap_or_else(|| player.position())
-                .min(length);
+            let position = shown_position(ilha, player, length);
             let time = |value: Duration| {
                 label(
                     timer::fmt(Duration::from_secs(value.as_secs())),
@@ -1354,10 +1351,7 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     };
     let bar: Element<'_, Message> = match player.length.filter(|length| !length.is_zero()) {
         Some(length) => {
-            let position = ilha
-                .seek_position(player)
-                .unwrap_or_else(|| player.position())
-                .min(length);
+            let position = shown_position(ilha, player, length);
             row::with_children(vec![
                 time(position),
                 container(seek_bar(ilha, player, length, alpha))
@@ -1443,6 +1437,21 @@ fn player_selector<'a>(
     .on_press(Message::NextPlayer)
     .class(cosmic::theme::Button::Transparent);
     Some(hint(selector, "Trocar player", alpha))
+}
+
+/// Tempo sob a barra: o ponto sendo arrastado, senão a posição do player.
+fn shown_position(ilha: &Ilha, player: &media::Player, length: Duration) -> Duration {
+    match ilha
+        .seek_drag
+        .as_ref()
+        .filter(|(id, track, _)| *id == player.id && *track == player.track)
+    {
+        Some((_, _, fraction)) => length.mul_f64(f64::from(*fraction)),
+        None => ilha
+            .seek_position(player)
+            .unwrap_or_else(|| player.position())
+            .min(length),
+    }
 }
 
 /// Barra de progresso; com seek, arrastável. A dica mostra o tempo.
@@ -1551,7 +1560,9 @@ fn media_progress(fraction: f32, alpha: f32) -> Element<'static, Message> {
 /// Lado múltiplo de 4: o iced reduz a imagem para o múltiplo de 4 acima e
 /// trunca a posição nessa escala; com 18 px a capa subia ~0,7 px.
 pub fn bubble_media(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
-    art(ilha.compact_media(), 16.0, alpha)
+    // Pausada, a mídia sai da bolinha; enquanto ela some, mostra a capa do
+    // player pausado, não o ícone genérico.
+    art(ilha.compact_media().or_else(|| ilha.player()), 16.0, alpha)
 }
 
 pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {

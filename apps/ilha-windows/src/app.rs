@@ -55,6 +55,16 @@ enum Bubble {
     Agents,
 }
 
+/// A pílula fica com timer, depois agents, depois mídia; a bolinha, com a
+/// segunda. Com as três, a mídia some.
+fn bubble_for(timer: bool, agents: bool, media: bool) -> Option<Bubble> {
+    match (timer, agents, media) {
+        (true, true, _) => Some(Bubble::Agents),
+        (true, false, true) | (false, true, true) => Some(Bubble::Media),
+        _ => None,
+    }
+}
+
 pub(crate) const BUBBLE: f32 = 32.0;
 const BUBBLE_GAP: f32 = 8.0;
 /// Folga da região clicável da bolinha, para o antialias da borda.
@@ -188,6 +198,28 @@ mod tests {
         let _ = ilha.update(Message::TrayEnter);
         assert_eq!(ilha.page, Page::Tray);
         assert_eq!(ilha.leaving, None, "bandeja aberta pelo arrasto");
+    }
+
+    #[test]
+    fn the_second_activity_goes_to_the_bubble() {
+        use Bubble::{Agents, Media};
+        // (timer, agents, mídia) -> bolinha
+        for (timer, agents, media, bubble) in [
+            (false, false, false, None),
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, None),
+            (true, true, false, Some(Agents)),
+            (true, false, true, Some(Media)),
+            (false, true, true, Some(Media)),
+            (true, true, true, Some(Agents)),
+        ] {
+            assert_eq!(
+                bubble_for(timer, agents, media),
+                bubble,
+                "{timer} {agents} {media}"
+            );
+        }
     }
 
     #[test]
@@ -1291,6 +1323,8 @@ impl Ilha {
         if self.open == open {
             return Ok(());
         }
+        // Sem o movimento do mouse (aberta ou sem bolinha), não vale mais.
+        self.on_bubble = false;
         if let Some(native) = &mut self.native {
             native.set_open(open)?;
         }
@@ -1368,7 +1402,7 @@ impl Ilha {
         let (w, h) = self.closed_size();
         // Na bolinha, só ela cresce. Com a bolinha na tela, a pílula cresce só
         // para baixo: crescendo para os lados, empurraria a bolinha.
-        if self.hovered && !self.on_bubble {
+        if self.hovered && !(self.on_bubble && self.bubble_kind.is_some()) {
             let grow = if self.bubble_kind.is_some() {
                 0.0
             } else {
@@ -1524,13 +1558,19 @@ impl Ilha {
     fn running(&self) -> bool {
         self.anim.running()
             || self.reveal != if self.open { 1.0 } else { 0.0 }
-            || self.bubble
-                != if self.bubble_wanted().is_some() {
-                    1.0
-                } else {
-                    0.0
-                }
+            || self.bubble != self.bubble_target()
             || self.bubble_hover != if self.on_bubble { 1.0 } else { 0.0 }
+    }
+
+    /// Para onde a bolinha anima. Trocando de conteúdo, ela some antes e volta
+    /// com o novo (a troca no mesmo quadro era um salto).
+    fn bubble_target(&self) -> f32 {
+        let wanted = self.bubble_wanted();
+        if wanted.is_some() && (self.bubble_kind.is_none() || self.bubble_kind == wanted) {
+            1.0
+        } else {
+            0.0
+        }
     }
 
     /// O que vai na bolinha: a segunda atividade, quando há duas. Um aviso na
@@ -1539,14 +1579,11 @@ impl Ilha {
         if self.open || self.fullscreen || self.notice.is_some() {
             return None;
         }
-        let media = self.compact_media().is_some();
-        let agents = self.agents.compact_active();
-        // Pílula: timer, depois agents, depois mídia. Com três, a mídia some.
-        match (self.timer.is_some(), agents, media) {
-            (true, true, _) => Some(Bubble::Agents),
-            (true, false, true) | (false, true, true) => Some(Bubble::Media),
-            _ => None,
-        }
+        bubble_for(
+            self.timer.is_some(),
+            self.agents.compact_active(),
+            self.compact_media().is_some(),
+        )
     }
 
     /// Posição (`x0`) e lado da bolinha agora, colada à direita da ilha.
@@ -1572,9 +1609,8 @@ impl Ilha {
         } else {
             (self.reveal - dt / REVEAL_OUT_SECS).max(0.0)
         };
-        let wanted = self.bubble_wanted();
-        if wanted.is_some() {
-            self.bubble_kind = wanted;
+        if self.bubble_target() == 1.0 {
+            self.bubble_kind = self.bubble_wanted();
             self.bubble = (self.bubble + dt / BUBBLE_SECS).min(1.0);
         } else {
             self.bubble = (self.bubble - dt / BUBBLE_SECS).max(0.0);
@@ -1633,7 +1669,6 @@ impl Ilha {
             ) => Some(Message::Layout),
             Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
             Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
-            Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Message::Cursor(position)),
             _ => None,
         });
         let mut subscriptions = vec![
@@ -1644,6 +1679,16 @@ impl Ilha {
             Subscription::run(crate::claude::watch).map(Message::Claude),
             Subscription::run(crate::codex::watch).map(Message::Codex),
         ];
+        // Só com a bolinha: cada movimento remonta a tela, e sem ela não há o
+        // que separar.
+        if !self.open && self.bubble_kind.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::Cursor(position))
+                }
+                _ => None,
+            }));
+        }
         let agents_shown = if self.open {
             self.page == Page::Agents && self.agents.pose().is_some()
         } else {
