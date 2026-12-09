@@ -41,6 +41,18 @@ use crate::shape::IslandShape;
 /// Contorno já aplicado: ilha (largura, altura), DPI e bolinha (x0, lado), em bits.
 type RegionKey = (u32, u32, u32, Option<(u32, u32)>, bool);
 
+#[cfg(test)]
+thread_local! {
+    /// Nos testes, no lugar da opção do Windows (cada teste tem sua thread).
+    pub static TEST_ANIMATIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+pub fn animations_enabled() -> bool {
+    TEST_ANIMATIONS.get()
+}
+
+#[cfg(not(test))]
 pub fn animations_enabled() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
@@ -484,25 +496,25 @@ fn foreground_is_overlay(island: HWND) -> bool {
 /// o aviso de appbar do shell (`ABN_FULLSCREENAPP`): ele também dispara por
 /// sobreposições transparentes que cobrem a tela (gravadores, automação) e
 /// chega antes de a janela nova virar primeiro plano.
-fn foreground_is_fullscreen(island: HWND) -> bool {
+fn foreground_cover(island: HWND) -> Cover {
     if foreground_is_overlay(island) {
-        return false;
+        return Cover::Ignore;
     }
     // SAFETY: só consultas; structs e buffers locais.
     unsafe {
         let window = GetForegroundWindow();
         if window.is_null() || window == island {
-            return false;
+            return Cover::Ignore;
         }
-        if matches!(
-            class_name(window).as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd"
-        ) {
-            return false;
+        match class_name(window).as_str() {
+            // Usando a barra de tarefas, o app maximizado continua embaixo.
+            "Shell_TrayWnd" => return Cover::Ignore,
+            "Progman" | "WorkerW" => return Cover::None,
+            _ => {}
         }
         let screen = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
         if MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != screen {
-            return false;
+            return Cover::None;
         }
         let mut monitor = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
@@ -510,11 +522,40 @@ fn foreground_is_fullscreen(island: HWND) -> bool {
         };
         let mut rect = RECT::default();
         if GetMonitorInfoW(screen, &mut monitor) == 0 || GetWindowRect(window, &mut rect) == 0 {
-            return false;
+            return Cover::None;
         }
-        let m = monitor.rcMonitor;
-        rect.left <= m.left && rect.top <= m.top && rect.right >= m.right && rect.bottom >= m.bottom
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, IsZoomed, WS_CAPTION};
+        let captioned =
+            GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION as isize == WS_CAPTION as isize;
+        Cover::Window(rect, monitor.rcMonitor, IsZoomed(window) != 0 && captioned)
     }
+}
+
+/// A janela em primeiro plano em relação à ilha.
+enum Cover {
+    /// A própria ilha, a barra de tarefas ou uma sobreposição: não decide.
+    Ignore,
+    /// Área de trabalho ou janela em outro monitor.
+    None,
+    /// Janela no monitor da ilha: retângulo, monitor e se está maximizada.
+    Window(RECT, RECT, bool),
+}
+
+/// Maximizada com o topo sob a ilha: com a barra de tarefas embaixo, a ilha
+/// ficava por cima das abas e da barra de título do app.
+fn blocks_top(rect: RECT, m: RECT, maximized: bool) -> bool {
+    maximized && rect.top <= m.top
+}
+
+/// A janela cobre o monitor inteiro e não é só uma janela maximizada: com a
+/// barra de tarefas oculta (ou num monitor sem ela), a maximizada passa da
+/// tela pela borda invisível e a ilha sumia com qualquer app aberto.
+fn covers_as_fullscreen(rect: RECT, m: RECT, maximized: bool) -> bool {
+    !maximized
+        && rect.left <= m.left
+        && rect.top <= m.top
+        && rect.right >= m.right
+        && rect.bottom >= m.bottom
 }
 
 static ISLAND: AtomicIsize = AtomicIsize::new(0);
@@ -605,13 +646,38 @@ fn check_fullscreen() {
     if island == 0 {
         return;
     }
+    let cover = foreground_cover(island as HWND);
     // Sessão bloqueada esconde como uma tela cheia.
-    let full = LOCKED.load(Ordering::Relaxed) || foreground_is_fullscreen(island as HWND);
+    let full = LOCKED.load(Ordering::Relaxed)
+        || matches!(cover, Cover::Window(rect, m, max) if covers_as_fullscreen(rect, m, max));
     if IS_FULLSCREEN.swap(full, Ordering::Relaxed) != full
         && let Some(tx) = &*FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner())
     {
         let _ = tx.unbounded_send(full);
     }
+    let blocked = match cover {
+        Cover::Ignore => return,
+        Cover::None => false,
+        Cover::Window(rect, m, max) => blocks_top(rect, m, max),
+    };
+    if IS_BLOCKED.swap(blocked, Ordering::Relaxed) != blocked
+        && let Some(tx) = &*BLOCKED.lock().unwrap_or_else(|e| e.into_inner())
+    {
+        let _ = tx.unbounded_send(blocked);
+    }
+}
+
+static BLOCKED: Mutex<Option<UnboundedSender<bool>>> = Mutex::new(None);
+static IS_BLOCKED: AtomicBool = AtomicBool::new(false);
+
+/// App maximizado passa a ocupar (`true`) ou deixa o topo sob a ilha.
+pub fn blocked_events() -> UnboundedReceiver<bool> {
+    let (tx, rx) = unbounded();
+    if IS_BLOCKED.load(Ordering::Relaxed) {
+        let _ = tx.unbounded_send(true);
+    }
+    *BLOCKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
 }
 
 /// A barra de tarefas também é topmost e sobe para o topo da faixa ao ser
@@ -1084,6 +1150,36 @@ mod tests {
                 .unwrap();
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         }
+    }
+
+    #[test]
+    fn a_maximized_window_over_a_hidden_taskbar_is_not_fullscreen() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let monitor = rect(0, 0, 1920, 1080);
+        // Maximizada sem barra visível: passa 8 px de cada lado.
+        assert!(!covers_as_fullscreen(
+            rect(-8, -8, 1928, 1088),
+            monitor,
+            true
+        ));
+        // Tela cheia (F11, vídeo, jogo): o monitor exato, sem maximizar.
+        assert!(covers_as_fullscreen(monitor, monitor, false));
+        // Janela comum menor que o monitor.
+        assert!(!covers_as_fullscreen(
+            rect(0, 0, 1920, 1032),
+            monitor,
+            false
+        ));
+        // Atrapalha só maximizada com o topo sob a ilha: com a barra de
+        // tarefas no alto, a maximizada começa abaixo dela.
+        assert!(blocks_top(rect(-8, -8, 1928, 1040), monitor, true));
+        assert!(!blocks_top(rect(-8, 40, 1928, 1088), monitor, true));
+        assert!(!blocks_top(rect(0, 0, 900, 700), monitor, false));
     }
 
     #[test]

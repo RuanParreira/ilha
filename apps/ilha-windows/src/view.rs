@@ -1595,7 +1595,12 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     // Conteúdo parado no hover: só a ilha cresce. Animar capa e onda junto com
     // a borda tremia em degraus de pixel ou deixava rebarba em frações.
     row::with_children(vec![
-        art(Some(player), 20.0, alpha),
+        // Voando para a capa grande da Música, a cópia que voa toma o lugar.
+        art(
+            Some(player),
+            20.0,
+            if ilha.art_morphing() { 0.0 } else { alpha },
+        ),
         widget::Space::new().width(Length::Fill).into(),
         cosmic::iced::widget::canvas(wave::Wave {
             t: (ilha.wave_start.elapsed().as_secs_f64() % 3600.0) as f32,

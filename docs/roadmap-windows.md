@@ -37,7 +37,17 @@ Como só roda uma ilha por vez, o atalho avisa a ilha aberta para mostrar a
 janela. Preferências em `%LOCALAPPDATA%\Ilha\config.json`, aplicadas ao vivo.
 
 - [ ] Engrenagem na ilha que abre a janela.
-- [ ] **Posição da ilha** na tela.
+- [ ] **Ocultação:** "sempre visível", "ocultar quando atrapalha" (padrão) e
+      "ocultar sempre". Quando atrapalha = app maximizado ocupando o topo do
+      monitor da ilha (com a barra de tarefas embaixo, ela cobre as abas do
+      Chrome). Oculta, vira só a ponta da ilha no topo (140×8, sem orelhas),
+      que não cobre as abas; o mouse nela traz a pílula de volta, e avisos
+      (agent pronto, timer, agenda) a mostram. Não usar appbar
+      (`SHAppBarMessage`): reservaria a largura inteira da tela. "Quando
+      atrapalha" já é o comportamento fixo desde a 0.2.0; falta a escolha.
+- [ ] **Posição da ilha** no topo: esquerda, centro ou direita. Nas laterais
+      (vertical) seria redesenhar pílula, bolinha e páginas; fica para depois.
+- [ ] **Monitor** da ilha com dois ou mais monitores (hoje, o principal).
 - [ ] **Borda** da ilha.
 - [ ] **Estilo da ilha:** presa ao topo (atual) ou **flutuante**, solta da
       borda, como nos Macs novos.

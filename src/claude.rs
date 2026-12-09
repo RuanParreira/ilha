@@ -1063,8 +1063,16 @@ pub async fn fetch_limits() -> Option<Limits> {
     } else {
         ".local/bin/claude"
     });
+    // Instalado pelo npm, no Windows é um `claude.cmd`, que o `Command` não
+    // acha pelo PATH só com o nome.
+    let npm = std::env::var_os("APPDATA")
+        .filter(|_| cfg!(windows))
+        .map(|dir| std::path::Path::new(&dir).join("npm").join("claude.cmd"))
+        .filter(|path| path.is_file());
     let program = if local.is_file() {
         local.into_os_string()
+    } else if let Some(npm) = npm {
+        npm.into_os_string()
     } else {
         "claude".into()
     };

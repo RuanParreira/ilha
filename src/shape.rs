@@ -21,6 +21,8 @@ const CORNER_SPAN: f32 = 1.3;
 const CORNER_HANDLE: f32 = 0.4;
 /// Mesma ideia nas orelhas: alças em fração do raio delas.
 const EAR_HANDLE: f32 = 0.45;
+/// Altura abaixo da qual não há orelhas (a linha fina da ilha recolhida).
+const EAR_FROM: f32 = 10.0;
 
 /// Desenha a ilha centralizada no topo da área do canvas.
 #[derive(Debug, Clone, Copy)]
@@ -39,7 +41,10 @@ impl IslandShape {
         let r = (CORNER_CLOSED + (CORNER_OPEN - CORNER_CLOSED) * open) * CORNER_SPAN;
         let r = r.min(h / 2.0).min(w / 2.0);
         let handle = r * CORNER_HANDLE;
-        let e = EAR.min(h - r).max(0.0);
+        // Mais baixa que a fechada, as orelhas diminuem junto e somem abaixo de
+        // `EAR_FROM`: numa faixa fina elas abriam a ponta de cima num trapézio.
+        let fit = ((h - EAR_FROM) / (HEIGHT_CLOSED - EAR_FROM)).clamp(0.0, 1.0);
+        let e = (EAR * fit).min(h - r).max(0.0);
         let eh = e * EAR_HANDLE;
 
         Path::new(|p| {
