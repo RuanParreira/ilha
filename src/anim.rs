@@ -14,8 +14,8 @@ const HOVER_SPAN: f32 = 100.0;
 /// Rigidez e amortecimento de uma mola.
 #[derive(Debug, Clone, Copy)]
 pub struct Motion {
-    stiffness: f32,
-    damping: f32,
+    pub stiffness: f32,
+    pub damping: f32,
 }
 
 impl Motion {
@@ -67,7 +67,7 @@ impl Spring {
         self.value == self.target && self.velocity == 0.0
     }
 
-    fn step(&mut self, dt: f32) {
+    pub fn step(&mut self, dt: f32) {
         let Motion { stiffness, damping } = self.motion;
         let mut left = dt;
         while left > 0.0 {

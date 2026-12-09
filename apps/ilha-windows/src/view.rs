@@ -1032,6 +1032,23 @@ fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static
     } else {
         size * 22.0 / 112.0
     };
+    rounded_art(player, size, radius, alpha)
+}
+
+/// Capa voando da bolinha/pílula até a da Música: o raio passa aos poucos do
+/// das capas pequenas para o da grande, sem o degrau de `art` nos 40 px.
+pub fn morph_art(ilha: &Ilha, size: f32) -> Element<'static, Message> {
+    let t = ((size - 16.0) / (112.0 - 16.0)).clamp(0.0, 1.0);
+    let radius = size * (0.3 + (22.0 / 112.0 - 0.3) * t);
+    rounded_art(ilha.player(), size, radius, 1.0)
+}
+
+fn rounded_art(
+    player: Option<&media::Player>,
+    size: f32,
+    radius: f32,
+    alpha: f32,
+) -> Element<'static, Message> {
     let content = if let Some(art) = player.and_then(|player| player.art.as_ref()) {
         let framed_logo = art.is_app_icon && size >= 40.0;
         let image_size = if framed_logo { size * 0.46 } else { size };
@@ -1380,7 +1397,9 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     ])
     .height(112)
     .width(Length::Fill);
-    row::with_children(vec![art(Some(player), 112.0, alpha), right.into()])
+    // Abrindo, a capa voando ocupa este lugar até a ilha assentar.
+    let art_alpha = if ilha.art_morphing() { 0.0 } else { alpha };
+    row::with_children(vec![art(Some(player), 112.0, art_alpha), right.into()])
         .spacing(20)
         .align_y(Alignment::Center)
         .into()

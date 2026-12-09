@@ -273,21 +273,21 @@ impl State {
 
     /// Algum agente tem algo para mostrar na ilha fechada.
     pub fn compact_active(&self) -> bool {
-        self.compact_pose().is_some()
-            || self
-                .combined
-                .as_ref()
-                .is_some_and(|stats| !self.slimes_of(stats).is_empty())
+        self.compact_pose().is_some() || self.has_slimes()
     }
 
     /// A ilha fechada precisa animar: dormindo (limite esgotado, por horas)
     /// o mascote fica parado, para não gastar CPU em repouso.
     pub fn compact_animating(&self) -> bool {
-        self.compact_pose().is_some_and(|p| p != Pose::Sleeping)
-            || self
-                .combined
-                .as_ref()
-                .is_some_and(|stats| !self.slimes_of(stats).is_empty())
+        self.compact_pose().is_some_and(|p| p != Pose::Sleeping) || self.has_slimes()
+    }
+
+    /// Duas ou mais sessões: um pet para cada (o mesmo que `slimes_of` não
+    /// vazio, sem montar a lista, que roda várias vezes por quadro).
+    fn has_slimes(&self) -> bool {
+        self.combined
+            .as_ref()
+            .is_some_and(|stats| stats.sessions.len() >= 2)
     }
 
     fn pose_of(&self, stats: &AgentStats) -> Option<Pose> {
@@ -1115,6 +1115,28 @@ mod tests {
         let before = stats(vec![session("a", false, false), session("b", false, false)]);
         let after = stats(vec![session("a", false, false), session("b", true, false)]);
         assert_eq!(notice(Some(&before), &after).unwrap().key, "b");
+    }
+
+    #[test]
+    fn has_slimes_matches_the_slime_list() {
+        for n in 0..5 {
+            let ids = ["a", "b", "c", "d", "e"];
+            let state = State {
+                combined: Some(stats(
+                    ids[..n]
+                        .iter()
+                        .map(|id| session(id, false, false))
+                        .collect(),
+                )),
+                ..State::default()
+            };
+            let combined = state.combined.as_ref().unwrap();
+            assert_eq!(
+                state.has_slimes(),
+                !state.slimes_of(combined).is_empty(),
+                "{n}"
+            );
+        }
     }
 
     #[test]
