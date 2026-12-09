@@ -548,6 +548,11 @@ mod tests {
         let _ = ilha.update(Message::Hover(true));
         assert!(ilha.rising());
         assert_eq!(ilha.bubble_wanted(), None);
+        // Idem quando o app deixa de atrapalhar (Alt+Tab, desmaximizar).
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Blocked(false));
+        assert!(ilha.rising());
+        assert_eq!(ilha.bubble_wanted(), None);
     }
 
     #[test]
@@ -1704,7 +1709,12 @@ impl Ilha {
                     // (na bolinha, a pílula não cresce); senão a pílula começava
                     // a crescer antes de saber onde o cursor está.
                     if !on || self.bubble_kind.is_none() {
-                        self.anim.set_target(self.target_size(), Motion::HOVER);
+                        let motion = if self.tucked() {
+                            TUCK_MOTION
+                        } else {
+                            Motion::HOVER
+                        };
+                        self.anim.set_target(self.target_size(), motion);
                     }
                 }
                 Ok(())
@@ -1836,10 +1846,11 @@ impl Ilha {
         self.blocked && !self.open && !self.hovered && !self.fullscreen && self.notice.is_none()
     }
 
-    /// Voltando da ponta (mouse ou aviso), a bolinha espera a pílula descer:
-    /// nascendo antes, ficava pendurada embaixo dela.
+    /// Voltando da ponta (mouse, aviso ou o app que deixou de atrapalhar) ou da
+    /// tela cheia, a bolinha espera a pílula descer: nascendo antes, ficava
+    /// pendurada embaixo dela. Só segura o nascimento, não uma bolinha à vista.
     fn rising(&self) -> bool {
-        self.blocked && !self.open && self.anim.size().1 < CLOSED.1 - 4.0
+        self.bubble_kind.is_none() && !self.open && self.anim.size().1 < CLOSED.1 - 4.0
     }
 
     /// A pílula mostra os agents (só o timer passa na frente; a mídia vai
@@ -2080,7 +2091,7 @@ impl Ilha {
             // Capa de 16 px no centro da bolinha (`view::bubble_media`).
             self.bubble_rect()
                 .map(|(x0, side)| (x0 + side / 2.0, BUBBLE.max(side) / 2.0, 16.0))
-        } else if self.pill_shown == Some(Slot::Media) {
+        } else if self.pill_shown == Some(Slot::Media) && self.anim.size().1 >= CLOSED.1 - 4.0 {
             // O que a pílula mostrava (não um aviso por cima da música).
             // Capa de 20 px na pílula: faixa de 320 px centrada, recuo de 16.
             Some((

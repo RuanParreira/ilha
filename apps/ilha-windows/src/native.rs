@@ -10,8 +10,9 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWM_TIMING_INFO, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_TRANSITIONS_FORCEDISABLED,
-    DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
+    DWM_TIMING_INFO, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetCompositionTimingInfo, DwmGetWindowAttribute,
+    DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BLACK_BRUSH, CombineRgn, CreatePolygonRgn, DeleteObject, GetMonitorInfoW, GetStockObject, HRGN,
@@ -27,9 +28,10 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, MB_ICONERROR, MB_OK,
-    MessageBoxW, OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
+    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW,
+    OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCACTIVATE, WM_NCPAINT,
     WM_WTSSESSION_CHANGE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
@@ -228,6 +230,19 @@ impl NativeWindow {
             return Err(error("SetWinEventHook"));
         }
         watch_foreground_process();
+        // SAFETY: igual ao hook acima. Sem ele, a ilha só não volta da ponta
+        // quando o app que atrapalha é minimizado pela barra.
+        unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_MINIMIZESTART,
+                EVENT_SYSTEM_MINIMIZEEND,
+                std::ptr::null_mut(),
+                Some(window_minimized),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
         // SAFETY: igual ao hook acima.
         let hook = unsafe {
             SetWinEventHook(
@@ -512,6 +527,14 @@ fn foreground_cover(island: HWND) -> Cover {
             "Progman" | "WorkerW" => return Cover::None,
             _ => {}
         }
+        window_cover(window, island)
+    }
+}
+
+/// Como uma janela fica em relação à ilha (monitor e topo).
+fn window_cover(window: HWND, island: HWND) -> Cover {
+    // SAFETY: só consultas; structs locais.
+    unsafe {
         let screen = MonitorFromWindow(island, MONITOR_DEFAULTTONEAREST);
         if MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) != screen {
             return Cover::None;
@@ -527,7 +550,12 @@ fn foreground_cover(island: HWND) -> Cover {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, IsZoomed, WS_CAPTION};
         let captioned =
             GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION as isize == WS_CAPTION as isize;
-        Cover::Window(rect, monitor.rcMonitor, IsZoomed(window) != 0 && captioned)
+        Cover::Window(
+            window,
+            rect,
+            monitor.rcMonitor,
+            IsZoomed(window) != 0 && captioned,
+        )
     }
 }
 
@@ -537,8 +565,8 @@ enum Cover {
     Ignore,
     /// Área de trabalho ou janela em outro monitor.
     None,
-    /// Janela no monitor da ilha: retângulo, monitor e se está maximizada.
-    Window(RECT, RECT, bool),
+    /// Janela no monitor da ilha: ela, retângulo, monitor e se está maximizada.
+    Window(HWND, RECT, RECT, bool),
 }
 
 /// Maximizada com o topo sob a ilha: com a barra de tarefas embaixo, a ilha
@@ -649,21 +677,76 @@ fn check_fullscreen() {
     let cover = foreground_cover(island as HWND);
     // Sessão bloqueada esconde como uma tela cheia.
     let full = LOCKED.load(Ordering::Relaxed)
-        || matches!(cover, Cover::Window(rect, m, max) if covers_as_fullscreen(rect, m, max));
+        || matches!(cover, Cover::Window(_, rect, m, max) if covers_as_fullscreen(rect, m, max));
     if IS_FULLSCREEN.swap(full, Ordering::Relaxed) != full
         && let Some(tx) = &*FULLSCREEN.lock().unwrap_or_else(|e| e.into_inner())
     {
         let _ = tx.unbounded_send(full);
     }
     let blocked = match cover {
-        Cover::Ignore => return,
-        Cover::None => false,
-        Cover::Window(rect, m, max) => blocks_top(rect, m, max),
+        Cover::Window(window, rect, m, max) if blocks_top(rect, m, max) => {
+            BLOCKER.store(window as isize, Ordering::Relaxed);
+            true
+        }
+        // Outra janela à frente no monitor da ilha: quem decide é ela.
+        Cover::Window(..) => {
+            BLOCKER.store(0, Ordering::Relaxed);
+            false
+        }
+        // Barra de tarefas, a própria ilha, área de trabalho ou outro monitor:
+        // continua recolhida enquanto o app que atrapalhava ainda ocupa o topo
+        // (minimizar pela barra, por exemplo, não troca o primeiro plano).
+        Cover::Ignore | Cover::None => blocker_holds(island as HWND),
     };
     if IS_BLOCKED.swap(blocked, Ordering::Relaxed) != blocked
         && let Some(tx) = &*BLOCKED.lock().unwrap_or_else(|e| e.into_inner())
     {
         let _ = tx.unbounded_send(blocked);
+    }
+}
+
+/// Janela maximizada que fez a ilha recolher.
+static BLOCKER: AtomicIsize = AtomicIsize::new(0);
+
+/// A janela que fez a ilha recolher ainda está maximizada, à vista e com o
+/// topo sob a ilha.
+fn blocker_holds(island: HWND) -> bool {
+    let window = BLOCKER.load(Ordering::Relaxed) as HWND;
+    if window.is_null() {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    // SAFETY: só consultas; handle possivelmente morto é validado por `IsWindow`.
+    let shown = unsafe {
+        IsWindow(window) != 0
+            && IsWindowVisible(window) != 0
+            && IsIconic(window) == 0
+            // Em outra área de trabalho virtual a janela fica "encoberta".
+            && (DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            ) != 0
+                || cloaked == 0)
+    };
+    shown
+        && matches!(window_cover(window, island), Cover::Window(_, rect, m, max) if blocks_top(rect, m, max))
+}
+
+/// Minimizar ou restaurar uma janela fora de primeiro plano (pela barra de
+/// tarefas) não chega pelos outros ganchos.
+unsafe extern "system" fn window_minimized(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if object == OBJID_WINDOW {
+        check_fullscreen();
     }
 }
 
