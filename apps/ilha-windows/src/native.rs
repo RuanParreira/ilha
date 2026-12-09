@@ -39,7 +39,7 @@ use crate::app::SURFACE;
 use crate::shape::IslandShape;
 
 /// Contorno já aplicado: ilha (largura, altura), DPI e bolinha (x0, lado), em bits.
-type RegionKey = (u32, u32, u32, Option<(u32, u32)>);
+type RegionKey = (u32, u32, u32, Option<(u32, u32)>, bool);
 
 pub fn animations_enabled() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -327,6 +327,7 @@ impl NativeWindow {
         &mut self,
         shape: IslandShape,
         bubble: Option<(f32, f32)>,
+        neck: Option<cosmic::iced::widget::canvas::Path>,
         hide: bool,
     ) -> Result<(), String> {
         let hwnd = self.hwnd as HWND;
@@ -351,6 +352,8 @@ impl NativeWindow {
                 shape.height.to_bits(),
                 dpi,
                 bubble.map(|(x0, side)| (x0.to_bits(), side.to_bits())),
+                // A ponte só depende disso e da largura, já na chave.
+                neck.is_some(),
             );
             if self.last_region == Some(key) {
                 return Ok(());
@@ -362,8 +365,9 @@ impl NativeWindow {
             };
             let scale = dpi as f32 / 96.0;
             let island = region(grown.path(SURFACE.width), scale)?;
-            if let Some((x0, side)) = bubble {
-                let extra = match region(bubble_path(x0, side, crate::app::BUBBLE_MARGIN), scale) {
+            let circle = bubble.map(|(x0, side)| bubble_path(x0, side, crate::app::BUBBLE_MARGIN));
+            for path in circle.into_iter().chain(neck) {
+                let extra = match region(path, scale) {
                     Ok(extra) => extra,
                     Err(err) => {
                         DeleteObject(island);
@@ -896,6 +900,68 @@ pub fn bubble_path(x0: f32, side: f32, margin: f32) -> cosmic::iced::widget::can
     )
 }
 
+/// Ponte líquida (metaball) entre a ponta direita da ilha, em `edge`, e a
+/// bolinha: afina com a distância e some quando o vão chega a `reach`.
+/// Só o pescoço; a ilha e o círculo são desenhados à parte.
+pub fn bubble_neck(
+    edge: f32,
+    x0: f32,
+    side: f32,
+    reach: f32,
+) -> Option<cosmic::iced::widget::canvas::Path> {
+    use cosmic::iced::Point;
+    use std::f32::consts::PI;
+    let r1 = crate::app::BUBBLE / 2.0;
+    let r2 = side / 2.0;
+    let gap = x0 - edge;
+    if r2 < 1.0 || gap >= reach {
+        return None;
+    }
+    // Ponta da ilha como um círculo do raio da pílula, na mesma altura.
+    let y = crate::app::BUBBLE.max(side) / 2.0;
+    let (c1, c2) = (Point::new(edge - r1, r1), Point::new(x0 + r2, y));
+    let d = c1.distance(c2);
+    if d <= (r1 - r2).abs() {
+        return None;
+    }
+    // Mais perto, mais grossa: espalha 0,5 encostada e 0 no fim do alcance.
+    let v = 0.5 * (1.0 - gap.max(0.0) / reach);
+    let (u1, u2) = if d < r1 + r2 {
+        (
+            ((r1 * r1 + d * d - r2 * r2) / (2.0 * r1 * d))
+                .clamp(-1.0, 1.0)
+                .acos(),
+            ((r2 * r2 + d * d - r1 * r1) / (2.0 * r2 * d))
+                .clamp(-1.0, 1.0)
+                .acos(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let between = (c2.y - c1.y).atan2(c2.x - c1.x);
+    let spread = ((r1 - r2) / d).clamp(-1.0, 1.0).acos();
+    let a1 = between + u1 + (spread - u1) * v;
+    let a2 = between - u1 - (spread - u1) * v;
+    let a3 = between + PI - u2 - (PI - u2 - spread) * v;
+    let a4 = between - PI + u2 + (PI - u2 - spread) * v;
+    let at = |c: Point, r: f32, a: f32| Point::new(c.x + r * a.cos(), c.y + r * a.sin());
+    let (p1, p2, p3, p4) = (
+        at(c1, r1, a1),
+        at(c1, r1, a2),
+        at(c2, r2, a3),
+        at(c2, r2, a4),
+    );
+    let handle = (v * 2.4).min(p1.distance(p3) / (r1 + r2)) * (d * 2.0 / (r1 + r2)).min(1.0);
+    let (h1, h2) = (r1 * handle, r2 * handle);
+    Some(cosmic::iced::widget::canvas::Path::new(|p| {
+        p.move_to(p1);
+        p.bezier_curve_to(at(p1, h1, a1 - PI / 2.0), at(p3, h2, a3 + PI / 2.0), p3);
+        p.line_to(p4);
+        p.bezier_curve_to(at(p4, h2, a4 - PI / 2.0), at(p2, h1, a2 + PI / 2.0), p2);
+        p.close();
+    }))
+}
+
 fn region(path: cosmic::iced::widget::canvas::Path, scale: f32) -> Result<HRGN, String> {
     let points: Vec<POINT> = path
         .raw()
@@ -1014,9 +1080,31 @@ mod tests {
         }
         for (width, height) in [(160.0, 32.0), (160.0, 32.0), (672.0, 176.0), (672.0, 176.0)] {
             native
-                .layout(IslandShape { width, height }, None, false)
+                .layout(IslandShape { width, height }, None, None, false)
                 .unwrap();
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
+        }
+    }
+
+    #[test]
+    fn bubble_neck_thins_out_and_breaks_at_its_reach() {
+        let edge = 520.0;
+        assert!(
+            bubble_neck(edge, edge + 8.0, 32.0, 8.0).is_none(),
+            "em casa, solta"
+        );
+        assert!(bubble_neck(edge, edge + 20.0, 32.0, 8.0).is_none());
+        for gap in [-12.0, 0.0, 3.0, 7.5] {
+            let neck = bubble_neck(edge, edge + gap, 32.0, 8.0).expect("perto, ligada");
+            // Pontos finitos e uma região de verdade, como a janela usa.
+            assert!(neck.raw().iter().flattened(0.25).all(|event| match event {
+                lyon_path::Event::Begin { at } | lyon_path::Event::Line { to: at, .. } => {
+                    at.x.is_finite() && at.y.is_finite()
+                }
+                _ => true,
+            }));
+            let region = region(neck, 1.0).unwrap();
+            unsafe { DeleteObject(region) };
         }
     }
 

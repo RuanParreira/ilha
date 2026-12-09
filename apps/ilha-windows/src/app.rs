@@ -43,6 +43,8 @@ struct Island {
     shape: IslandShape,
     /// Bolinha da segunda atividade (`x0`, lado).
     bubble: Option<(f32, f32)>,
+    /// Ponte líquida entre a ilha e a bolinha, enquanto ela viaja.
+    neck: Option<iced::widget::canvas::Path>,
     alpha: f32,
 }
 
@@ -65,11 +67,53 @@ fn bubble_for(timer: bool, agents: bool, media: bool) -> Option<Bubble> {
     }
 }
 
+/// O que a pílula mostra; trocando, o novo conteúdo entra esmaecendo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Notice,
+    Timer,
+    Agents,
+    Media,
+    Tray,
+}
+
+impl From<Bubble> for Slot {
+    fn from(bubble: Bubble) -> Self {
+        match bubble {
+            Bubble::Media => Slot::Media,
+            Bubble::Agents => Slot::Agents,
+        }
+    }
+}
+
+/// Entrada do conteúdo novo da pílula.
+const PILL_SWAP_SECS: f32 = 0.35;
+/// Pulso da pílula quando a bolinha se funde ou se solta dela.
+const PULSE_SECS: f32 = 0.32;
+const PULSE_GROW: f32 = 4.0;
+
 pub(crate) const BUBBLE: f32 = 32.0;
+
+/// Curva com cara de mola: passa uns 5% do ponto e assenta (easeOutBack).
+/// Voltando (de 1 a 0), toma impulso antes de sair.
+/// Saindo da ilha: começa devagar (a gota estica a ponte), acelera quando se
+/// solta e passa um pouco do lugar antes de assentar.
+fn emerge_ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    spring_ease(t * t)
+}
+
+fn spring_ease(t: f32) -> f32 {
+    const OVERSHOOT: f32 = 1.2;
+    let t = t.clamp(0.0, 1.0) - 1.0;
+    1.0 + (OVERSHOOT + 1.0) * t * t * t + OVERSHOOT * t * t
+}
 const BUBBLE_GAP: f32 = 8.0;
 /// Folga da região clicável da bolinha, para o antialias da borda.
 pub(crate) const BUBBLE_MARGIN: f32 = 2.0;
-const BUBBLE_SECS: f32 = 0.3;
+const BUBBLE_SECS: f32 = 0.42;
+/// Saindo da ilha, um pouco mais lenta: estica a ponte antes de se soltar.
+const BUBBLE_OUT_SECS: f32 = 0.52;
 /// Com o cursor em cima, a bolinha cresce como a ilha no hover.
 const BUBBLE_GROW: f32 = 6.0;
 const BUBBLE_HOVER_SECS: f32 = 0.15;
@@ -93,6 +137,9 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         frame.fill(&self.shape.path(bounds.width), color);
         if let Some((x0, side)) = self.bubble {
             frame.fill(&crate::native::bubble_path(x0, side, 0.0), color);
+        }
+        if let Some(neck) = &self.neck {
+            frame.fill(neck, color);
         }
         vec![frame.into_geometry()]
     }
@@ -220,6 +267,150 @@ mod tests {
                 "{timer} {agents} {media}"
             );
         }
+    }
+
+    #[test]
+    fn bubble_travels_into_the_pill_when_its_content_takes_the_pill() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        // Ilha parada no tamanho fechado, como na tela.
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // O timer acabou: a música, que estava na bolinha, volta para a pílula.
+        ilha.pill_shown = Some(Slot::Timer);
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = 1.0;
+        let start = Instant::now();
+        ilha.step(start);
+        assert_eq!(
+            ilha.pill_alpha(),
+            0.0,
+            "a música só entra quando a bolinha encosta"
+        );
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let (width, _) = ilha.anim.size();
+        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
+        let mut last = home;
+        for frame in 1..40 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert!(ilha.bubble_travel || ilha.bubble_kind.is_none());
+            match ilha.bubble_rect() {
+                Some((x0, side)) => {
+                    let center = x0 + side / 2.0;
+                    // Toma impulso (recua um pouco) e então vai para a pílula.
+                    assert!(
+                        center <= home + 0.08 * (home - spot),
+                        "recua pouco: {center} (de {home})"
+                    );
+                    last = center;
+                }
+                None => break,
+            }
+        }
+        let (width, _) = ilha.anim.size();
+        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
+        assert!(
+            last > spot - 1.0 && last < SURFACE.width / 2.0 + width / 2.0 - BUBBLE / 2.0,
+            "some dentro da pílula: {last} (canto {spot})"
+        );
+        for frame in 40..80 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        assert_eq!(ilha.bubble_kind, None);
+        assert!(!ilha.bubble_travel);
+        assert_eq!(ilha.pill_alpha(), 1.0, "a capa entra na pílula");
+    }
+
+    #[test]
+    fn a_leaving_bubble_melts_into_the_pill_edge_and_the_pill_pulses() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // Sem segunda atividade, a bolinha sobra e sai sem trocar de lugar.
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = 1.0;
+        let start = Instant::now();
+        ilha.step(start);
+        assert!(ilha.bubble_travel && ilha.travel_edge, "volta pela borda");
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let mut pulsed = false;
+        for frame in 1..60 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            pulsed |= ilha.pulse < 1.0;
+            if let Some((x0, side)) = ilha.bubble_rect() {
+                assert!(x0 + side / 2.0 <= home + 3.0, "não se afasta");
+            }
+        }
+        assert_eq!(ilha.bubble_kind, None);
+        assert!(pulsed, "a pílula reage");
+        assert_eq!(ilha.pulse, 1.0, "e assenta");
+    }
+
+    #[test]
+    fn a_bubble_leaving_the_island_starts_slow_and_settles() {
+        assert!(emerge_ease(0.0).abs() < 1e-6);
+        assert!(emerge_ease(0.15) < 0.15, "estica antes de se soltar");
+        let peak = (0..=100)
+            .map(|i| emerge_ease(i as f32 / 100.0))
+            .fold(0.0, f32::max);
+        assert!(peak > 1.0 && peak < 1.1, "passa um pouco: {peak}");
+        assert!((emerge_ease(1.0) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn turning_back_mid_way_or_a_pill_change_does_not_make_the_bubble_jump() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.pill_shown = ilha.pill_slot();
+        // Saindo pela borda, até a metade; agora ela não é mais pedida e volta.
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = 0.5;
+        ilha.bubble_travel = true;
+        ilha.travel_edge = true;
+        ilha.bubble_out = true;
+        let center = |ilha: &Ilha| {
+            ilha.bubble_rect()
+                .map(|(x0, side)| x0 + side / 2.0)
+                .unwrap()
+        };
+        let before = center(&ilha);
+        let start = Instant::now();
+        // Quadro sem tempo: só a virada, que não pode mover a bolinha (antes, ~14 px).
+        ilha.last_frame = Some(start);
+        ilha.step(start);
+        assert!(!ilha.bubble_out);
+        assert!((center(&ilha) - before).abs() <= 1.0, "virou sem saltar");
+        // O conteúdo da pílula muda sem troca de lugar: a viagem continua.
+        ilha.bubble_kind = Some(Bubble::Agents);
+        ilha.pill_shown = Some(Slot::Timer);
+        ilha.step(start + Duration::from_millis(16));
+        assert!(ilha.bubble_travel && ilha.travel_edge, "segue pela borda");
+    }
+
+    #[test]
+    fn a_notice_keeps_the_bubble_until_it_passes() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = 1.0;
+        ilha.notice = Some(Notice::Timer("Fim"));
+        assert_eq!(ilha.bubble_wanted(), Some(Bubble::Media), "fica no aviso");
+        ilha.bubble_kind = Some(Bubble::Agents);
+        assert_eq!(ilha.bubble_wanted(), None, "sem agents, não volta");
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.notice = None;
+        assert_eq!(ilha.bubble_wanted(), None, "depois, vai para a pílula");
     }
 
     #[test]
@@ -470,6 +661,18 @@ pub(crate) struct Ilha {
     /// Cursor sobre a bolinha (ela cresce, a pílula não) e o progresso disso.
     on_bubble: bool,
     bubble_hover: f32,
+    /// A bolinha está em movimento (toda entrada e saída dela é uma viagem).
+    bubble_travel: bool,
+    /// Viagem pela borda direita da ilha (nascer, sumir, abrir, fechar); senão,
+    /// pelo canto esquerdo da pílula, trocando de lugar com ela.
+    travel_edge: bool,
+    /// Direção da viagem: saindo da ilha (`emerge_ease`) ou entrando nela.
+    bubble_out: bool,
+    /// O que a pílula mostra e o progresso da entrada (1 = parada).
+    pill_shown: Option<Slot>,
+    pill_fade: f32,
+    /// Tempo do pulso da pílula (0..1); 1 = parado.
+    pulse: f32,
     last_frame: Option<Instant>,
     frame_period: f32,
     pub page: Page,
@@ -640,6 +843,12 @@ impl Ilha {
                 bubble_kind: None,
                 on_bubble: false,
                 bubble_hover: 0.0,
+                bubble_travel: false,
+                travel_edge: false,
+                bubble_out: false,
+                pill_shown: None,
+                pill_fade: 1.0,
+                pulse: 1.0,
                 last_frame: None,
                 frame_period: 1.0 / 60.0,
                 page: Page::Home,
@@ -1325,6 +1534,9 @@ impl Ilha {
         }
         // Sem o movimento do mouse (aberta ou sem bolinha), não vale mais.
         self.on_bubble = false;
+        // Abrindo, a bolinha entra na ilha que cresce; fechando, sai dela.
+        self.bubble_travel = true;
+        self.travel_edge = true;
         if let Some(native) = &mut self.native {
             native.set_open(open)?;
         }
@@ -1418,6 +1630,38 @@ impl Ilha {
     /// para a bolinha).
     fn compact_agents(&self) -> bool {
         self.timer.is_none() && self.agents.compact_active()
+    }
+
+    /// O que a pílula mostra agora; o aviso passa na frente de tudo.
+    fn pill_slot(&self) -> Option<Slot> {
+        if self.notice.is_some() {
+            Some(Slot::Notice)
+        } else if self.timer.is_some() {
+            Some(Slot::Timer)
+        } else if self.compact_agents() {
+            Some(Slot::Agents)
+        } else if self.pill_media() {
+            Some(Slot::Media)
+        } else if !self.tray.files.items.is_empty() {
+            Some(Slot::Tray)
+        } else {
+            None
+        }
+    }
+
+    /// Opacidade do conteúdo da pílula, entrando depois de uma troca.
+    fn pill_alpha(&self) -> f32 {
+        // Trocando de lugar com a bolinha, segue o movimento dela: o conteúdo
+        // aparece quando ela encosta, ou quando ela abre espaço saindo.
+        if self.bubble_travel && !self.travel_edge {
+            let s = crate::anim::smoothstep;
+            return if self.bubble_kind.map(Slot::from) == self.pill_shown {
+                1.0 - s(0.0, 0.3, self.bubble)
+            } else {
+                s(0.15, 0.6, self.bubble)
+            };
+        }
+        crate::anim::smoothstep(0.4, 1.0, self.pill_fade)
     }
 
     /// A pílula mostra a mídia: sem timer nem agents.
@@ -1559,6 +1803,9 @@ impl Ilha {
         self.anim.running()
             || self.reveal != if self.open { 1.0 } else { 0.0 }
             || self.bubble != self.bubble_target()
+            || self.pill_slot() != self.pill_shown
+            || self.pill_fade < 1.0
+            || self.pulse < 1.0
             || self.bubble_hover != if self.on_bubble { 1.0 } else { 0.0 }
     }
 
@@ -1573,11 +1820,19 @@ impl Ilha {
         }
     }
 
-    /// O que vai na bolinha: a segunda atividade, quando há duas. Um aviso na
-    /// pílula esconde a bolinha até passar.
+    /// O que vai na bolinha: a segunda atividade, quando há duas.
     fn bubble_wanted(&self) -> Option<Bubble> {
-        if self.open || self.fullscreen || self.notice.is_some() {
+        if self.open || self.fullscreen {
             return None;
+        }
+        // Com um aviso na pílula, a bolinha fica como está: quando ele passa,
+        // ela desliza para a pílula se o conteúdo dela for o próximo (ex.: o
+        // agent terminou e a música volta). Sumindo junto, ela não voltava.
+        if self.notice.is_some() {
+            return self.bubble_kind.filter(|kind| match kind {
+                Bubble::Media => self.compact_media().is_some(),
+                Bubble::Agents => self.agents.compact_active(),
+            });
         }
         bubble_for(
             self.timer.is_some(),
@@ -1586,19 +1841,53 @@ impl Ilha {
         )
     }
 
+    /// Quanto a bolinha já andou de dentro da ilha até o lugar dela (0..~1).
+    fn bubble_progress(&self) -> f32 {
+        if self.bubble_travel && self.bubble_out {
+            emerge_ease(self.bubble)
+        } else {
+            spring_ease(self.bubble)
+        }
+    }
+
     /// Posição (`x0`) e lado da bolinha agora, colada à direita da ilha.
     fn bubble_rect(&self) -> Option<(f32, f32)> {
-        self.bubble_kind?;
-        let p = crate::anim::smoothstep(0.0, 1.0, self.bubble);
+        let kind = self.bubble_kind?;
+        let p = self.bubble_progress();
         let grow = BUBBLE_GROW * crate::anim::smoothstep(0.0, 1.0, self.bubble_hover);
-        let side = ((BUBBLE + grow) * p).round();
+        // Fica inteira quase todo o caminho e só some já dentro da ilha.
+        let scale = crate::anim::smoothstep(0.0, 0.35, self.bubble);
+        let side = ((BUBBLE + grow) * scale).round();
         if side < 1.0 {
             return None;
         }
         let (width, _) = self.anim.size();
-        // Centro fixo: o círculo cresce no lugar.
-        let x0 = (SURFACE.width / 2.0 + width / 2.0 + BUBBLE_GAP + (BUBBLE - side) / 2.0).round();
-        Some((x0, side))
+        let home = SURFACE.width / 2.0 + width / 2.0 + BUBBLE_GAP + BUBBLE / 2.0;
+        // Sai de onde o conteúdo fica na pílula (`padding` 16 + metade do
+        // ícone) ou, pela borda, do mesmo recuo a partir da borda direita.
+        let inset = 16.0
+            + match kind {
+                Bubble::Media => 10.0,
+                Bubble::Agents => 20.0,
+            };
+        let spot = if self.travel_edge {
+            SURFACE.width / 2.0 + width / 2.0 - inset
+        } else {
+            SURFACE.width / 2.0 - width / 2.0 + inset
+        };
+        let center = spot + (home - spot) * p;
+        Some(((center - side / 2.0).round(), side))
+    }
+
+    /// Ponte líquida da bolinha viajando até a borda direita da ilha.
+    fn bubble_neck(&self) -> Option<iced::widget::canvas::Path> {
+        if !self.bubble_travel {
+            return None;
+        }
+        let (x0, side) = self.bubble_rect()?;
+        let shape = self.shape();
+        let edge = ((SURFACE.width - shape.width) / 2.0).round() + shape.width;
+        crate::native::bubble_neck(edge, x0, side, BUBBLE_GAP)
     }
 
     fn step(&mut self, now: Instant) {
@@ -1609,15 +1898,63 @@ impl Ilha {
         } else {
             (self.reveal - dt / REVEAL_OUT_SECS).max(0.0)
         };
-        if self.bubble_target() == 1.0 {
+        let slot = self.pill_slot();
+        if slot != self.pill_shown {
+            // Fechada, o conteúdo que troca de lugar com a pílula viaja em vez
+            // de sumir num lugar e surgir no outro.
+            // Nunca desliga uma viagem em curso: a bolinha saltaria.
+            let wanted = self.bubble_wanted().map(Slot::from);
+            let swap = !self.open
+                && ((slot.is_some() && self.bubble_kind.map(Slot::from) == slot)
+                    || (self.bubble_kind.is_none()
+                        && wanted.is_some()
+                        && wanted == self.pill_shown));
+            if swap {
+                self.bubble_travel = true;
+                self.travel_edge = false;
+            }
+            self.pill_shown = slot;
+            self.pill_fade = if slot.is_some() { 0.0 } else { 1.0 };
+        }
+        self.pill_fade = (self.pill_fade + dt / PILL_SWAP_SECS).min(1.0);
+        // Surgindo ou sumindo sem trocar de lugar, a bolinha nasce da borda
+        // direita da pílula (ou volta para ela), como uma gota se dividindo.
+        let target = self.bubble_target();
+        if !self.bubble_travel
+            && (self.bubble == 0.0 || self.bubble == 1.0)
+            && self.bubble != target
+        {
+            self.bubble_travel = true;
+            self.travel_edge = true;
+        }
+        // Virando no meio do caminho, troca de curva sem mudar a posição:
+        // `emerge_ease(b) == spring_ease(b²)`.
+        let out = target == 1.0;
+        if out != self.bubble_out {
+            self.bubble = if out {
+                self.bubble.sqrt()
+            } else {
+                self.bubble * self.bubble
+            };
+            self.bubble_out = out;
+        }
+        if out {
             self.bubble_kind = self.bubble_wanted();
-            self.bubble = (self.bubble + dt / BUBBLE_SECS).min(1.0);
+            self.bubble = (self.bubble + dt / BUBBLE_OUT_SECS).min(1.0);
         } else {
             self.bubble = (self.bubble - dt / BUBBLE_SECS).max(0.0);
             if self.bubble == 0.0 {
                 self.bubble_kind = None;
             }
         }
+        if self.bubble == 0.0 || self.bubble == 1.0 {
+            // Fundiu-se ou soltou-se da ilha fechada: a pílula reage.
+            if self.bubble_travel && !self.open && self.reveal == 0.0 {
+                self.pulse = 0.0;
+            }
+            self.bubble_travel = false;
+        }
+        self.pulse = (self.pulse + dt / PULSE_SECS).min(1.0);
         self.bubble_hover = if self.on_bubble {
             (self.bubble_hover + dt / BUBBLE_HOVER_SECS).min(1.0)
         } else {
@@ -1635,15 +1972,19 @@ impl Ilha {
     /// borda antiga sob a ilha depois de encolher.
     fn shape(&self) -> IslandShape {
         let (width, height) = self.anim.size();
+        // Pulso: incha e volta, em pares para o centro não cair em meio pixel.
+        let bulge = PULSE_GROW * (std::f32::consts::PI * self.pulse).sin();
+        let width = width + (bulge / 2.0).round() * 2.0;
         IslandShape { width, height }
     }
 
     fn layout(&mut self) -> Result<(), String> {
         let shape = self.shape();
         let bubble = self.bubble_rect();
+        let neck = self.bubble_neck();
         let hide = self.fullscreen && shape.height < 1.0;
         if let Some(native) = &mut self.native {
-            native.layout(shape, bubble, hide)?;
+            native.layout(shape, bubble, neck, hide)?;
         }
         Ok(())
     }
@@ -1756,6 +2097,7 @@ impl Ilha {
         let background = iced::widget::canvas(Island {
             shape: self.shape(),
             bubble: self.bubble_rect(),
+            neck: self.bubble_neck(),
             alpha: crate::anim::smoothstep(0.0, FADE_HEIGHT, height),
         })
         .width(Length::Fill)
@@ -1803,7 +2145,7 @@ impl Ilha {
         }
         // O aviso passa na frente do contador e do player, como no COSMIC.
         if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {
-            let opacity = (1.0 - reveal) * (height / CLOSED.1).min(1.0);
+            let opacity = (1.0 - reveal) * (height / CLOSED.1).min(1.0) * self.pill_alpha();
             let content = match notice {
                 Notice::Timer(text) => crate::view::timer_notice(text, opacity),
                 Notice::Agenda(alert) => crate::view::agenda_notice(alert, opacity),
@@ -1823,7 +2165,7 @@ impl Ilha {
             layers.push(
                 container(crate::view::countdown(
                     self,
-                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0) * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 // Altura atual: no hover (38 px) continua centrado.
@@ -1837,7 +2179,7 @@ impl Ilha {
             layers.push(
                 container(crate::view::compact_player(
                     self,
-                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0) * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 // Faixa fixa da ilha fechada: no hover ela cresce para baixo e
@@ -1852,7 +2194,7 @@ impl Ilha {
             layers.push(
                 container(crate::agents_panel::compact(
                     &self.agents,
-                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0) * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 .height(CLOSED.1)
@@ -1871,7 +2213,7 @@ impl Ilha {
             layers.push(
                 container(crate::view::compact_tray(
                     self,
-                    (1.0 - reveal) * (height / CLOSED.1).min(1.0),
+                    (1.0 - reveal) * (height / CLOSED.1).min(1.0) * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 .height(CLOSED.1)
@@ -1880,8 +2222,13 @@ impl Ilha {
             );
         }
         if let (Some(kind), Some((x0, side))) = (self.bubble_kind, self.bubble_rect()) {
-            // Conteúdo só com a bolinha quase inteira, como na pílula.
-            let alpha = crate::anim::smoothstep(0.6, 1.0, self.bubble);
+            // Pelo canto, o conteúdo vai junto e some só ao chegar.
+            let alpha = if self.travel_edge {
+                // Saindo da borda da ilha: aparece conforme sai de dentro dela.
+                crate::anim::smoothstep(0.4, 0.9, self.bubble_progress())
+            } else {
+                crate::anim::smoothstep(0.0, 0.3, self.bubble)
+            };
             let (content, page) = match kind {
                 Bubble::Media => (crate::view::bubble_media(self, alpha), Page::Media),
                 Bubble::Agents => (
