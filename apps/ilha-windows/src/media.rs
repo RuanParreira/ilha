@@ -25,7 +25,7 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Shell::{
     FOLDERID_AppsFolder, IShellItem, IShellItemImageFactory, KF_FLAG_DEFAULT,
-    SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
+    SHCreateItemFromParsingName, SHCreateItemInKnownFolder, SIGDN_NORMALDISPLAY, SIIGBF_ICONONLY,
 };
 use windows::core::{HSTRING, IUnknown, Interface, Owned};
 
@@ -699,12 +699,33 @@ fn read_shell_name(source: &str) -> Option<String> {
 }
 
 fn read_shell_art(source: &str) -> Option<Art> {
-    let factory = shell_app(source)?.cast::<IShellItemImageFactory>().ok()?;
-    // SAFETY: consulta somente o item registrado em AppsFolder; Owned libera o bitmap e o DC é liberado após a cópia.
-    let image = unsafe {
+    let image = shell_image(&shell_app(source)?, 224)?;
+    let mut art = prepare_art(trim_logo(&image)?);
+    art.is_app_icon = true;
+    Some(art)
+}
+
+/// Ícone do executável (`C:\...\chrome.exe`) para o mixer, em 48 px.
+pub fn exe_icon(path: &str) -> Option<Handle> {
+    // SAFETY: só cria o item do Shell para um caminho de arquivo.
+    let item: IShellItem =
+        unsafe { SHCreateItemFromParsingName(&HSTRING::from(path), None) }.ok()?;
+    let image = shell_image(&item, 48)?;
+    Some(Handle::from_rgba(
+        image.width(),
+        image.height(),
+        image.into_raw(),
+    ))
+}
+
+/// Ícone de um item do Shell com `side` px, em RGBA.
+fn shell_image(item: &IShellItem, side: i32) -> Option<image::RgbaImage> {
+    let factory = item.cast::<IShellItemImageFactory>().ok()?;
+    // SAFETY: consulta somente o item do Shell; Owned libera o bitmap e o DC é liberado após a cópia.
+    unsafe {
         let bitmap = Owned::new(
             factory
-                .GetImage(SIZE { cx: 224, cy: 224 }, SIIGBF_ICONONLY)
+                .GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY)
                 .ok()?,
         );
         let mut dimensions = BITMAP::default();
@@ -750,11 +771,8 @@ fn read_shell_art(source: &str) -> Option<Art> {
         if lines != height {
             return None;
         }
-        shell_bgra_image(width as u32, height as u32, bytes)?
-    };
-    let mut art = prepare_art(trim_logo(&image)?);
-    art.is_app_icon = true;
-    Some(art)
+        shell_bgra_image(width as u32, height as u32, bytes)
+    }
 }
 
 fn shell_bgra_image(width: u32, height: u32, mut bytes: Vec<u8>) -> Option<image::RgbaImage> {

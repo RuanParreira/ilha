@@ -3,25 +3,29 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{Datelike, Local, TimeDelta};
 use cosmic::Element;
-use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit, Wrapping};
+use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
 use cosmic::iced::{Alignment, Border, Color, Length};
 use cosmic::widget::{self, button, column, container, icon, row, text};
 
 use crate::app::{Ilha, Message, MixerTarget, Page};
 use crate::{calendar, media, timer, wave};
 
-const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
-const ORANGE: Color = Color::from_rgb(1.0, 0.58, 0.0);
-const GREEN: Color = Color::from_rgb(0.42, 0.85, 0.48);
-const TRAY_GAP: f32 = 8.0;
-/// Largura útil da fileira de cartões: painel menos os respiros laterais.
-const TRAY_VIEW: f32 = 672.0 - 32.0 - 16.0;
-const TRAY_TILE: f32 = 104.0;
-const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
+use crate::ds::{self, BLUE, GREEN, card, white};
+const TRAY_GAP: f32 = 10.0;
+const TRAY_TILE: f32 = 92.0;
+/// Cartões à vista na bandeja; o resto da largura é a área de soltar.
+const TRAY_SHOWN: usize = 4;
 
-fn white(alpha: f32) -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, alpha)
+/// Largura de `count` cartões lado a lado.
+fn tray_content(count: usize) -> f32 {
+    count as f32 * TRAY_TILE + count.saturating_sub(1) as f32 * TRAY_GAP
 }
+
+/// Largura da fileira à vista: até `TRAY_SHOWN` cartões.
+fn tray_view(count: usize) -> f32 {
+    tray_content(count.min(TRAY_SHOWN))
+}
+const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 
 fn label(value: impl Into<String>, size: u16, color: Color) -> Element<'static, Message> {
     text::body(value.into())
@@ -87,23 +91,6 @@ fn control(
     .into()
 }
 
-fn divider(alpha: f32) -> Element<'static, Message> {
-    divider_h(96.0, alpha)
-}
-
-fn divider_h(height: f32, alpha: f32) -> Element<'static, Message> {
-    container(widget::Space::new())
-        .width(1)
-        .height(height)
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(white(0.1 * alpha).into()),
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
 /// Abas do painel, numa camada própria: paradas e acesas durante a troca de página.
 pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let mut tabs = vec![
@@ -151,7 +138,8 @@ pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             ),
         );
     }
-    if ilha.page == Page::Tray && !ilha.tray.files.items.is_empty() {
+    // Com poucos arquivos, o × de cada um basta (mesma regra das tarefas).
+    if ilha.page == Page::Tray && ilha.tray.files.items.len() >= CLEAR_ALL_FROM {
         tabs.push(chip_action("Limpar", Message::TrayClear, false, alpha));
     }
     let tabs = row::with_children(tabs)
@@ -184,101 +172,104 @@ pub fn page(ilha: &Ilha, page: Page, alpha: f32) -> Element<'_, Message> {
     .into()
 }
 
+/// Aba Tarefas: cartão do resumo (aro verde com feitas/total e a ação de
+/// limpar) e cartão da lista, com o campo de adicionar em cima.
 fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let todo = &ilha.todo;
     let total = todo.items.len();
     let pending = todo.pending();
     let done = total - pending;
-    // Resumo à esquerda, como o player e o anel do timer nas outras páginas.
     let progress = if total == 0 {
         0.0
     } else {
         done as f32 / total as f32
     };
-    // Anel do mesmo tamanho do Timer, com as pendentes no meio.
     let ring = cosmic::iced::widget::stack(vec![
         cosmic::iced::widget::canvas(timer::Ring {
             fraction: progress,
-            color: Color { a: alpha, ..BLUE },
-            track: white(0.1 * alpha),
+            color: ds::tint(GREEN, alpha),
+            track: white(0.12 * alpha),
             width: 5.0,
         })
-        .width(112)
-        .height(112)
+        .width(TODO_RING)
+        .height(TODO_RING)
         .into(),
-        container(if pending == 0 {
-            // Nada pendente: um ✓, apagado com a lista vazia.
-            Element::from(
-                icon::from_svg_bytes(include_bytes!(
-                    "../../../data/icons/ilha-check-symbolic.svg"
-                ))
-                .icon()
-                .size(32)
-                .opacity(if total == 0 { 0.3 * alpha } else { alpha }),
+        container(if total == 0 {
+            tinted_icon(
+                include_bytes!("../../../data/icons/ilha-checkbox-symbolic.svg"),
+                22,
+                white(0.35),
+                alpha,
             )
         } else {
-            text::title1(pending.to_string())
-                .size(34)
-                .font(cosmic::font::bold())
-                .class(cosmic::theme::Text::Color(white(alpha)))
+            text::body(format!("{done}/{total}"))
+                .size(14)
+                .font(cosmic::font::semibold())
+                .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
                 .into()
         })
-        .center(112)
+        .center(TODO_RING)
         .into(),
     ]);
-    let mut info = vec![
-        label(
-            match pending {
-                0 => "Tarefas",
-                1 => "Pendente",
-                _ => "Pendentes",
-            },
-            15,
-            white(alpha),
-        ),
-        label(
-            match (total, done) {
-                (0, _) => "Lista vazia".to_owned(),
-                (t, d) if d == t => "Tudo feito".to_owned(),
-                (t, d) => format!("{d} de {t} feitas"),
-            },
-            12,
-            white(0.55 * alpha),
-        ),
-    ];
-    // Ações da lista ficam sob o contador, longe das abas.
-    let actions: Vec<Element<'_, Message>> = [
-        (done > 0).then(|| chip_action("Limpar feitas", Message::TodoClearDone, false, alpha)),
-        (total > 0).then(|| {
-            if todo.confirm_clear {
-                chip_action("Confirmar?", Message::TodoClearAll, true, alpha)
-            } else {
-                chip_action("Limpar tudo", Message::TodoClearAll, false, alpha)
-            }
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if !actions.is_empty() {
-        info.push(widget::Space::new().height(6).into());
-        info.push(row::with_children(actions).spacing(6).into());
-    }
-    let summary = row::with_children(vec![
+    let detail = match (total, pending) {
+        (0, _) => "lista vazia".to_owned(),
+        (_, 0) => "tudo feito".to_owned(),
+        (_, 1) => "1 aberta".to_owned(),
+        (_, n) => format!("{n} abertas"),
+    };
+    let mut summary = vec![
         ring.into(),
-        column::with_children(info)
-            .width(Length::Fill)
-            .spacing(4)
-            .into(),
-    ])
-    .spacing(14)
-    // Largura para os dois botões de limpar caberem lado a lado.
-    .width(320)
-    .align_y(Alignment::Center);
+        column::with_children(vec![
+            text::body("Tarefas")
+                .size(ds::TEXT_BODY)
+                .line_height(1.2)
+                .font(cosmic::font::semibold())
+                .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
+                .into(),
+            text::body(detail)
+                .size(ds::TEXT_SMALL)
+                .line_height(1.2)
+                .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
+                .into(),
+        ])
+        .align_x(Alignment::Center)
+        .into(),
+    ];
+    // Uma ação por vez: limpar as feitas (2 ou mais; uma só sai pelo ×);
+    // senão, com a lista grande, limpar tudo (confirma).
+    if done >= 2 {
+        summary.push(chip_action(
+            "Limpar feitas",
+            Message::TodoClearDone,
+            false,
+            alpha,
+        ));
+    } else if total >= CLEAR_ALL_FROM {
+        summary.push(if todo.confirm_clear {
+            chip_action("Confirmar?", Message::TodoClearAll, true, alpha)
+        } else {
+            chip_action("Limpar tudo", Message::TodoClearAll, false, alpha)
+        });
+    }
+    let left = ds::card(
+        column::with_children(summary)
+            .spacing(8)
+            .align_x(Alignment::Center),
+        alpha,
+    )
+    .width(TODO_LEFT)
+    .center_x(TODO_LEFT)
+    .center_y(Length::Fill);
     let input = pill(
         row::with_children(vec![
+            tinted_icon(
+                include_bytes!("../../../data/icons/ilha-plus-symbolic.svg"),
+                14,
+                white(0.5),
+                alpha,
+            ),
             field(
-                "Adicionar tarefa…",
+                "Adicionar tarefa",
                 &todo.draft,
                 Message::TodoDraft,
                 false,
@@ -288,6 +279,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .width(Length::Fill)
             .into(),
         ])
+        .spacing(4)
         .align_y(Alignment::Center)
         .into(),
         alpha,
@@ -296,13 +288,15 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let mut order: Vec<usize> = (0..total).collect();
     order.sort_by_key(|&index| todo.items[index].done);
     let list: Element<'_, Message> = if total == 0 {
-        empty_state(
-            include_bytes!("../../../data/icons/ilha-check-symbolic.svg"),
+        // Vazia: o convite no meio do cartão (sem outro painel dentro dele).
+        container(label(
             "Escreva acima e aperte Enter",
-            None,
-            Length::Fixed(TODO_LIST_HEIGHT),
-            alpha,
-        )
+            12,
+            white(0.45 * alpha),
+        ))
+        .center_x(Length::Fill)
+        .center_y(TODO_LIST_HEIGHT)
+        .into()
     } else {
         let scroll = widget::scrollable(
             column::with_children(
@@ -344,27 +338,31 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .into(),
         );
     }
-    container(
-        row::with_children(vec![
-            summary.into(),
-            divider_h(128.0, alpha),
-            column::with_children(right)
-                .spacing(10)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-        ])
-        .spacing(24)
-        .align_y(Alignment::Center),
-    )
+    row::with_children(vec![
+        left.into(),
+        ds::card(column::with_children(right).spacing(8), alpha)
+            .width(Length::Fill)
+            .into(),
+    ])
+    .spacing(ds::GAP)
     .height(Length::Fill)
     .into()
 }
 
+/// Conteúdo da aba Tarefas: campo (34) + 8 + lista, mais o PAD do cartão.
+pub const TODO_HEIGHT: f32 = 34.0 + 8.0 + TODO_LIST_HEIGHT + 2.0 * ds::PAD as f32;
+const TODO_RING: f32 = 64.0;
+/// "Limpar tudo" só com a lista grande: com poucas, apagar uma a uma basta.
+const CLEAR_ALL_FROM: usize = 5;
+const TODO_LEFT: f32 = 170.0;
+
+/// Altura do corpo do mixer: volume, saídas em até duas linhas de chips.
+pub const MIXER_HEIGHT: f32 = 174.0;
 const MIXER_ROW: f32 = 28.0;
 const MIXER_VISIBLE: usize = 4;
 
-/// Mixer: à esquerda o volume geral e a saída, à direita uma linha por app.
+/// Mixer: à esquerda o volume geral e as saídas, à direita uma linha por app,
+/// cada lado num cartão.
 fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let mixer = match &ilha.mixer {
         Some(Ok(mixer)) => mixer,
@@ -380,43 +378,79 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         _ => percent,
     };
     let system = dragged(&MixerTarget::System, mixer.percent);
-    let general = column::with_children(vec![
-        row::with_children(vec![
-            text::title3(format!("{system}%"))
-                .class(cosmic::theme::Text::Color(white(alpha)))
+    // Uma linha por chip que não cabe: com três saídas, quebra em duas.
+    let outputs = row::with_children(
+        mixer
+            .outputs
+            .iter()
+            .map(|output| output_chip(output, alpha))
+            .collect::<Vec<_>>(),
+    )
+    .spacing(6)
+    .wrap()
+    .vertical_spacing(6);
+    let dim = white(0.45 * alpha);
+    let general = card(
+        column::with_children(vec![
+            // Número e barra juntos: com a altura de linha padrão sobrava um vão.
+            column::with_children(vec![
+                row::with_children(vec![
+                    text::title3(format!("{system}%"))
+                        .line_height(1.1)
+                        .class(cosmic::theme::Text::Color(white(alpha)))
+                        .into(),
+                    text::caption("Geral")
+                        .size(11)
+                        .class(cosmic::theme::Text::Color(dim))
+                        .width(Length::Fill)
+                        .into(),
+                    mute_button(mixer.muted, MixerTarget::System, alpha),
+                ])
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+                wide_slider(system, mixer.muted, alpha),
+            ])
+            .spacing(4)
+            .into(),
+            text::caption("Saída")
+                .size(11)
+                .class(cosmic::theme::Text::Color(dim))
+                .into(),
+            // Até duas linhas de chips; com mais saídas, o resto rola.
+            widget::scrollable(outputs)
+                .direction(hidden_scrollbar())
+                .height(Length::Fixed(50.0))
                 .width(Length::Fill)
                 .into(),
-            mute_button(mixer.muted, MixerTarget::System, alpha),
         ])
-        .align_y(Alignment::Center)
-        .into(),
-        volume_slider(MixerTarget::System, system, 6.0, alpha),
-        text::caption(&mixer.device)
-            .size(11)
-            .class(cosmic::theme::Text::Color(white(0.45 * alpha)))
-            .ellipsize(ONE_LINE)
-            .into(),
-    ])
-    .spacing(6)
-    .width(190);
+        .spacing(8),
+        alpha,
+    )
+    .width(Length::Fixed(220.0));
     let apps: Element<'_, Message> = if mixer.apps.is_empty() {
         empty_state(
             include_bytes!("../../../data/icons/ilha-volume-symbolic.svg"),
             "Nenhum app tocando som",
             None,
-            Length::Fixed(MIXER_ROW * MIXER_VISIBLE as f32),
+            Length::Fill,
             alpha,
         )
     } else {
         let rows = mixer.apps.iter().map(|app| {
             let target = MixerTarget::App(app.name.clone());
             let percent = dragged(&target, app.percent);
+            let icon = app
+                .path
+                .as_ref()
+                .and_then(|path| ilha.mixer_icons.get(path).cloned().flatten());
             row::with_children(vec![
+                app_icon(icon, &app.name, alpha),
                 text::body(&app.name)
                     .size(13)
                     .class(cosmic::theme::Text::Color(white(alpha)))
                     .ellipsize(ONE_LINE)
-                    .width(110)
+                    .width(104)
                     .into(),
                 volume_slider(target.clone(), percent, 4.0, alpha),
                 text::caption(format!("{percent}%"))
@@ -452,11 +486,214 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 alpha,
             ));
         }
-        row::with_children(parts).spacing(6).into()
+        card(row::with_children(parts).spacing(6), alpha)
+            .center_y(Length::Fill)
+            .width(Length::Fill)
+            .into()
     };
-    row::with_children(vec![general.into(), divider(alpha), apps])
-        .spacing(24)
-        .align_y(Alignment::Center)
+    row::with_children(vec![general.into(), apps])
+        .spacing(12)
+        .height(Length::Fill)
+        .into()
+}
+
+/// Uma saída de áudio, com ícone e nome; a atual em destaque.
+fn output_chip(output: &crate::audio::Output, alpha: f32) -> Element<'_, Message> {
+    let svg: &'static [u8] = match output.kind {
+        crate::audio::OutputKind::Headphones => {
+            include_bytes!("../../../data/icons/ilha-headphones-symbolic.svg")
+        }
+        crate::audio::OutputKind::Display => {
+            include_bytes!("../../../data/icons/ilha-display-symbolic.svg")
+        }
+        crate::audio::OutputKind::Speakers => {
+            include_bytes!("../../../data/icons/ilha-volume-symbolic.svg")
+        }
+    };
+    let current = output.current;
+    let ink = if current { Color::BLACK } else { white(0.7) };
+    let glyph = tinted_icon(svg, 12, ink, alpha);
+    let name = text::caption(&output.short)
+        .size(11)
+        .class(cosmic::theme::Text::Color(Color {
+            a: ink.a * alpha,
+            ..ink
+        }))
+        .ellipsize(ONE_LINE);
+    let style = move |highlighted: bool| button::Style {
+        background: Some(if current {
+            white(alpha).into()
+        } else {
+            white(if highlighted { 0.16 } else { 0.08 } * alpha).into()
+        }),
+        border_radius: 11.0.into(),
+        ..Default::default()
+    };
+    // Centrado na altura, mais 1 px para baixo: a Poppins reserva espaço para
+    // as pernas das letras e o conteúdo ficava 1 px acima do meio (medido).
+    button::custom(
+        container(
+            row::with_children(vec![glyph, name.into()])
+                .spacing(5)
+                .align_y(Alignment::Center),
+        )
+        .padding(cosmic::iced::padding::top(2))
+        .center_y(Length::Fill),
+    )
+    .height(22)
+    .padding([0, 9])
+    .on_press_maybe((!current).then(|| Message::MixerOutput(output.id.clone())))
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| style(false)),
+        disabled: Box::new(move |_| style(false)),
+        hovered: Box::new(move |_, _| style(true)),
+        pressed: Box::new(move |_, _| style(true)),
+    })
+    .into()
+}
+
+/// Ícone simbólico pintado com `color` (o tiny-skia ignora o alpha da cor;
+/// o fade vem da opacidade).
+pub(crate) fn tinted_icon(
+    svg: &'static [u8],
+    size: u16,
+    color: Color,
+    alpha: f32,
+) -> Element<'static, Message> {
+    let mut handle = icon::from_svg_bytes(svg);
+    handle.symbolic = true;
+    handle
+        .icon()
+        .size(size)
+        .class(cosmic::theme::Svg::Custom(Rc::new(move |_| {
+            cosmic::iced::widget::svg::Style {
+                color: Some(Color { a: 1.0, ..color }),
+            }
+        })))
+        .opacity(color.a * alpha)
+        .into()
+}
+
+/// Ícone do app no mixer; sem ícone, a inicial num quadradinho.
+fn app_icon(
+    icon: Option<cosmic::iced::widget::image::Handle>,
+    name: &str,
+    alpha: f32,
+) -> Element<'static, Message> {
+    match icon {
+        Some(handle) => widget::image(handle)
+            .width(Length::Fixed(18.0))
+            .height(Length::Fixed(18.0))
+            .opacity(alpha)
+            .into(),
+        None => container(
+            text::caption(
+                name.chars()
+                    .next()
+                    .unwrap_or('?')
+                    .to_uppercase()
+                    .to_string(),
+            )
+            .size(10)
+            .class(cosmic::theme::Text::Color(white(0.8 * alpha))),
+        )
+        .center_x(Length::Fixed(18.0))
+        .center_y(Length::Fixed(18.0))
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(white(0.12 * alpha).into()),
+                border: Border {
+                    radius: 5.0.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into(),
+    }
+}
+
+/// Volume geral: barra larga preenchida até o volume, sem ponto para arrastar
+/// (arrasta-se em qualquer lugar da barra). Mudo, o preenchimento apaga.
+/// Desenhada à parte, com um slider invisível por cima: o trilho do slider
+/// sai em dois pedaços arredondados, com um vão no meio.
+fn wide_slider(percent: u8, muted: bool, alpha: f32) -> Element<'static, Message> {
+    let pill = move |color: Color| {
+        move |_: &cosmic::Theme| container::Style {
+            background: Some(color.into()),
+            border: Border {
+                radius: 13.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    };
+    let fill = white(if muted { 0.35 } else { 1.0 } * alpha);
+    let bar = container(
+        row::with_children(vec![
+            container(widget::Space::new())
+                .width(Length::FillPortion(u16::from(percent)))
+                .height(Length::Fill)
+                .class(cosmic::theme::Container::custom(pill(fill)))
+                .into(),
+            widget::Space::new()
+                .width(Length::FillPortion(u16::from(100 - percent.min(100))))
+                .into(),
+        ])
+        .height(Length::Fill),
+    )
+    .width(Length::Fill)
+    .height(26.0)
+    .class(cosmic::theme::Container::custom(pill(white(0.12 * alpha))));
+    let style = move |_: &cosmic::Theme| cosmic::iced::widget::slider::Style {
+        rail: cosmic::iced::widget::slider::Rail {
+            backgrounds: (Color::TRANSPARENT.into(), Color::TRANSPARENT.into()),
+            width: 26.0,
+            border: Border::default(),
+        },
+        handle: cosmic::iced::widget::slider::Handle {
+            shape: cosmic::iced::widget::slider::HandleShape::Rectangle {
+                height: 0,
+                width: 0,
+                border_radius: 0.0.into(),
+            },
+            background: Color::TRANSPARENT.into(),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+        breakpoint: cosmic::iced::widget::slider::Breakpoint {
+            color: Color::TRANSPARENT,
+        },
+    };
+    let slider = widget::slider(0..=100u8, percent, |value| {
+        Message::MixerVolume(MixerTarget::System, value)
+    })
+    .on_release(Message::MixerReleased)
+    .height(26.0)
+    .width(Length::Fill)
+    .class(cosmic::theme::iced::Slider::Custom {
+        active: Rc::new(style),
+        hovered: Rc::new(style),
+        dragging: Rc::new(style),
+    });
+    // Ícone de som dentro da barra: preto sobre o preenchimento, claro sobre
+    // o fundo quando o volume é baixo demais para cobri-lo.
+    let svg: &'static [u8] = if muted {
+        include_bytes!("../../../data/icons/ilha-volume-muted-symbolic.svg")
+    } else {
+        include_bytes!("../../../data/icons/ilha-volume-symbolic.svg")
+    };
+    let ink = if percent >= 15 && !muted {
+        Color::BLACK
+    } else {
+        white(0.7)
+    };
+    let glyph = container(tinted_icon(svg, 16, ink, alpha))
+        .padding([0, 9])
+        .center_y(Length::Fixed(26.0));
+    cosmic::iced::widget::stack(vec![bar.into(), glyph.into(), slider.into()])
+        .width(Length::Fill)
+        .height(26.0)
         .into()
 }
 
@@ -523,7 +760,7 @@ fn mute_button(muted: bool, target: MixerTarget, alpha: f32) -> Element<'static,
     .into()
 }
 
-const TODO_ROW_HEIGHT: f32 = 32.0;
+const TODO_ROW_HEIGHT: f32 = 30.0;
 const TODO_ROW_GAP: f32 = 3.0;
 const TODO_VISIBLE: usize = 3;
 /// Exatamente `TODO_VISIBLE` linhas: dá para saber quando há mais para rolar.
@@ -621,29 +858,70 @@ fn chip_action(
     } else {
         white(0.75 * alpha)
     };
-    button::custom(label(title, 11, text))
-        .padding([4, 12])
-        .on_press(action)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| look(0.07)),
-            disabled: Box::new(move |_| look(0.07)),
-            hovered: Box::new(move |_, _| look(0.13)),
-            pressed: Box::new(move |_, _| look(0.18)),
-        })
-        .into()
+    button::custom(
+        container(label(title, 11, text))
+            .padding(cosmic::iced::padding::top(2))
+            .center_y(Length::Fill),
+    )
+    .height(24)
+    .padding([0, 12])
+    .on_press(action)
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| look(0.07)),
+        disabled: Box::new(move |_| look(0.07)),
+        hovered: Box::new(move |_, _| look(0.13)),
+        pressed: Box::new(move |_, _| look(0.18)),
+    })
+    .into()
+}
+
+/// Título da tarefa; feita, sai apagado e riscado. O renderer não risca
+/// texto, então o risco é uma linha de 1 px por cima, da largura do texto.
+fn task_title(title: &str, done: bool, alpha: f32) -> Element<'_, Message> {
+    let ink = white(if done { 0.35 } else { 0.95 } * alpha);
+    if !done {
+        return text::body(title)
+            .size(13)
+            .class(cosmic::theme::Text::Color(ink))
+            .ellipsize(ONE_LINE)
+            .width(Length::Fill)
+            .into();
+    }
+    // O texto dita o tamanho da pilha; a linha fica no meio da altura.
+    let strike = container(
+        container(widget::Space::new())
+            .width(Length::Fill)
+            .height(1)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    background: Some(ink.into()),
+                    ..Default::default()
+                }
+            })),
+    )
+    .padding(cosmic::iced::padding::top(1))
+    .center_y(Length::Fill);
+    container(cosmic::iced::widget::stack(vec![
+        text::body(title)
+            .size(13)
+            .class(cosmic::theme::Text::Color(ink))
+            .into(),
+        strike.into(),
+    ]))
+    .width(Length::Fill)
+    .clip(true)
+    .into()
 }
 
 fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, Message> {
     let done = task.done;
     // Marcador redondo: vazado pendente; azul com ✓ quando feita.
     let mark = container(if done {
-        Element::from(
-            icon::from_svg_bytes(include_bytes!(
-                "../../../data/icons/ilha-check-symbolic.svg"
-            ))
-            .icon()
-            .size(12)
-            .opacity(alpha),
+        tinted_icon(
+            include_bytes!("../../../data/icons/ilha-check-symbolic.svg"),
+            11,
+            GREEN,
+            alpha,
         )
     } else {
         widget::Space::new().into()
@@ -654,7 +932,7 @@ fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, M
     .align_y(Alignment::Center)
     .class(cosmic::theme::Container::custom(move |_| {
         container::Style {
-            background: done.then(|| Color { a: alpha, ..BLUE }.into()),
+            background: done.then(|| ds::tint(GREEN, 0.35 * alpha).into()),
             border: Border {
                 radius: 9.0.into(),
                 width: if done { 0.0 } else { 1.5 },
@@ -669,20 +947,10 @@ fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, M
         ..Default::default()
     };
     let toggle = button::custom(
-        row::with_children(vec![
-            mark.into(),
-            text::body(&task.title)
-                .size(13)
-                .class(cosmic::theme::Text::Color(white(
-                    if done { 0.35 } else { 0.95 } * alpha,
-                )))
-                .ellipsize(ONE_LINE)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .height(Length::Fill),
+        row::with_children(vec![mark.into(), task_title(&task.title, done, alpha)])
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .height(Length::Fill),
     )
     .padding([0, 10])
     .height(TODO_ROW_HEIGHT)
@@ -706,21 +974,56 @@ fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, M
 
 fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let count = ilha.tray.files.items.len();
-    let inside: Element<'_, Message> = if count == 0 {
-        empty_state(
-            include_bytes!("../../../data/icons/ilha-tray-symbolic.svg"),
-            if ilha.tray.hovered {
-                "Solte para guardar aqui"
+    // Área de soltar tracejada: o cartão inteiro vazio, ao lado dos arquivos
+    // quando há algum. Azul enquanto um arquivo passa por cima.
+    let drop = cosmic::iced::widget::stack(vec![
+        cosmic::iced::widget::canvas(crate::tray_core::DropZone {
+            color: if ilha.tray.hovered {
+                Color { a: alpha, ..BLUE }
             } else {
-                "Arraste arquivos até a ilha"
+                white(0.15 * alpha)
             },
-            None,
-            Length::Fill,
-            alpha,
+            radius: if count == 0 {
+                ds::RADIUS_CARD
+            } else {
+                ds::RADIUS_TILE
+            },
+        })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into(),
+        container(
+            row::with_children(vec![
+                tinted_icon(
+                    include_bytes!("../../../data/icons/ilha-download-symbolic.svg"),
+                    16,
+                    white(ds::INK_DIM),
+                    alpha,
+                ),
+                label(
+                    if ilha.tray.hovered {
+                        "Solte para guardar"
+                    } else if count == 0 {
+                        "Arraste arquivos até a ilha"
+                    } else {
+                        "Solte aqui para guardar"
+                    },
+                    12,
+                    white(ds::INK_DIM * alpha),
+                ),
+            ])
+            .spacing(8)
+            .align_y(Alignment::Center),
         )
-    } else {
-        // Todos os cartões numa fileira que rola para o lado (a roda do mouse
-        // também rola); antes os mais antigos viravam só um "+N" inacessível.
+        .center(Length::Fill)
+        .into(),
+    ])
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let mut row_parts: Vec<Element<'_, Message>> = Vec::new();
+    if count > 0 {
+        // Fileira de até TRAY_SHOWN cartões; com mais, rola para o lado (a roda
+        // do mouse também rola).
         let tiles: Vec<Element<'_, Message>> = ilha
             .tray
             .files
@@ -738,7 +1041,8 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 let x = viewport.relative_offset().x;
                 Message::TrayScrolled(if x.is_finite() { x } else { 0.0 })
             })
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .height(Length::Fill);
         // Seleção por área por dentro da mouse_area: a do libcosmic captura todo
         // clique, e o vazio da fileira é onde o retângulo começa.
         let strip = crate::lasso::lasso(strip.into(), alpha);
@@ -748,9 +1052,8 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 cosmic::iced::mouse::ScrollDelta::Pixels { x, y } => -(x + y),
             })
         });
-
-        let content = count as f32 * TRAY_TILE + (count.saturating_sub(1)) as f32 * TRAY_GAP;
-        let visible = TRAY_VIEW / content;
+        let view = tray_view(count);
+        let visible = view / tray_content(count);
         let mut parts = vec![strip.into()];
         if visible < 1.0 {
             parts.push(scroll_bar(
@@ -761,35 +1064,21 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 alpha,
             ));
         }
-        column::with_children(parts).spacing(6).into()
-    };
-    let zone = cosmic::iced::widget::stack(vec![
-        cosmic::iced::widget::canvas(crate::tray_core::DropZone {
-            color: if ilha.tray.hovered {
-                Color { a: alpha, ..BLUE }
-            } else {
-                Color::TRANSPARENT
-            },
-            radius: 14.0,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into(),
-        container(inside)
-            .padding([0, if count == 0 { 0 } else { 8 }])
-            .width(Length::Fill)
+        row_parts.push(
+            column::with_children(parts)
+                .spacing(6)
+                .width(view)
+                .height(Length::Fill)
+                .into(),
+        );
+    }
+    row_parts.push(drop.into());
+    let mut content = vec![
+        row::with_children(row_parts)
+            .spacing(ds::GAP)
             .height(Length::Fill)
-            .align_x(if count == 0 {
-                Alignment::Center
-            } else {
-                Alignment::Start
-            })
-            .align_y(Alignment::Center)
             .into(),
-    ])
-    .width(Length::Fill)
-    .height(Length::Fill);
-    let mut content = vec![zone.into()];
+    ];
     if let Some(error) = &ilha.tray.error {
         content.push(
             text::caption(error)
@@ -799,33 +1088,72 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .into(),
         );
     }
-    column::with_children(content)
-        .spacing(4)
-        .height(Length::Fill)
-        .into()
+    let content = column::with_children(content).spacing(4);
+    // Vazia, o próprio tracejado é a borda: sem cartão em volta.
+    if count == 0 {
+        content.height(Length::Fill).into()
+    } else {
+        card(content, alpha).into()
+    }
 }
 
-/// Ícones próprios da bandeja: mesma folha cinza para todos, com o desenho
-/// do tipo; os do tema vinham com cara de Linux e não combinavam entre si.
+/// Ícones próprios da bandeja: traço fino com a cor do tipo (vermelho PDF,
+/// azul imagem, âmbar compactado...); os do tema tinham cara de Linux.
 fn file_icon(name: &str, size: u16, alpha: f32) -> Element<'static, Message> {
-    let svg: &'static [u8] = match name {
-        "folder" => include_bytes!("../../../data/icons/tray/folder.svg"),
-        "application-pdf" => include_bytes!("../../../data/icons/tray/pdf.svg"),
-        "image-x-generic" => include_bytes!("../../../data/icons/tray/image.svg"),
-        "audio-x-generic" => include_bytes!("../../../data/icons/tray/audio.svg"),
-        "video-x-generic" => include_bytes!("../../../data/icons/tray/video.svg"),
-        "package-x-generic" => include_bytes!("../../../data/icons/tray/archive.svg"),
-        "text-x-script" => include_bytes!("../../../data/icons/tray/code.svg"),
-        "x-office-document" => include_bytes!("../../../data/icons/tray/document.svg"),
-        "x-office-spreadsheet" => include_bytes!("../../../data/icons/tray/sheet.svg"),
-        "x-office-presentation" => include_bytes!("../../../data/icons/tray/slides.svg"),
-        _ => include_bytes!("../../../data/icons/tray/text.svg"),
+    let rgb = |hex: u32| {
+        Color::from_rgb8(
+            (hex >> 16) as u8,
+            (hex >> 8 & 0xff) as u8,
+            (hex & 0xff) as u8,
+        )
     };
-    icon::from_svg_bytes(svg)
-        .icon()
-        .size(size)
-        .opacity(alpha)
-        .into()
+    let (svg, color): (&'static [u8], Color) = match name {
+        "folder" => (
+            include_bytes!("../../../data/icons/tray/folder.svg"),
+            rgb(0xfac775),
+        ),
+        "application-pdf" => (
+            include_bytes!("../../../data/icons/tray/pdf.svg"),
+            rgb(0xf09595),
+        ),
+        "image-x-generic" => (
+            include_bytes!("../../../data/icons/tray/image.svg"),
+            rgb(0x85b7eb),
+        ),
+        "audio-x-generic" => (
+            include_bytes!("../../../data/icons/tray/audio.svg"),
+            rgb(0xed93b1),
+        ),
+        "video-x-generic" => (
+            include_bytes!("../../../data/icons/tray/video.svg"),
+            rgb(0xafa9ec),
+        ),
+        "package-x-generic" => (
+            include_bytes!("../../../data/icons/tray/archive.svg"),
+            rgb(0xfac775),
+        ),
+        "text-x-script" => (
+            include_bytes!("../../../data/icons/tray/code.svg"),
+            rgb(0x5dcaa5),
+        ),
+        "x-office-document" => (
+            include_bytes!("../../../data/icons/tray/document.svg"),
+            rgb(0x85b7eb),
+        ),
+        "x-office-spreadsheet" => (
+            include_bytes!("../../../data/icons/tray/sheet.svg"),
+            rgb(0x97c459),
+        ),
+        "x-office-presentation" => (
+            include_bytes!("../../../data/icons/tray/slides.svg"),
+            rgb(0xf0997b),
+        ),
+        _ => (
+            include_bytes!("../../../data/icons/tray/text.svg"),
+            white(0.7),
+        ),
+    };
+    tinted_icon(svg, size, color, alpha)
 }
 
 fn tray_tile(path: &std::path::Path, selected: bool, alpha: f32) -> Element<'static, Message> {
@@ -834,73 +1162,42 @@ fn tray_tile(path: &std::path::Path, selected: bool, alpha: f32) -> Element<'sta
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned();
-    let icon_name = crate::tray_core::icon_name(path);
-    let kind = if icon_name == "folder" {
-        "Pasta".into()
-    } else {
-        path.extension().map_or_else(
-            || "Arquivo".into(),
-            |ext| ext.to_string_lossy().to_uppercase(),
-        )
-    };
-    // Etiqueta do tipo e × na mesma linha: alinhados por construção.
-    let header = row::with_children(vec![
-        container(label(kind, 9, white(0.55 * alpha)))
-            .padding([0, 6])
-            .height(18)
-            .align_y(Alignment::Center)
-            .class(cosmic::theme::Container::custom(move |_| {
-                container::Style {
-                    background: Some(white(0.07 * alpha).into()),
-                    border: Border {
-                        radius: 4.0.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            }))
+    let body = column::with_children(vec![
+        file_icon(crate::tray_core::icon_name(path), 24, alpha),
+        text::caption(name)
+            .size(ds::TEXT_SMALL)
+            .line_height(1.2)
+            .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
+            .ellipsize(ONE_LINE)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
             .into(),
-        widget::Space::new().width(Length::Fill).into(),
-        // × desenhado em SVG e sem fundo: o caractere "×" fica fora do centro da fonte.
+    ])
+    .spacing(6)
+    .width(Length::Fill)
+    .align_x(Alignment::Center);
+    // × no canto, por cima: o conteúdo fica centrado no cartão inteiro.
+    let remove = container(
         button::custom(
             icon::from_svg_bytes(include_bytes!(
                 "../../../data/icons/ilha-close-symbolic.svg"
             ))
             .icon()
-            .size(14)
-            .opacity(0.6 * alpha),
+            .size(9)
+            .opacity(0.45 * alpha),
         )
-        .padding(2)
+        .padding(6)
         .on_press(Message::TrayRemove(path.to_owned()))
-        .class(cosmic::theme::Button::Transparent)
-        .into(),
-    ])
-    .height(18)
-    .align_y(Alignment::Center);
-    let tile = column::with_children(vec![
-        header.into(),
-        file_icon(icon_name, 36, alpha),
-        text::caption(name)
-            .size(11)
-            .class(cosmic::theme::Text::Color(white(alpha)))
-            .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(2)))
-            // Nomes sem espaço (Foto_da_viagem_17.jpg) quebram por letra, não estouram.
-            .wrapping(Wrapping::WordOrGlyph)
-            .align_x(Alignment::Center)
-            .width(Length::Fill)
-            .height(30)
-            .into(),
-    ])
-    .spacing(3)
-    .width(Length::Fill)
-    .align_x(Alignment::Center);
-    // 102 + a barra de rolagem (6 + 3) cabem nos 112 do conteúdo da página.
+        .class(cosmic::theme::Button::Transparent),
+    )
+    .align_right(Length::Fill)
+    .align_top(Length::Fill);
+    let tile = cosmic::iced::widget::stack(vec![
+        container(body).padding([0, 8]).center(Length::Fill).into(),
+        remove.into(),
+    ]);
     crate::file_drag::source(
-        container(tile)
-            .padding([6, 8])
-            .width(TRAY_TILE)
-            .height(102)
-            .into(),
+        container(tile).width(TRAY_TILE).height(Length::Fill).into(),
         path.to_owned(),
         selected,
         alpha,
@@ -915,8 +1212,7 @@ pub fn lasso_hits(count: usize, scroll: f32, from: f32, to: f32) -> Vec<usize> {
     if high - low < 1.0 {
         return Vec::new();
     }
-    let content = count as f32 * TRAY_TILE + count.saturating_sub(1) as f32 * TRAY_GAP;
-    let offset = scroll.clamp(0.0, 1.0) * (content - TRAY_VIEW).max(0.0);
+    let offset = scroll.clamp(0.0, 1.0) * (tray_content(count) - tray_view(count)).max(0.0);
     (0..count)
         .filter(|&index| {
             let left = index as f32 * (TRAY_TILE + TRAY_GAP) - offset;
@@ -945,22 +1241,53 @@ pub fn compact_tray(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
     .into()
 }
 
+/// Início: player, semana e atalhos, cada um num cartão do design system.
+// Capa do tamanho do conteúdo do cartão (124 da página menos o PAD).
+const HOME_ART: f32 = 96.0;
+const HOME_WEEK: f32 = 216.0;
+const HOME_SHORTCUTS: f32 = 124.0;
+// Ícone dos atalhos: da altura do título com o detalhe.
+const HOME_GLYPH: f32 = 24.0;
+
 fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
-    let player = home_player(ilha, alpha);
     let today = Local::now().date_naive();
     let days: Vec<Element<'static, Message>> = (-3i64..=3)
         .map(|offset| {
             let day = today + TimeDelta::days(offset);
-            let fade = [1.0, 0.75, 0.5, 0.25][offset.unsigned_abs() as usize];
-            let color = if offset == 0 {
-                Color { a: alpha, ..BLUE }
+            let is_today = offset == 0;
+            let weekend = matches!(day.weekday(), chrono::Weekday::Sat | chrono::Weekday::Sun);
+            let ink = if is_today {
+                white(alpha)
             } else {
-                white(fade * alpha)
+                white(if weekend { ds::INK_FAINT } else { 0.9 } * alpha)
             };
-            let marked = offset == 0 || ilha.calendar.agenda.has(day);
+            let number = container(
+                text::body(day.day().to_string())
+                    .size(14)
+                    .font(if is_today {
+                        cosmic::font::semibold()
+                    } else {
+                        cosmic::font::default()
+                    })
+                    .class(cosmic::theme::Text::Color(ink)),
+            )
+            .center_x(28)
+            .center_y(28)
+            .class(cosmic::theme::Container::custom(move |_| {
+                container::Style {
+                    background: is_today.then(|| ds::tint(BLUE, alpha).into()),
+                    border: Border {
+                        radius: 14.0.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }));
+            // Pontinho nos dias com compromisso.
+            let marked = !is_today && ilha.calendar.agenda.has(day);
             let dot = container(widget::Space::new()).width(4).height(4).class(
                 cosmic::theme::Container::custom(move |_| container::Style {
-                    background: marked.then(|| color.into()),
+                    background: marked.then(|| ds::tint(BLUE, alpha).into()),
                     border: Border {
                         radius: 2.0.into(),
                         ..Default::default()
@@ -968,59 +1295,157 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                     ..Default::default()
                 }),
             );
+            // Ponto dentro da célula, embaixo do número: numa linha própria
+            // ele empurrava os dias para cima.
+            let cell = cosmic::iced::widget::stack(vec![
+                number.into(),
+                container(dot)
+                    .width(28)
+                    .height(28)
+                    .padding(cosmic::iced::padding::bottom(2))
+                    .align_x(Alignment::Center)
+                    .align_y(Alignment::End)
+                    .into(),
+            ]);
             column::with_children(vec![
                 label(
                     calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize],
-                    10,
-                    color,
+                    ds::TEXT_SMALL,
+                    if is_today {
+                        ds::tint(BLUE, alpha)
+                    } else {
+                        white(ds::INK_FAINT * alpha)
+                    },
                 ),
-                container(label(
-                    day.day().to_string(),
-                    if offset == 0 { 20 } else { 14 },
-                    color,
-                ))
-                .height(26)
-                .align_y(Alignment::Center)
-                .into(),
-                dot.into(),
+                cell.into(),
             ])
-            .spacing(2)
+            .spacing(4)
             .width(Length::Fill)
             .align_x(Alignment::Center)
             .into()
         })
         .collect();
-    let dates = column::with_children(vec![
-        text::title3(format!("{}.", calendar::short_month(today)))
-            .font(cosmic::font::bold())
-            .class(cosmic::theme::Text::Color(white(alpha)))
-            .into(),
+    let month = calendar::MONTHS[today.month0() as usize];
+    let month = month[..1].to_uppercase() + &month[1..];
+    let summary = match ilha.calendar.agenda.on(today).count() {
+        0 => "sem compromissos".to_owned(),
+        1 => "1 hoje".to_owned(),
+        n => format!("{n} hoje"),
+    };
+    let week = column::with_children(vec![
+        // Mês com o resumo do dia embaixo: lado a lado não cabem na Poppins.
+        column::with_children(vec![
+            text::body(month)
+                .size(ds::TEXT_TITLE)
+                .line_height(1.2)
+                .font(cosmic::font::semibold())
+                .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
+                .into(),
+            text::body(summary)
+                .size(ds::TEXT_SMALL)
+                .line_height(1.2)
+                .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
+                .into(),
+        ])
+        .into(),
+        widget::Space::new().height(Length::Fill).into(),
         row::with_children(days).into(),
+    ]);
+
+    // Atalhos: timer (com o tempo que falta) e tarefas (quantas abertas).
+    let (timer_title, timer_detail) = match ilha.timer {
+        Some(timer) => (
+            match timer.kind {
+                timer::Kind::Plain => "Timer",
+                timer::Kind::Focus => "Foco",
+                timer::Kind::Break => "Pausa",
+            },
+            timer::fmt(timer.left(SystemTime::now())),
+        ),
+        None => ("Timer", "iniciar".to_owned()),
+    };
+    let pending = ilha.todo.pending();
+    let shortcut =
+        |glyph: Element<'static, Message>, title: &'static str, detail: String, page: Page| {
+            ds::shortcut(
+                row::with_children(vec![
+                    glyph,
+                    // Linhas coladas, como no mockup: a altura de linha
+                    // padrão deixava um vão entre título e detalhe.
+                    column::with_children(vec![
+                        text::body(title)
+                            .size(ds::TEXT_BODY)
+                            .line_height(1.2)
+                            .font(cosmic::font::semibold())
+                            .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
+                            .into(),
+                        text::body(detail)
+                            .size(ds::TEXT_SMALL)
+                            .line_height(1.2)
+                            .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
+                            .ellipsize(ONE_LINE)
+                            .into(),
+                    ])
+                    .into(),
+                ])
+                .spacing(10)
+                .height(Length::Fill)
+                .align_y(Alignment::Center),
+                Message::Page(page),
+                alpha,
+            )
+            .into()
+        };
+    let timer_glyph = match ilha.timer {
+        Some(timer) => cosmic::iced::widget::canvas(timer::Ring {
+            fraction: timer.fraction_left(SystemTime::now()),
+            color: ds::tint(timer_color(timer.kind), alpha),
+            track: white(0.12 * alpha),
+            width: 2.5,
+        })
+        .width(HOME_GLYPH)
+        .height(HOME_GLYPH)
+        .into(),
+        None => tinted_icon(
+            include_bytes!("../../../data/icons/ilha-alarm-symbolic.svg"),
+            HOME_GLYPH as u16,
+            white(ds::INK),
+            alpha,
+        ),
+    };
+    let shortcuts = column::with_children(vec![
+        shortcut(timer_glyph, timer_title, timer_detail, Page::Timer),
+        shortcut(
+            tinted_icon(
+                include_bytes!("../../../data/icons/ilha-checkbox-symbolic.svg"),
+                HOME_GLYPH as u16,
+                white(ds::INK),
+                alpha,
+            ),
+            "Tarefas",
+            match pending {
+                // Curto: "nada aberto" quebrava em duas linhas no atalho.
+                0 => "em dia".to_owned(),
+                1 => "1 aberta".to_owned(),
+                n => format!("{n} abertas"),
+            },
+            Page::Todo,
+        ),
     ])
-    .spacing(10)
-    .width(Length::Fill);
-    let corner = button::custom(
-        container(timer_ring(ilha, 112.0, true, alpha))
-            .width(112)
-            .height(112),
-    )
-    .padding(0)
-    .on_press(Message::Page(Page::Timer))
-    .class(cosmic::theme::Button::Transparent);
+    .spacing(ds::GAP)
+    .width(HOME_SHORTCUTS);
+
     row::with_children(vec![
-        player,
-        divider(alpha),
-        button::custom(dates)
-            .padding(0)
+        container(home_player(ilha, alpha))
             .width(Length::Fill)
-            .on_press(Message::Page(Page::Calendar))
-            .class(cosmic::theme::Button::Transparent)
             .into(),
-        divider(alpha),
-        corner.into(),
+        ds::card_button(week, Message::Page(Page::Calendar), alpha)
+            .width(HOME_WEEK)
+            .into(),
+        shortcuts.into(),
     ])
-    .spacing(14)
-    .align_y(Alignment::Center)
+    .spacing(ds::GAP)
+    .height(Length::Fill)
     .into()
 }
 
@@ -1038,7 +1463,7 @@ fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static
 /// Capa voando da bolinha/pílula até a da Música: o raio passa aos poucos do
 /// das capas pequenas para o da grande, sem o degrau de `art` nos 40 px.
 pub fn morph_art(ilha: &Ilha, size: f32) -> Element<'static, Message> {
-    let t = ((size - 16.0) / (112.0 - 16.0)).clamp(0.0, 1.0);
+    let t = ((size - 16.0) / (MEDIA_ART - 16.0)).clamp(0.0, 1.0);
     let radius = size * (0.3 + (22.0 / 112.0 - 0.3) * t);
     rounded_art(ilha.player(), size, radius, 1.0)
 }
@@ -1153,24 +1578,28 @@ fn transport(
         border_radius: f32::from(size / 2 + padding).into(),
         ..Default::default()
     };
-    let button = button::custom(
+    let glyph = if primary && enabled {
+        tinted_icon(svg, size, Color::BLACK, alpha)
+    } else {
         icon::from_svg_bytes(svg)
             .icon()
             .size(size)
-            .opacity(if enabled { alpha } else { 0.2 * alpha }),
-    )
-    .padding(padding)
-    .on_press_maybe(enabled.then_some(Message::MediaCommand(action)))
-    .class(if primary && enabled {
-        cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| primary_style(0.10)),
-            disabled: Box::new(move |_| button::Style::default()),
-            hovered: Box::new(move |_, _| primary_style(0.18)),
-            pressed: Box::new(move |_, _| primary_style(0.24)),
-        }
-    } else {
-        cosmic::theme::Button::Transparent
-    });
+            .opacity(if enabled { alpha } else { 0.2 * alpha })
+            .into()
+    };
+    let button = button::custom(glyph)
+        .padding(padding)
+        .on_press_maybe(enabled.then_some(Message::MediaCommand(action)))
+        .class(if primary && enabled {
+            cosmic::theme::Button::Custom {
+                active: Box::new(move |_, _| primary_style(1.0)),
+                disabled: Box::new(move |_| button::Style::default()),
+                hovered: Box::new(move |_, _| primary_style(0.85)),
+                pressed: Box::new(move |_, _| primary_style(0.7)),
+            }
+        } else {
+            cosmic::theme::Button::Transparent
+        });
     hint(button, title, alpha)
 }
 
@@ -1201,57 +1630,62 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .align_y(Alignment::Center)
                 .into(),
         );
-        // Como na aba Música: controles no meio, tempos sob as pontas da barra.
-        details.push(
-            container(
-                row::with_children(vec![
-                    transport(
-                        media::Action::Previous,
-                        player.previous,
-                        false,
-                        false,
-                        alpha,
-                    ),
-                    transport(
-                        media::Action::PlayPause,
-                        player.toggle,
-                        player.playing,
-                        false,
-                        alpha,
-                    ),
-                    transport(media::Action::Next, player.next, false, false, alpha),
-                ])
-                .spacing(14)
-                .align_y(Alignment::Center),
+        // Barra em cima; embaixo, os controles entre os dois tempos.
+        let controls = row::with_children(vec![
+            transport(
+                media::Action::Previous,
+                player.previous,
+                false,
+                false,
+                alpha,
+            ),
+            transport(
+                media::Action::PlayPause,
+                player.toggle,
+                player.playing,
+                false,
+                alpha,
+            ),
+            transport(media::Action::Next, player.next, false, false, alpha),
+        ])
+        .spacing(6)
+        .align_y(Alignment::Center);
+        let time = |value: Duration| {
+            label(
+                timer::fmt(Duration::from_secs(value.as_secs())),
+                10,
+                white(0.5 * alpha),
             )
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into(),
-        );
+        };
         if let Some(length) = player.length.filter(|length| !length.is_zero()) {
             let position = shown_position(ilha, player, length);
-            let time = |value: Duration| {
-                label(
-                    timer::fmt(Duration::from_secs(value.as_secs())),
-                    10,
-                    white(0.5 * alpha),
-                )
-            };
             details.push(seek_bar(ilha, player, length, alpha));
             details.push(
                 row::with_children(vec![
-                    time(position),
-                    widget::Space::new().width(Length::Fill).into(),
-                    time(length),
+                    container(time(position)).width(Length::Fill).into(),
+                    controls.into(),
+                    container(time(length))
+                        .width(Length::Fill)
+                        .align_x(Alignment::End)
+                        .into(),
                 ])
+                .align_y(Alignment::Center)
                 .into(),
             );
-        } else if player.playing {
-            details.push(hint(
-                media_progress(0.0, alpha),
-                "Aguardando duração do áudio",
-                alpha,
-            ));
+        } else {
+            if player.playing {
+                details.push(hint(
+                    media_progress(0.0, alpha),
+                    "Aguardando duração do áudio",
+                    alpha,
+                ));
+            }
+            details.push(
+                container(controls)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center)
+                    .into(),
+            );
         }
     } else {
         details.push(label(
@@ -1274,20 +1708,23 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         );
     }
     // A capa abre a aba Música.
-    let cover = button::custom(art(player, 112.0, alpha))
+    let cover = button::custom(art(player, HOME_ART, alpha))
         .padding(0)
         .on_press_maybe(player.is_some().then_some(Message::Page(Page::Media)))
         .class(cosmic::theme::Button::Transparent);
-    row::with_children(vec![
-        cover.into(),
-        column::with_children(details)
-            .spacing(3)
-            .width(Length::Fill)
-            .into(),
-    ])
-    .spacing(14)
-    .width(280)
-    .align_y(Alignment::Center)
+    card(
+        row::with_children(vec![
+            cover.into(),
+            column::with_children(details)
+                .spacing(3)
+                .width(Length::Fill)
+                .into(),
+        ])
+        .spacing(12)
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+        alpha,
+    )
     .into()
 }
 
@@ -1307,14 +1744,14 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .join(" · ");
     let mut top: Vec<Element<'_, Message>> = vec![
         column::with_children(vec![
-            crate::marquee::title(player.display_title(), 18, alpha),
+            crate::marquee::title(player.display_title(), 17, alpha),
             text::body(subtitle)
-                .size(13)
-                .class(cosmic::theme::Text::Color(white(0.55 * alpha)))
+                .size(12)
+                .line_height(1.2)
+                .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
                 .ellipsize(ONE_LINE)
                 .into(),
         ])
-        .spacing(2)
         .width(Length::Fill)
         .into(),
     ];
@@ -1354,15 +1791,15 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         ),
         transport(media::Action::Next, player.next, false, true, alpha),
     ])
-    .spacing(32)
+    .spacing(20)
     .align_y(Alignment::Center);
     let time = |value: Duration| {
         container(label(
             timer::fmt(Duration::from_secs(value.as_secs())),
-            12,
-            white(0.5 * alpha),
+            ds::TEXT_SMALL,
+            white(ds::INK_DIM * alpha),
         ))
-        .width(40)
+        .width(34)
         .align_x(Alignment::Center)
         .into()
     };
@@ -1376,7 +1813,7 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                     .into(),
                 time(length),
             ])
-            .spacing(10)
+            .spacing(8)
             .align_y(Alignment::Center)
             .into()
         }
@@ -1395,15 +1832,27 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         widget::Space::new().height(Length::Fill).into(),
         bar,
     ])
-    .height(112)
+    .height(Length::Fill)
     .width(Length::Fill);
     // Abrindo, a capa voando ocupa este lugar até a ilha assentar.
     let art_alpha = if ilha.art_morphing() { 0.0 } else { alpha };
-    row::with_children(vec![art(Some(player), 112.0, art_alpha), right.into()])
-        .spacing(20)
-        .align_y(Alignment::Center)
-        .into()
+    let color = player
+        .art
+        .as_ref()
+        .map_or(wave::DEFAULT_COLOR, |art| art.accent);
+    ds::tinted_card(
+        row::with_children(vec![art(Some(player), MEDIA_ART, art_alpha), right.into()])
+            .spacing(16)
+            .height(Length::Fill)
+            .align_y(Alignment::Center),
+        color,
+        alpha,
+    )
+    .into()
 }
+
+/// Capa da Música: a altura do conteúdo do cartão (página de 124 menos o PAD).
+pub const MEDIA_ART: f32 = 96.0;
 
 /// Troca de player, quando há outro tocando algo diferente.
 fn player_selector<'a>(
@@ -1438,19 +1887,22 @@ fn player_selector<'a>(
         ));
     }
     let selector = button::custom(
-        row::with_children(vec![
-            switch.into(),
-            text::caption(&player.app_name)
-                .size(11)
-                .class(cosmic::theme::Text::Color(white(0.6 * alpha)))
-                .ellipsize(ONE_LINE)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(5)
-        .align_y(Alignment::Center),
+        container(
+            row::with_children(vec![
+                switch.into(),
+                text::caption(&player.app_name)
+                    .size(11)
+                    .class(cosmic::theme::Text::Color(white(0.6 * alpha)))
+                    .ellipsize(ONE_LINE)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .center_y(Length::Fill),
     )
-    .padding([2, 0])
+    .padding(0)
     .height(20)
     .width(Length::Fill)
     .on_press(Message::NextPlayer)
@@ -1622,7 +2074,7 @@ fn timer_color(kind: timer::Kind) -> Color {
     if kind == timer::Kind::Break {
         GREEN
     } else {
-        ORANGE
+        BLUE
     }
 }
 
@@ -1640,9 +2092,14 @@ fn timer_ring(ilha: &Ilha, size: f32, with_name: bool, alpha: f32) -> Element<'s
         .spacing(6)
         .align_x(Alignment::Center)
         .into(),
-        None => symbol("accessories-clock-symbolic", 32, 0.45 * alpha),
+        None => tinted_icon(
+            include_bytes!("../../../data/icons/ilha-alarm-symbolic.svg"),
+            30,
+            white(0.45),
+            alpha,
+        ),
     };
-    let color = ilha.timer.map_or(ORANGE, |timer| timer_color(timer.kind));
+    let color = ilha.timer.map_or(BLUE, |timer| timer_color(timer.kind));
     cosmic::iced::widget::stack(vec![
         cosmic::iced::widget::canvas(timer::Ring {
             fraction: ilha.timer.map_or(0.0, |timer| timer.fraction_left(now)),
@@ -1663,80 +2120,41 @@ fn timer_ring(ilha: &Ilha, size: f32, with_name: bool, alpha: f32) -> Element<'s
     .into()
 }
 
-/// Botão de ícone embarcado (o tema de ícones do Windows não tem os do COSMIC).
-fn icon_button(svg: &'static [u8], action: Message, alpha: f32) -> Element<'static, Message> {
-    button::custom(icon::from_svg_bytes(svg).icon().size(20).opacity(alpha))
-        .padding(8)
-        .on_press(action)
-        .class(cosmic::theme::Button::Transparent)
-        .into()
-}
-
-/// Bloco de tempo pronto; o que está correndo fica aceso em laranja.
-fn timer_tile(
-    content: Element<'static, Message>,
-    action: Message,
-    active: bool,
-    height: f32,
-    alpha: f32,
-) -> Element<'static, Message> {
-    let style = move |hovered: bool| button::Style {
-        background: Some(
-            if active {
-                Color {
-                    a: 0.22 * alpha,
-                    ..ORANGE
-                }
-            } else {
-                white(if hovered { 0.13 } else { 0.07 } * alpha)
-            }
-            .into(),
-        ),
-        border_radius: 14.0.into(),
-        ..Default::default()
-    };
-    button::custom(
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .height(height)
-    .padding(0)
-    .on_press(action)
-    .class(cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, _| style(focused)),
-        disabled: Box::new(move |_| style(false)),
-        hovered: Box::new(move |_, _| style(true)),
-        pressed: Box::new(move |_, _| style(true)),
-    })
-    .into()
-}
-
-/// Mesmo desenho do COSMIC: à esquerda o aro e o estado, à direita os tempos
-/// prontos, com o que está correndo aceso.
+/// Aba Timer: cartão do aro (com o tempo dentro, o estado e os botões) e
+/// cartão dos tempos prontos, com o Pomodoro numa faixa embaixo.
 fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
-    let dim = white(0.55 * alpha);
-    let mut info = match ilha.timer {
+    let dim = white(ds::INK_DIM * alpha);
+    let stacked = |title: &'static str, color: Color, detail: &'static str| {
+        column::with_children(vec![
+            text::body(title)
+                .size(ds::TEXT_TITLE)
+                .line_height(1.2)
+                .font(cosmic::font::semibold())
+                .class(cosmic::theme::Text::Color(color))
+                .into(),
+            text::body(detail)
+                .size(ds::TEXT_SMALL)
+                .line_height(1.2)
+                .class(cosmic::theme::Text::Color(dim))
+                .into(),
+        ])
+    };
+    let mut info: Vec<Element<'_, Message>> = vec![match ilha.timer {
         Some(timer) => {
             let (title, detail) = match timer.kind {
-                timer::Kind::Plain => ("Timer", ""),
-                timer::Kind::Focus => ("Foco", "Pomodoro"),
-                timer::Kind::Break => ("Pausa", "Pomodoro"),
+                timer::Kind::Plain => ("Timer", "correndo"),
+                timer::Kind::Focus => ("Foco", "pomodoro"),
+                timer::Kind::Break => ("Pausa", "pomodoro"),
             };
-            let color = timer_color(timer.kind);
-            vec![
-                label(title, 15, Color { a: alpha, ..color }),
-                label(if timer.paused() { "Pausado" } else { detail }, 12, dim),
-            ]
+            stacked(
+                title,
+                ds::tint(timer_color(timer.kind), alpha),
+                if timer.paused() { "pausado" } else { detail },
+            )
+            .into()
         }
-        None => vec![
-            label("Timer", 15, white(alpha)),
-            label("Escolha um tempo", 12, dim),
-        ],
-    };
+        None => stacked("Timer", white(ds::INK * alpha), "escolha um tempo").into(),
+    }];
     if let Some(timer) = ilha.timer {
         let toggle: &'static [u8] = if timer.paused() {
             include_bytes!("../../../data/icons/ilha-media-play-symbolic.svg")
@@ -1745,27 +2163,31 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         };
         info.push(
             row::with_children(vec![
-                icon_button(toggle, Message::Pause, alpha),
-                icon_button(
+                round_button(toggle, Message::Pause, alpha),
+                round_button(
                     include_bytes!("../../../data/icons/ilha-media-stop-symbolic.svg"),
                     Message::Cancel,
                     alpha,
                 ),
             ])
-            .spacing(2)
+            .spacing(6)
             .into(),
         );
     }
-    let left = row::with_children(vec![
-        timer_ring(ilha, 112.0, false, alpha),
-        column::with_children(info)
-            .width(Length::Fill)
-            .spacing(2)
-            .into(),
-    ])
-    .spacing(14)
-    .width(280)
-    .align_y(Alignment::Center);
+    let left = ds::card(
+        row::with_children(vec![
+            timer_ring(ilha, TIMER_RING, false, alpha),
+            column::with_children(info)
+                .spacing(10)
+                .width(Length::Fill)
+                .into(),
+        ])
+        .spacing(14)
+        .height(Length::Fill)
+        .align_y(Alignment::Center),
+        alpha,
+    )
+    .width(TIMER_LEFT);
     let running = |kind: timer::Kind, total: Duration| {
         ilha.timer
             .is_some_and(|timer| timer.kind == kind && timer.total == total)
@@ -1774,49 +2196,100 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .into_iter()
         .map(|minutes| {
             let total = Duration::from_secs(minutes * 60);
-            timer_tile(
+            ds::tile(
                 column::with_children(vec![
-                    text::title4(minutes.to_string())
-                        .class(cosmic::theme::Text::Color(white(alpha)))
+                    text::body(minutes.to_string())
+                        .size(16)
+                        .line_height(1.2)
+                        .font(cosmic::font::semibold())
+                        .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
                         .into(),
-                    label("min", 10, dim),
+                    text::body("min")
+                        .size(10)
+                        .line_height(1.2)
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
                 ])
-                .align_x(Alignment::Center)
-                .into(),
+                .align_x(Alignment::Center),
                 Message::Start(timer::Kind::Plain, total),
-                running(timer::Kind::Plain, total),
-                64.0,
+                running(timer::Kind::Plain, total).then_some(BLUE),
                 alpha,
             )
+            .height(Length::Fill)
+            .into()
         })
         .collect::<Vec<_>>();
-    let pomodoro = timer_tile(
+    // Faixa do Pomodoro, da altura dos tempos: cérebro e nome em azul claro.
+    let light_blue = Color::from_rgba(0.56, 0.71, 1.0, alpha);
+    let pomodoro = ds::tile(
         row::with_children(vec![
-            text::heading("Pomodoro")
-                .class(cosmic::theme::Text::Color(white(alpha)))
+            tinted_icon(
+                include_bytes!("../../../data/icons/ilha-brain-symbolic.svg"),
+                16,
+                Color {
+                    a: 1.0,
+                    ..light_blue
+                },
+                alpha,
+            ),
+            text::body("Pomodoro")
+                .size(ds::TEXT_BODY)
+                .class(cosmic::theme::Text::Color(light_blue))
                 .width(Length::Fill)
                 .into(),
-            label("25 + 5 min", 12, dim),
+            label("25 + 5 min", ds::TEXT_SMALL, dim),
         ])
-        .padding([0, 12])
-        .align_y(Alignment::Center)
-        .into(),
+        .spacing(8)
+        .padding([0, 14])
+        .align_y(Alignment::Center),
         Message::Start(timer::Kind::Focus, timer::POMODORO_FOCUS),
-        running(timer::Kind::Focus, timer::POMODORO_FOCUS)
-            || running(timer::Kind::Break, timer::POMODORO_BREAK),
-        40.0,
+        Some(BLUE),
         alpha,
-    );
-    let right = column::with_children(vec![
-        row::with_children(presets).spacing(8).into(),
-        pomodoro,
-    ])
-    .spacing(8)
+    )
+    .height(Length::Fill)
+    .into();
+    let right = ds::card(
+        column::with_children(vec![
+            row::with_children(presets)
+                .spacing(8)
+                .height(Length::Fill)
+                .into(),
+            pomodoro,
+        ])
+        .spacing(8),
+        alpha,
+    )
     .width(Length::Fill);
-    row::with_children(vec![left.into(), divider(alpha), right.into()])
-        .spacing(14)
-        .align_y(Alignment::Center)
+    row::with_children(vec![left.into(), right.into()])
+        .spacing(ds::GAP)
+        .height(Length::Fill)
         .into()
+}
+
+const TIMER_RING: f32 = 96.0;
+const TIMER_LEFT: f32 = 250.0;
+
+/// Botão redondo de ícone (pausar, cancelar), no tom dos blocos.
+fn round_button(svg: &'static [u8], action: Message, alpha: f32) -> Element<'static, Message> {
+    let look = move |hovered: bool| button::Style {
+        background: Some(white(if hovered { ds::TILE_HOVER } else { ds::TILE_BG } * alpha).into()),
+        border_radius: 15.0.into(),
+        ..Default::default()
+    };
+    button::custom(
+        container(tinted_icon(svg, 14, white(ds::INK), alpha))
+            .center_x(30)
+            .center_y(30),
+    )
+    .padding(0)
+    .on_press(action)
+    .class(cosmic::theme::Button::Custom {
+        active: Box::new(move |_, _| look(false)),
+        disabled: Box::new(move |_| look(false)),
+        hovered: Box::new(move |_, _| look(true)),
+        pressed: Box::new(move |_, _| look(true)),
+    })
+    .into()
 }
 
 /// Fechada: aro à esquerda, tempo à direita, na cor do tipo (apagado se
@@ -2018,12 +2491,12 @@ mod tests {
 
     #[test]
     fn lasso_marks_the_tiles_it_covers() {
-        // Cartões de 104 com 8 entre eles: 0..104, 112..216, 224..328.
+        // Cartões de 92 com 10 entre eles: 0..92, 102..194, 204..296.
         assert_eq!(lasso_hits(3, 0.0, 400.0, 150.0), vec![1, 2]);
-        assert_eq!(lasso_hits(3, 0.0, 105.0, 111.0), Vec::<usize>::new());
+        assert_eq!(lasso_hits(3, 0.0, 93.0, 101.0), Vec::<usize>::new());
         assert_eq!(lasso_hits(3, 0.0, 50.0, 50.0), Vec::<usize>::new());
-        // Dez cartões (1112) numa fileira de 624: no fim, a rolagem desloca 488.
-        assert_eq!(lasso_hits(10, 1.0, 0.0, 10.0), vec![4]);
+        // Dez cartões (1010) numa fileira de quatro (398): no fim, desloca 612.
+        assert_eq!(lasso_hits(10, 1.0, 0.0, 10.0), vec![6]);
     }
 
     #[test]

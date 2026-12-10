@@ -324,10 +324,10 @@ Cartões da bandeja: tipo como etiqueta discreta e × redondo de 18 px, os dois
 a 8 px do canto e alinhados. Depois o × foi para a mesma linha da etiqueta,
 dentro do cartão (alinhado por construção); `file_drag::source` repassa os
 eventos ao conteúdo antes do arrasto, para o × receber o clique. Ícones de
-arquivo próprios (`data/icons/tray/`): mesma folha cinza para todos, com o
+arquivo próprios (`data/icons/tray/`): traço fino com a cor do tipo, com o
 desenho do tipo (imagem, PDF, áudio, vídeo, compactado, código, documento,
 planilha, apresentação) e pasta amarela; os do tema tinham cara de Linux. Nome
-sem espaços quebra por letra (`Wrapping::WordOrGlyph`) em vez de estourar.
+numa linha só, com reticências.
 O × dos cartões é um SVG (`ilha-close-symbolic.svg`, 14 px, sem fundo): o
 caractere "×" fica fora do centro na fonte e parecia torto no círculo.
 

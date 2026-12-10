@@ -92,12 +92,7 @@ impl Widget<Message, Theme, Renderer> for Source<'_> {
                             ..BLUE
                         }
                     } else {
-                        Color::from_rgba(
-                            1.0,
-                            1.0,
-                            1.0,
-                            if hovered { 0.16 } else { 0.07 } * self.alpha,
-                        )
+                        Color::TRANSPARENT
                     },
                 },
                 ..Default::default()
@@ -108,11 +103,13 @@ impl Widget<Message, Theme, Renderer> for Source<'_> {
                     ..BLUE
                 }
             } else {
-                Color::from_rgba(
-                    1.0,
-                    1.0,
-                    1.0,
-                    if hovered { 0.075 } else { 0.035 } * self.alpha,
+                // Bloco do design system (`ds::tile`): sem borda, fundo que acende.
+                crate::ds::white(
+                    if hovered {
+                        crate::ds::TILE_HOVER
+                    } else {
+                        crate::ds::TILE_BG
+                    } * self.alpha,
                 )
             },
         );

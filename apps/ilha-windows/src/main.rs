@@ -31,6 +31,8 @@ mod claude;
 #[path = "../../../src/codex.rs"]
 mod codex;
 #[cfg(windows)]
+mod ds;
+#[cfg(windows)]
 mod file_drag;
 #[cfg(windows)]
 mod instance;

@@ -14,20 +14,23 @@ use cosmic::widget::{self, button, column, container, mouse_area, row, text};
 use crate::agents::{AgentStats, Provider};
 use crate::app::Message;
 use crate::claude::{self, Limits};
+use crate::ds::card;
 use crate::mascot::{self, Mascot, Pose};
 use crate::meter::{self, Meter};
 use crate::pets::{self, Pets};
 
-/// Altura do corpo da aba (seletor + linha com mascote, plano e uso).
-pub const HEIGHT: f32 = 136.0;
-const NOW_W: f32 = 150.0;
+/// Altura do corpo da aba: seletor (32) + cartões de 144 (116 de conteúdo,
+/// que as duas barras do plano preenchem; menos que isso, estouram embaixo).
+pub const HEIGHT: f32 = 176.0;
+// Mascote em escala 5 (20×5) mais o recuo dos acessórios (7×5) e o padding
+// do cartão; mais estreito, ele cai para a escala 4.
+const NOW_W: f32 = 165.0;
 const USAGE_W: f32 = 230.0;
-const DIVIDER_H: f32 = 96.0;
-const TREND_HEIGHT: f32 = 40.0;
-const MASCOT_BIG: f32 = 4.0;
+// Altura das barras: o que sobra no cartão depois do total e das letras.
+const TREND_HEIGHT: f32 = 54.0;
+const MASCOT_BIG: f32 = 5.0;
 const MASCOT_MULTI: f32 = 3.0;
 const PETTED: Duration = Duration::from_millis(1500);
-const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
 const RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
 /// Intervalos de consulta dos limites (ver `refresh_limits`).
 const LIMITS_WORKING: Duration = Duration::from_secs(3 * 60);
@@ -66,6 +69,8 @@ pub struct State {
     /// Quando cada pet entrou na pose atual (o susto conta dali).
     pose_changes: HashMap<String, (Pose, Instant)>,
     pets: Pets,
+    /// Dia da barra da tendência sob o cursor (o total dele vai para o título).
+    pub trend_hover: Option<NaiveDate>,
 }
 
 /// Um pet por sessão, quando há duas ou mais com algo acontecendo.
@@ -97,6 +102,7 @@ impl Default for State {
             start: Instant::now(),
             pose_changes: HashMap::new(),
             pets: Pets::default(),
+            trend_hover: None,
         }
     }
 }
@@ -436,18 +442,46 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
             ));
         }
         None => {
+            // Sem limites: ícone, título e o motivo, no meio do cartão.
             let note = if state.selected == Provider::Claude
                 && (state.limits_fetching || state.limits_at.is_none())
             {
-                "consultando os limites…"
+                "consultando…"
             } else {
-                "limites indisponíveis"
+                "indisponíveis no momento"
             };
-            plan.push(caption(note.to_owned(), dim).into());
+            plan.push(
+                column::with_children(vec![
+                    crate::view::tinted_icon(
+                        include_bytes!("../../../data/icons/ilha-gauge-symbolic.svg"),
+                        24,
+                        white(crate::ds::INK_FAINT),
+                        alpha,
+                    ),
+                    widget::Space::new().height(4).into(),
+                    text::body("Limites")
+                        .size(crate::ds::TEXT_BODY)
+                        .line_height(1.2)
+                        .font(cosmic::font::semibold())
+                        .class(cosmic::theme::Text::Color(white(crate::ds::INK * alpha)))
+                        .into(),
+                    text::body(note)
+                        .size(crate::ds::TEXT_SMALL)
+                        .line_height(1.2)
+                        .class(cosmic::theme::Text::Color(dim))
+                        .into(),
+                ])
+                .align_x(Alignment::Center)
+                .width(Length::Fill)
+                .into(),
+            );
         }
     }
+    // 2 px em cima: a fonte reserva espaço embaixo da última linha, e o bloco
+    // centrado parecia alto no cartão (16 em cima, 19 embaixo, medido).
     let plan = column::with_children(plan)
-        .spacing(if exhausted.is_some() { 4 } else { 14 })
+        .spacing(if exhausted.is_some() { 4 } else { 10 })
+        .padding(cosmic::iced::padding::top(2))
         .width(Length::Fill);
 
     // Agora: o mascote e o que ele está fazendo.
@@ -464,12 +498,12 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
         let color = if pose == Pose::Waiting {
             Color {
                 a: alpha,
-                ..WAITING_AMBER
+                ..crate::ds::AMBER
             }
         } else {
             accent
         };
-        text::body(label)
+        text::heading(label)
             .class(cosmic::theme::Text::Color(color))
             .ellipsize(ONE_LINE)
     } else if let Some(limits) = exhausted {
@@ -483,11 +517,11 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 || "dormindo".to_owned(),
                 |r| format!("dormindo até {}", claude::fmt_when(r, now)),
             );
-        text::body(until)
+        text::heading(until)
             .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
             .ellipsize(ONE_LINE)
     } else {
-        text::body(match pose {
+        text::heading(match pose {
             Pose::Bored => "de bobeira",
             Pose::Napping => "cochilando",
             _ => "parado",
@@ -517,10 +551,15 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 .into(),
             );
         }
-        items.push(status.into());
-        items.push(caption(project, dim).into());
+        // Estado em destaque e, colado nele, o projeto e o tempo.
+        items.push(
+            column::with_children(vec![status.into(), caption(project, dim).into()])
+                .spacing(2)
+                .align_x(Alignment::Center)
+                .into(),
+        );
         column::with_children(items)
-            .spacing(4)
+            .spacing(6)
             .width(Length::Fill)
             .align_x(Alignment::Center)
             .into()
@@ -534,7 +573,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                     let color = if slime.pose == Pose::Waiting {
                         Color {
                             a: alpha,
-                            ..WAITING_AMBER
+                            ..crate::ds::AMBER
                         }
                     } else {
                         dim
@@ -554,7 +593,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                         let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
                         let turn = match slime.output {
                             0 => elapsed,
-                            output => format!("{elapsed} · ↓ {}", claude::fmt_tokens(output)),
+                            output => format!("{elapsed} · ↓ {}", tokens(output)),
                         };
                         items.push(caption(turn, dim).font(cosmic::font::mono()).into());
                     }
@@ -589,36 +628,59 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 let color = if *d == today {
                     accent
                 } else {
-                    white(0.22 * alpha)
+                    white(
+                        if state.trend_hover == Some(*d) {
+                            0.45
+                        } else {
+                            0.22
+                        } * alpha,
+                    )
                 };
-                trend_bar(fraction, color, weekday_letter(*d), dim)
+                mouse_area(trend_bar(fraction, color, weekday_letter(*d), dim))
+                    .on_enter(Message::TrendHover(*d, true))
+                    .on_exit(Message::TrendHover(*d, false))
+                    .interaction(mouse::Interaction::Pointer)
+                    .into()
             })
             .collect::<Vec<Element<'_, Message>>>(),
     );
+    // Com o cursor numa barra, o título mostra o total daquele dia.
+    let shown = state
+        .trend_hover
+        .filter(|d| days.contains(d))
+        .unwrap_or(today);
     let usage = column::with_children(vec![
         row::with_children(vec![
-            text::title3(claude::fmt_tokens(stats.day(today).total()))
+            text::title3(tokens(stats.day(shown).total()))
                 .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
                 .into(),
-            caption("hoje".to_owned(), dim).into(),
+            caption(day_label(shown, today), dim).into(),
         ])
         .spacing(6)
         .align_y(Alignment::Center)
         .into(),
         bars.into(),
     ])
-    .spacing(10)
+    .spacing(8)
     .width(Length::Fill);
 
+    // Três cartões: agora, plano e uso.
     let details = row::with_children(vec![
-        container(agora).width(Length::Fixed(NOW_W)).into(),
-        divider(alpha),
-        plan.into(),
-        divider(alpha),
-        container(usage).width(Length::Fixed(USAGE_W)).into(),
+        card(agora, alpha)
+            .center_y(Length::Fill)
+            .width(Length::Fixed(NOW_W))
+            .into(),
+        card(plan, alpha)
+            .center_y(Length::Fill)
+            .width(Length::Fill)
+            .into(),
+        card(usage, alpha)
+            .center_y(Length::Fill)
+            .width(Length::Fixed(USAGE_W))
+            .into(),
     ])
-    .spacing(14)
-    .align_y(Alignment::Center);
+    .spacing(10)
+    .height(Length::Fill);
     let selector = row::with_children(
         [Provider::Claude, Provider::Codex]
             .into_iter()
@@ -640,10 +702,17 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                     border_radius: 16.0.into(),
                     ..Default::default()
                 };
+                // Mesmo chip das saídas do Mixer: 22 de altura, texto no meio
+                // (a Poppins sobe 1 px sem o respiro de cima).
                 button::custom(
-                    text::caption(provider.label()).class(cosmic::theme::Text::Color(color)),
+                    cosmic::widget::container(
+                        text::caption(provider.label()).class(cosmic::theme::Text::Color(color)),
+                    )
+                    .padding(cosmic::iced::padding::top(2))
+                    .center_y(cosmic::iced::Length::Fill),
                 )
-                .padding([2, 8])
+                .height(22)
+                .padding([0, 10])
                 .on_press_maybe(available.then_some(Message::SelectAgent(provider)))
                 .class(cosmic::theme::Button::Custom {
                     active: Box::new(move |_, _| style(selected)),
@@ -671,7 +740,11 @@ fn limit_meter(
 ) -> Element<'static, Message> {
     let dim = white(0.55 * alpha);
     let track = white(0.12 * alpha);
-    let name = text::body(label).class(cosmic::theme::Text::Color(white(0.95 * alpha)));
+    // Linhas a 1.2: com a altura padrão os dois medidores não cabiam no
+    // cartão e estouravam embaixo (margem de 18 em cima e 8 embaixo).
+    let name = text::body(label)
+        .line_height(1.2)
+        .class(cosmic::theme::Text::Color(white(0.95 * alpha)));
     let Some(window) = window.filter(|window| window.is_current(now)) else {
         let head = row::with_children(vec![
             name.into(),
@@ -687,12 +760,10 @@ fn limit_meter(
         .into();
     };
     let mut head = vec![name.into()];
-    if let Some(left) = window.left(now) {
-        head.push(caption(format!("↻ {}", claude::fmt_left(left)), dim).into());
-    }
     head.push(widget::Space::new().width(Length::Fill).into());
     head.push(
         text::heading(format!("{}%", window.percent))
+            .line_height(1.2)
             .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
             .into(),
     );
@@ -701,18 +772,22 @@ fn limit_meter(
     } else {
         accent
     };
-    let bar = Meter {
-        marker: window.pace(now).map(|p| (p, white(0.85 * alpha))),
-        ..Meter::single(f32::from(window.percent.min(100)) / 100.0, color, track)
-    };
-    column::with_children(vec![
+    let bar = Meter::single(f32::from(window.percent.min(100)) / 100.0, color, track);
+    let mut lines = vec![
         row::with_children(head)
             .spacing(4)
             .align_y(Alignment::Center)
             .into(),
         meter_bar(bar),
-    ])
-    .into()
+    ];
+    if let Some(left) = window.left(now) {
+        lines.push(
+            caption(format!("renova em {}", claude::fmt_left(left)), dim)
+                .line_height(1.2)
+                .into(),
+        );
+    }
+    column::with_children(lines).spacing(5).into()
 }
 
 fn meter_bar(bar: Meter) -> Element<'static, Message> {
@@ -745,19 +820,6 @@ fn badge(label: &'static str, color: Color, alpha: f32) -> Element<'static, Mess
         .into()
 }
 
-fn divider(alpha: f32) -> Element<'static, Message> {
-    container(widget::Space::new())
-        .width(1)
-        .height(DIVIDER_H)
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(white(0.1 * alpha).into()),
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
 /// Uma barra do gráfico de tendência, alinhada por baixo, com a letra do dia.
 fn trend_bar(
     fraction: f32,
@@ -765,7 +827,19 @@ fn trend_bar(
     label: &'static str,
     dim: Color,
 ) -> Element<'static, Message> {
-    let height = (TREND_HEIGHT * fraction).max(3.0).round();
+    // Dia sem uso: traço fino e apagado. Com uso, ao menos 6 px: perto de um
+    // dia muito maior, ficava no mínimo e igual aos dias vazios.
+    let (height, color) = if fraction > 0.0 {
+        ((TREND_HEIGHT * fraction).max(6.0).round(), color)
+    } else {
+        (
+            2.0,
+            Color {
+                a: color.a * 0.5,
+                ..color
+            },
+        )
+    };
     let bar = container(widget::Space::new())
         .width(Length::Fixed(20.0))
         .height(Length::Fixed(height))
@@ -792,6 +866,20 @@ fn trend_bar(
     .align_x(Alignment::Center)
     .spacing(2)
     .into()
+}
+
+/// "hoje", "ontem" ou o dia da semana ("terça-feira").
+fn day_label(day: NaiveDate, today: NaiveDate) -> String {
+    match (today - day).num_days() {
+        0 => "hoje".to_owned(),
+        1 => "ontem".to_owned(),
+        _ => crate::calendar::weekday_name(day).to_owned(),
+    }
+}
+
+/// Tokens em pt-BR: "12,8M".
+fn tokens(n: u64) -> String {
+    claude::fmt_tokens(n).replace('.', ",")
 }
 
 fn weekday_letter(day: NaiveDate) -> &'static str {
@@ -839,7 +927,7 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
         .filter(|s| pets::is_working(pets::session_pose(s)))
         .collect();
     let working: Vec<(Provider, bool)> = turns.iter().map(|s| (s.provider, s.waiting)).collect();
-    if let Some(colors) = pets::dot_colors(&working, WAITING_AMBER) {
+    if let Some(colors) = pets::dot_colors(&working, crate::ds::AMBER) {
         // Duas ou mais trabalhando: tempo e tokens não diriam de quem são.
         let (w, h) = mascot::dots_size();
         items.push(
@@ -865,7 +953,7 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
                 .unwrap_or_default(),
         );
         let color = if stats.waiting {
-            WAITING_AMBER
+            crate::ds::AMBER
         } else {
             mascot::body_color(stats.provider)
         };
@@ -1038,7 +1126,7 @@ pub fn watching(notice: &Notice, exe: &str) -> bool {
 
 pub fn notice_view<'a>(state: &State, notice: &'a Notice, alpha: f32) -> Element<'a, Message> {
     let color = if notice.pose == Pose::Waiting {
-        WAITING_AMBER
+        crate::ds::AMBER
     } else {
         mascot::body_color(notice.provider)
     };
@@ -1115,6 +1203,17 @@ mod tests {
         let before = stats(vec![session("a", false, false), session("b", false, false)]);
         let after = stats(vec![session("a", false, false), session("b", true, false)]);
         assert_eq!(notice(Some(&before), &after).unwrap().key, "b");
+    }
+
+    #[test]
+    fn trend_title_names_the_hovered_day() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        assert_eq!(day_label(today, today), "hoje");
+        assert_eq!(day_label(today - chrono::Days::new(1), today), "ontem");
+        assert_eq!(
+            day_label(today - chrono::Days::new(2), today),
+            "terça-feira"
+        );
     }
 
     #[test]

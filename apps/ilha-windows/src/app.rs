@@ -144,7 +144,7 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
     }
 }
 /// Aberta: o conteúdo mais alto é o aro do timer e seus blocos (112).
-pub const OPEN: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 112.0 + PAGE_BOTTOM);
+pub const OPEN: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 124.0 + PAGE_BOTTOM);
 /// Faixa das abas no topo do painel.
 pub const TABS: f32 = 40.0;
 /// Margens do conteúdo de toda página: 8 sob as abas, 16 na base (as mesmas
@@ -152,8 +152,11 @@ pub const TABS: f32 = 40.0;
 pub const PAGE_TOP: f32 = 8.0;
 pub const PAGE_BOTTOM: f32 = 16.0;
 const PAGE_W: f32 = 672.0;
-/// Tarefas: campo (34) + 10 + três linhas da lista.
-pub const TODO: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 146.0 + PAGE_BOTTOM);
+/// Tarefas: o cartão da lista (campo, três linhas e o PAD).
+pub const TODO: (f32, f32) = (
+    PAGE_W,
+    TABS + PAGE_TOP + crate::view::TODO_HEIGHT + PAGE_BOTTOM,
+);
 
 #[derive(Debug, Clone, PartialEq)]
 enum Notice {
@@ -181,7 +184,17 @@ const REVEAL_IN_SECS: f32 = 0.42;
 const REVEAL_OUT_SECS: f32 = 0.22;
 
 pub fn run() -> iced::Result {
-    iced::daemon(Ilha::new, Ilha::update, Ilha::view)
+    // Poppins embutida em todo texto: os widgets de texto do libcosmic pegam a
+    // família da fonte da interface dessa configuração global.
+    cosmic::config::COSMIC_TK
+        .write()
+        .unwrap()
+        .interface_font
+        .family = crate::ds::FONT_FAMILY.to_owned();
+    let app = iced::daemon(Ilha::new, Ilha::update, Ilha::view);
+    crate::ds::FONTS
+        .iter()
+        .fold(app, |app, font| app.font(*font))
         .title("Ilha")
         .theme(|_: &Ilha, _| cosmic::Theme::dark())
         .style(|_, _| iced::theme::Style {
@@ -417,10 +430,11 @@ mod tests {
         assert_eq!(ilha.art_morph_rect(), Some((892.0, 8.0, 16.0)));
         ilha.anim = crate::anim::IslandAnim::new(OPEN);
         let (x0, y0, side) = ilha.art_morph_rect().unwrap();
-        assert_eq!(side, 112.0);
-        // Canto da capa da página: recuo de 16 na página centrada, sob as abas.
-        assert_eq!(x0, (SURFACE.width - PAGE_W) / 2.0 + 16.0);
-        assert_eq!(y0, TABS + PAGE_TOP);
+        assert_eq!(side, crate::view::MEDIA_ART);
+        // Canto da capa da página: dentro do cartão, na página centrada.
+        let inset = f32::from(crate::ds::PAD);
+        assert_eq!(x0, (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset);
+        assert_eq!(y0, TABS + PAGE_TOP + inset);
         // Abrindo pela mola: só cresce e anda para o lugar, sem passar e voltar.
         ilha.anim = crate::anim::IslandAnim::new(CLOSED);
         ilha.anim.set_target(OPEN, Motion::SNAPPY);
@@ -433,7 +447,7 @@ mod tests {
                 now.0 <= last.0 && now.1 >= last.1 && now.2 >= last.2,
                 "{last:?} -> {now:?}"
             );
-            assert!(now.2 <= 112.0);
+            assert!(now.2 <= crate::view::MEDIA_ART);
             last = now;
         }
     }
@@ -553,6 +567,21 @@ mod tests {
         let _ = ilha.update(Message::Blocked(false));
         assert!(ilha.rising());
         assert_eq!(ilha.bubble_wanted(), None);
+    }
+
+    #[test]
+    fn leaving_a_trend_bar_late_keeps_the_next_one() {
+        let (mut ilha, _) = Ilha::new();
+        let (monday, tuesday) = (
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
+        );
+        let _ = ilha.update(Message::TrendHover(monday, true));
+        let _ = ilha.update(Message::TrendHover(tuesday, true));
+        let _ = ilha.update(Message::TrendHover(monday, false));
+        assert_eq!(ilha.agents.trend_hover, Some(tuesday));
+        let _ = ilha.update(Message::TrendHover(tuesday, false));
+        assert_eq!(ilha.agents.trend_hover, None);
     }
 
     #[test]
@@ -863,6 +892,8 @@ pub(crate) struct Ilha {
     /// Slider do mixer sendo arrastado e seu valor.
     pub mixer_drag: Option<(MixerTarget, u8)>,
     pub mixer_scroll: f32,
+    /// Ícones dos apps do mixer por executável (`None`: sem ícone), lidos uma vez.
+    pub mixer_icons: std::collections::HashMap<String, Option<cosmic::iced::widget::image::Handle>>,
     pub timer: Option<Timer>,
     /// Aviso de timer concluído na ilha fechada ("Tempo esgotado"...).
     /// Também contém lembretes de compromisso, sem substituir um aviso de timer.
@@ -975,10 +1006,14 @@ pub(crate) enum Message {
     MixerReleased,
     MixerMute(MixerTarget),
     MixerScrolled(f32),
+    /// Torna padrão a saída com esse id.
+    MixerOutput(String),
     Claude(crate::agents::AgentStats),
     Codex(crate::codex::Update),
     LimitsFetched(Option<crate::claude::Limits>),
     SelectAgent(crate::agents::Provider),
+    /// Cursor entrou (`true`) ou saiu da barra desse dia na tendência de uso.
+    TrendHover(chrono::NaiveDate, bool),
     PetMascot,
     MascotTick,
 }
@@ -1036,6 +1071,7 @@ impl Ilha {
                 mixer: None,
                 mixer_drag: None,
                 mixer_scroll: 0.0,
+                mixer_icons: Default::default(),
                 timer: None,
                 notice: None,
                 notices: Default::default(),
@@ -1199,7 +1235,7 @@ impl Ilha {
                 Ok(())
             }
             Message::MixerTick => {
-                self.mixer = Some(crate::audio::snapshot());
+                self.read_mixer();
                 Ok(())
             }
             Message::MixerVolume(target, percent) => {
@@ -1229,6 +1265,11 @@ impl Ilha {
             }
             Message::MixerReleased => {
                 self.mixer_drag = None;
+                Ok(())
+            }
+            Message::MixerOutput(id) => {
+                crate::audio::set_output(&id);
+                self.read_mixer();
                 Ok(())
             }
             Message::MixerMute(target) => {
@@ -1308,7 +1349,7 @@ impl Ilha {
                     self.tray.prune();
                 }
                 if matches!(page, Page::Mixer | Page::Media) {
-                    self.mixer = Some(crate::audio::snapshot());
+                    self.read_mixer();
                 }
                 self.tray.auto_opened = false;
                 self.tray.close_pending = false;
@@ -1594,7 +1635,7 @@ impl Ilha {
                 if self.page != page {
                     self.page = page;
                     if page == Page::Media {
-                        self.mixer = Some(crate::audio::snapshot());
+                        self.read_mixer();
                     }
                     self.anim.set_target(self.target_size(), Motion::SNAPPY);
                 }
@@ -1666,6 +1707,16 @@ impl Ilha {
                 }
                 Ok(())
             }
+            Message::TrendHover(day, entered) => {
+                // Passando à barra vizinha, a entrada nela pode chegar antes
+                // da saída da anterior: a saída só limpa o próprio dia.
+                if entered {
+                    self.agents.trend_hover = Some(day);
+                } else if self.agents.trend_hover == Some(day) {
+                    self.agents.trend_hover = None;
+                }
+                Ok(())
+            }
             Message::PetMascot => {
                 self.agents.pet();
                 Ok(())
@@ -1729,12 +1780,27 @@ impl Ilha {
         task
     }
 
+    /// Relê o mixer e carrega o ícone dos apps novos.
+    fn read_mixer(&mut self) {
+        let mixer = crate::audio::snapshot();
+        if let Ok(mixer) = &mixer {
+            for path in mixer.apps.iter().filter_map(|app| app.path.as_ref()) {
+                if !self.mixer_icons.contains_key(path) {
+                    let icon = crate::media::exe_icon(path);
+                    self.mixer_icons.insert(path.clone(), icon);
+                }
+            }
+        }
+        self.mixer = Some(mixer);
+    }
+
     fn set_open(&mut self, open: bool) -> Result<(), String> {
         if self.open == open {
             return Ok(());
         }
         // Sem o movimento do mouse (aberta ou sem bolinha), não vale mais.
         self.on_bubble = false;
+        self.agents.trend_hover = None;
         // Abrindo, a bolinha entra na ilha que cresce; fechando, sai dela.
         // No meio de uma troca com a pílula, ela segue pelo canto: trocar a
         // origem para a borda direita a fazia saltar uns 130 px.
@@ -1803,7 +1869,7 @@ impl Ilha {
             }
             // O volume do app na aba Música vem do mixer.
             if self.page == Page::Media {
-                self.mixer = Some(crate::audio::snapshot());
+                self.read_mixer();
             }
         }
         self.start_art_morph();
@@ -1966,6 +2032,10 @@ impl Ilha {
                 PAGE_W,
                 TABS + PAGE_TOP + crate::agents_panel::HEIGHT + PAGE_BOTTOM,
             ),
+            Page::Mixer => (
+                PAGE_W,
+                TABS + PAGE_TOP + crate::view::MIXER_HEIGHT + PAGE_BOTTOM,
+            ),
             _ => OPEN,
         }
     }
@@ -2116,11 +2186,13 @@ impl Ilha {
         let (fx, fy, fs) = self.art_morph?;
         let (_, height) = self.anim.size();
         let m = ((height - CLOSED.1) / (OPEN.1 - CLOSED.1)).clamp(0.0, 1.0);
-        // Capa grande da Música: 16 de recuo na página centrada, abaixo das abas.
-        let (tx, ty, ts) = (
-            (SURFACE.width - PAGE_W) / 2.0 + 16.0 + 56.0,
-            TABS + PAGE_TOP + 56.0,
-            112.0,
+        // Capa da Música: dentro do cartão (PAD), 16 de recuo na página
+        // centrada, abaixo das abas.
+        let ts = crate::view::MEDIA_ART;
+        let inset = f32::from(crate::ds::PAD);
+        let (tx, ty) = (
+            (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset + ts / 2.0,
+            TABS + PAGE_TOP + inset + ts / 2.0,
         );
         // Pelo canto, não pelo centro: arredondar centro e lado separados fazia
         // a borda voltar 1 px em alguns quadros.

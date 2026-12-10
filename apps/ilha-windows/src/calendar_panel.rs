@@ -7,8 +7,8 @@ use cosmic::widget::{self, button, column, container, icon, row, text};
 
 use crate::agenda::{self, Agenda};
 use crate::app::{Ilha, Message};
-use crate::calendar;
 use crate::view::{field, hidden_scrollbar, pill};
+use crate::{calendar, ds};
 
 const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
 /// Hora do aviso dos compromissos de dia todo.
@@ -313,29 +313,51 @@ fn navigation(title: &'static str, message: Message, alpha: f32) -> Element<'sta
     .into()
 }
 
+/// Seta de navegação do mês (ícone de traço, como no mockup).
+fn chevron(svg: &'static [u8], message: Message, alpha: f32) -> Element<'static, Message> {
+    button::custom(crate::view::tinted_icon(svg, 14, white(ds::INK_DIM), alpha))
+        .padding(4)
+        .on_press(message)
+        .class(cosmic::theme::Button::Transparent)
+        .into()
+}
+
 pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let today = Local::now().date_naive();
     let state = &ilha.calendar;
-    let year: Element<'_, Message> = if state.month.year() != state.picked.year() {
-        text::caption(state.month.year().to_string())
-            .size(11)
-            .class(cosmic::theme::Text::Color(white(0.45 * alpha)))
-            .width(Length::Fill)
-            .into()
-    } else {
-        widget::Space::new().width(Length::Fill).into()
-    };
+    let month = calendar::MONTHS[state.month.month0() as usize];
     let nav = row::with_children(vec![
-        text::title3(format!("{}.", calendar::short_month(state.month)))
-            .font(cosmic::font::bold())
-            .class(cosmic::theme::Text::Color(white(alpha)))
+        text::body(month[..1].to_uppercase() + &month[1..])
+            .size(ds::TEXT_TITLE)
+            .font(cosmic::font::semibold())
+            .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
             .into(),
-        year,
-        navigation("Hoje", Message::CalendarToday, alpha),
-        navigation("‹", Message::CalendarMonth(-1), alpha),
-        navigation("›", Message::CalendarMonth(1), alpha),
+        text::body(state.month.year().to_string())
+            .size(ds::TEXT_BODY)
+            .class(cosmic::theme::Text::Color(white(ds::INK_FAINT * alpha)))
+            .width(Length::Fill)
+            .into(),
+        button::custom(
+            text::body("Hoje")
+                .size(ds::TEXT_SMALL)
+                .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha))),
+        )
+        .padding([4, 6])
+        .on_press(Message::CalendarToday)
+        .class(cosmic::theme::Button::Transparent)
+        .into(),
+        chevron(
+            include_bytes!("../../../data/icons/ilha-chevron-left-symbolic.svg"),
+            Message::CalendarMonth(-1),
+            alpha,
+        ),
+        chevron(
+            include_bytes!("../../../data/icons/ilha-chevron-right-symbolic.svg"),
+            Message::CalendarMonth(1),
+            alpha,
+        ),
     ])
-    .spacing(4)
+    .spacing(6)
     .align_y(Alignment::Center)
     .height(32);
     let weekdays = row::with_children(
@@ -365,13 +387,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .into(),
         );
     }
-    let grid = column::with_children(rows).spacing(3).width(330);
-    let divider = container(widget::Space::new()).width(1).height(220).class(
-        cosmic::theme::Container::custom(move |_| container::Style {
-            background: Some(white(0.1 * alpha).into()),
-            ..Default::default()
-        }),
-    );
+    let grid = column::with_children(rows).spacing(3).width(GRID_W);
     let number = if state.picked == today {
         Color { a: alpha, ..BLUE }
     } else {
@@ -379,29 +395,69 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     };
     let head = row::with_children(vec![
         text::title1(state.picked.day().to_string())
-            .size(32)
-            .font(cosmic::font::bold())
+            .size(28)
+            .font(cosmic::font::semibold())
             .class(cosmic::theme::Text::Color(number))
             .into(),
         column::with_children(vec![
-            text::heading(calendar::weekday_name(state.picked))
-                .size(14)
-                .class(cosmic::theme::Text::Color(white(alpha)))
-                .into(),
-            text::caption(format!(
+            text::body({
+                let name = calendar::weekday_name(state.picked);
+                name[..1].to_uppercase() + &name[1..]
+            })
+            .size(ds::TEXT_BODY)
+            .line_height(1.2)
+            .font(cosmic::font::semibold())
+            .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
+            .into(),
+            text::body(format!(
                 "{} de {}",
                 calendar::MONTHS[state.picked.month0() as usize],
                 state.picked.year()
             ))
-            .size(11)
-            .class(cosmic::theme::Text::Color(white(0.45 * alpha)))
+            .size(ds::TEXT_SMALL)
+            .line_height(1.2)
+            .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
             .into(),
         ])
-        .spacing(2)
         .into(),
     ])
     .spacing(10)
     .align_y(Alignment::Center);
+    // "+ Novo" no canto do cabeçalho do dia; escrevendo, o campo fica embaixo.
+    let new = {
+        let look = move |opacity: f32| button::Style {
+            background: Some(
+                Color {
+                    a: opacity * alpha,
+                    ..BLUE
+                }
+                .into(),
+            ),
+            border_radius: 13.0.into(),
+            ..Default::default()
+        };
+        button::custom(
+            container(
+                text::body("+ Novo")
+                    .size(12)
+                    .class(cosmic::theme::Text::Color(Color { a: alpha, ..BLUE })),
+            )
+            .center_y(Length::Fill),
+        )
+        .height(26)
+        .padding([0, 12])
+        .on_press_maybe(
+            (!state.load_failed && !state.composing).then_some(Message::CalendarCompose(true)),
+        )
+        .class(cosmic::theme::Button::Custom {
+            active: Box::new(move |_, _| look(0.12)),
+            disabled: Box::new(move |_| look(0.06)),
+            hovered: Box::new(move |_, _| look(0.2)),
+            pressed: Box::new(move |_, _| look(0.26)),
+        })
+    };
+    let head = row::with_children(vec![head.width(Length::Fill).into(), new.into()])
+        .align_y(Alignment::Center);
     let entries: Vec<Element<'_, Message>> = state
         .agenda
         .on(state.picked)
@@ -435,37 +491,41 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         }
         items.push(row::with_children(parts).spacing(6).into());
     }
-    let new =
-        || -> Element<'_, Message> {
-            button::custom(text::body("+ Novo compromisso").size(12).class(
-                cosmic::theme::Text::Color(Color {
-                    a: 0.85 * alpha,
-                    ..BLUE
-                }),
-            ))
-            .padding([6, 0])
-            .on_press_maybe((!state.load_failed).then_some(Message::CalendarCompose(true)))
-            .class(cosmic::theme::Button::Transparent)
-            .into()
-        };
-    items.push(if state.composing {
-        composer(state, alpha)
-    } else if empty {
-        // Dia vazio: o painel ocupa a altura da grade, com o convite dentro.
-        crate::view::empty_state(
-            include_bytes!("../../../data/icons/ilha-calendar-symbolic.svg"),
-            "Nenhum compromisso",
-            Some(new()),
-            Length::Fill,
-            alpha,
-        )
-    } else {
-        new()
-    });
+    if empty {
+        // Dia vazio: o aviso no meio do cartão (sem outro painel dentro dele).
+        items.push(
+            container(
+                column::with_children(vec![
+                    {
+                        let mut handle = icon::from_svg_bytes(include_bytes!(
+                            "../../../data/icons/ilha-calendar-symbolic.svg"
+                        ));
+                        handle.symbolic = true;
+                        handle
+                    }
+                    .icon()
+                    .size(18)
+                    .opacity(0.35 * alpha)
+                    .into(),
+                    text::body("Nenhum compromisso")
+                        .size(12)
+                        .class(cosmic::theme::Text::Color(white(0.5 * alpha)))
+                        .into(),
+                ])
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .center(Length::Fill)
+            .into(),
+        );
+    }
+    if state.composing {
+        items.push(composer(state, alpha));
+    }
     let mut side = column::with_children(items)
-        .spacing(10)
+        .spacing(8)
         .width(Length::Fill)
-        .height(content_height(state));
+        .height(Length::Fill);
     if state.bad_time {
         side = side.push(
             text::caption("Preencha a hora e os minutos para definir o horário.")
@@ -484,10 +544,13 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 ))),
         );
     }
-    row::with_children(vec![grid.into(), divider.into(), side.into()])
-        .spacing(14)
-        .align_y(Alignment::Start)
-        .into()
+    row::with_children(vec![
+        ds::card(grid, alpha).into(),
+        ds::card(side, alpha).width(Length::Fill).into(),
+    ])
+    .spacing(ds::GAP)
+    .height(Length::Fill)
+    .into()
 }
 
 /// Campo do título, focado ao abrir o formulário.
@@ -513,9 +576,11 @@ fn weeks(month: NaiveDate) -> usize {
 /// Altura do conteúdo da página: a grade, com pelo menos 5 semanas para a
 /// coluna do dia caber três compromissos e o botão (fevereiro pode ter 4).
 pub fn content_height(state: &State) -> f32 {
-    grid_height(weeks(state.month).max(5))
+    grid_height(weeks(state.month).max(5)) + 2.0 * f32::from(ds::PAD)
 }
-const EVENT_HEIGHT: f32 = 32.0;
+/// Largura da grade dentro do cartão do mês.
+const GRID_W: f32 = 290.0;
+const EVENT_HEIGHT: f32 = 36.0;
 const EVENT_GAP: f32 = 4.0;
 
 /// Altura da lista para `count` compromissos, até `max` deles (o resto rola).
@@ -524,9 +589,9 @@ fn events_height(count: usize, max: usize) -> f32 {
     (shown * (EVENT_HEIGHT + EVENT_GAP) - EVENT_GAP).max(0.0)
 }
 
-/// Compromisso como cartão: faixa azul, título, horário à direita e ×.
+/// Compromisso como cartão: faixa azul, título com o horário embaixo e ×.
 fn event_card(entry: &agenda::Entry, alpha: f32) -> Element<'_, Message> {
-    let accent = container(widget::Space::new()).width(3).height(16).class(
+    let accent = container(widget::Space::new()).width(3).height(24).class(
         cosmic::theme::Container::custom(move |_| container::Style {
             background: Some(Color { a: alpha, ..BLUE }.into()),
             border: Border {
@@ -539,21 +604,27 @@ fn event_card(entry: &agenda::Entry, alpha: f32) -> Element<'_, Message> {
     container(
         row::with_children(vec![
             accent.into(),
-            text::body(&entry.title)
-                .size(13)
-                .ellipsize(cosmic::iced::core::text::Ellipsize::End(
-                    cosmic::iced::core::text::EllipsizeHeightLimit::Lines(1),
-                ))
-                .class(cosmic::theme::Text::Color(white(alpha)))
-                .width(Length::Fill)
+            column::with_children(vec![
+                text::body(&entry.title)
+                    .size(ds::TEXT_BODY)
+                    .line_height(1.2)
+                    .font(cosmic::font::semibold())
+                    .ellipsize(cosmic::iced::core::text::Ellipsize::End(
+                        cosmic::iced::core::text::EllipsizeHeightLimit::Lines(1),
+                    ))
+                    .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
+                    .into(),
+                text::body(
+                    entry
+                        .time
+                        .map_or_else(|| "Dia todo".into(), agenda::fmt_time),
+                )
+                .size(ds::TEXT_SMALL)
+                .line_height(1.2)
+                .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
                 .into(),
-            text::caption(
-                entry
-                    .time
-                    .map_or_else(|| "Dia todo".into(), agenda::fmt_time),
-            )
-            .size(11)
-            .class(cosmic::theme::Text::Color(white(0.5 * alpha)))
+            ])
+            .width(Length::Fill)
             .into(),
             navigation("×", Message::CalendarRemove(entry.clone()), alpha),
         ])
@@ -566,9 +637,9 @@ fn event_card(entry: &agenda::Entry, alpha: f32) -> Element<'_, Message> {
     .align_y(Alignment::Center)
     .class(cosmic::theme::Container::custom(move |_| {
         container::Style {
-            background: Some(white(0.045 * alpha).into()),
+            background: Some(white(0.05 * alpha).into()),
             border: Border {
-                radius: 8.0.into(),
+                radius: 10.0.into(),
                 ..Default::default()
             },
             ..Default::default()

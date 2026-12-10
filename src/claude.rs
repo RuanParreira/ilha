@@ -1012,6 +1012,8 @@ impl Window {
 
     /// Fração da janela já passada (0–1): onde o uso "deveria" estar se o
     /// consumo fosse uniforme.
+    // Só a ilha COSMIC mostra o tracinho do ritmo.
+    #[cfg_attr(windows, allow(dead_code))]
     pub fn pace(&self, now: DateTime<Local>) -> Option<f32> {
         let left = self.left(now)?;
         let done = 1.0 - left.num_seconds() as f32 / self.span.num_seconds() as f32;
@@ -1230,6 +1232,7 @@ pub fn fmt_ago(elapsed: TimeDelta) -> String {
         0 => "agora".to_owned(),
         1..60 => format!("há {minutes} min"),
         60..1440 => format!("há {} h", minutes / 60),
+        1440..2880 => "há 1 dia".to_owned(),
         _ => format!("há {} dias", minutes / 1440),
     }
 }
@@ -1262,6 +1265,8 @@ mod tests {
         assert_eq!(fmt_elapsed(Duration::from_secs(10)), "10s");
         assert_eq!(fmt_elapsed(Duration::from_secs(69)), "1m 9s");
         assert_eq!(fmt_elapsed(Duration::from_secs(3720)), "1h 2m");
+        assert_eq!(fmt_ago(TimeDelta::minutes(1500)), "há 1 dia");
+        assert_eq!(fmt_ago(TimeDelta::minutes(3000)), "há 2 dias");
     }
 
     #[test]

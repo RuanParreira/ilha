@@ -2,12 +2,15 @@
 //! do Windows (Core Audio). A ilha lê o estado só com a aba aberta; sem
 //! callbacks COM nem thread própria.
 
+use std::ffi::c_void;
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, eConsole, eRender,
+    AudioSessionStateActive, DEVICE_STATE_ACTIVE, DigitalAudioDisplayDevice, ERole,
+    EndpointFormFactor, Headphones, Headset, IAudioSessionControl2, IAudioSessionManager2,
+    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    PKEY_AudioEndpoint_FormFactor, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
@@ -19,6 +22,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::core::HRESULT;
 use windows::core::{Interface, PCWSTR, PWSTR};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +32,28 @@ pub struct Mixer {
     pub percent: u8,
     pub muted: bool,
     pub apps: Vec<App>,
+    /// Saídas ativas, para trocar a padrão.
+    pub outputs: Vec<Output>,
+}
+
+/// Uma saída de áudio ativa (alto-falantes, fone, monitor...).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub id: String,
+    /// Nome completo, com o driver ("Fone USB (Fuxi-H3)").
+    pub name: String,
+    /// Sem o driver ("Fone USB"), salvo se outra saída tiver o mesmo.
+    pub short: String,
+    pub kind: OutputKind,
+    pub current: bool,
+}
+
+/// Tipo da saída, para o ícone do chip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OutputKind {
+    Headphones,
+    Display,
+    Speakers,
 }
 
 /// Um app no mixer: as sessões de áudio dele somadas.
@@ -36,6 +62,8 @@ pub struct App {
     pub name: String,
     pub percent: u8,
     pub muted: bool,
+    /// Executável da primeira sessão, para o ícone.
+    pub path: Option<String>,
 }
 
 /// Inicia o COM na thread, se preciso, e o encerra no fim do escopo.
@@ -65,12 +93,136 @@ fn device() -> windows::core::Result<IMMDevice> {
     }
 }
 
+fn friendly_name(device: &IMMDevice) -> String {
+    unsafe {
+        device
+            .OpenPropertyStore(STGM_READ)
+            .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
+            .map(|value| value.to_string())
+            .unwrap_or_default()
+    }
+}
+
+/// "Monitor (AMD High Definition Audio Device)": o parêntese é o driver e
+/// cortava o nome; fica só "Monitor", como nas configurações rápidas.
+fn short_name(name: &str) -> &str {
+    name.split(" (").next().unwrap_or_default()
+}
+
+fn output_kind(form: Option<EndpointFormFactor>) -> OutputKind {
+    match form {
+        Some(form) if form == Headphones || form == Headset => OutputKind::Headphones,
+        Some(form) if form == DigitalAudioDisplayDevice => OutputKind::Display,
+        _ => OutputKind::Speakers,
+    }
+}
+
+/// Saídas ativas, na ordem do Windows; `current` marca a padrão.
+fn outputs(current: &str) -> windows::core::Result<Vec<Output>> {
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let list = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let mut found = Vec::new();
+        for index in 0..list.GetCount()? {
+            let Ok(device) = list.Item(index) else {
+                continue;
+            };
+            let Ok(id) = device.GetId() else {
+                continue;
+            };
+            let id = id.to_string().unwrap_or_default();
+            let name = friendly_name(&device);
+            let form = device
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|store| store.GetValue(&PKEY_AudioEndpoint_FormFactor))
+                .ok()
+                .and_then(|value| u32::try_from(&value).ok());
+            found.push(Output {
+                current: id == current,
+                short: short_name(&name).to_owned(),
+                kind: output_kind(form.map(|form| EndpointFormFactor(form as i32))),
+                name,
+                id,
+            });
+        }
+        // Dois "Alto-falantes": o nome curto não os distingue, volta o completo.
+        for index in 0..found.len() {
+            if found
+                .iter()
+                .filter(|other| other.short == found[index].short)
+                .count()
+                > 1
+            {
+                found[index].short = found[index].name.clone();
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Interface sem documentação que o próprio Windows (e EarTrumpet,
+/// SoundSwitch) usa para trocar a saída padrão; não há API pública para isso.
+/// Só o `set_default_endpoint` é chamado; os métodos antes dele existem para a
+/// ordem da vtable.
+#[windows::core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows::core::IUnknown {
+    fn get_mix_format(&self, device: PCWSTR, format: *mut *mut c_void) -> HRESULT;
+    fn get_device_format(&self, device: PCWSTR, default: i32, format: *mut *mut c_void) -> HRESULT;
+    fn reset_device_format(&self, device: PCWSTR) -> HRESULT;
+    fn set_device_format(&self, device: PCWSTR, endpoint: *mut c_void, mix: *mut c_void)
+    -> HRESULT;
+    fn get_processing_period(
+        &self,
+        device: PCWSTR,
+        default: i32,
+        period: *mut i64,
+        minimum: *mut i64,
+    ) -> HRESULT;
+    fn set_processing_period(&self, device: PCWSTR, period: *mut i64) -> HRESULT;
+    fn get_share_mode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
+    fn set_share_mode(&self, device: PCWSTR, mode: *mut c_void) -> HRESULT;
+    fn get_property_value(&self, device: PCWSTR, key: *const c_void, value: *mut c_void)
+    -> HRESULT;
+    fn set_property_value(&self, device: PCWSTR, key: *const c_void, value: *mut c_void)
+    -> HRESULT;
+    fn set_default_endpoint(&self, device: PCWSTR, role: ERole) -> HRESULT;
+}
+
+/// CLSID `CPolicyConfigClient`.
+const POLICY_CONFIG: windows::core::GUID =
+    windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+
+/// Troca a saída padrão, como o seletor das configurações rápidas (jogos e
+/// apps em geral, e chamadas).
+pub fn set_output(id: &str) {
+    let _com = Com::new();
+    let id: Vec<u16> = id.encode_utf16().chain([0]).collect();
+    let result = (|| -> windows::core::Result<()> {
+        unsafe {
+            let policy: IPolicyConfig = CoCreateInstance(&POLICY_CONFIG, None, CLSCTX_ALL)?;
+            for role in [eConsole, eMultimedia, eCommunications] {
+                policy
+                    .set_default_endpoint(PCWSTR(id.as_ptr()), role)
+                    .ok()?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!("saída de áudio: {error}");
+    }
+}
+
 fn endpoint(device: &IMMDevice) -> windows::core::Result<IAudioEndpointVolume> {
     unsafe { device.Activate(CLSCTX_ALL, None) }
 }
 
 /// Sessões tocando agora, com o nome do app de cada uma (sem os sons do sistema).
-fn sessions(device: &IMMDevice) -> windows::core::Result<Vec<(String, ISimpleAudioVolume)>> {
+#[allow(clippy::type_complexity)]
+fn sessions(
+    device: &IMMDevice,
+) -> windows::core::Result<Vec<(String, Option<String>, ISimpleAudioVolume)>> {
     let mut found = Vec::new();
     unsafe {
         let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
@@ -96,16 +248,17 @@ fn sessions(device: &IMMDevice) -> windows::core::Result<Vec<(String, ISimpleAud
                 .ok()
                 .and_then(|name| name.to_string().ok())
                 .unwrap_or_default();
+            let pid = control.GetProcessId().ok();
             let name = if display.is_empty() || display.starts_with('@') {
-                control
-                    .GetProcessId()
-                    .ok()
-                    .and_then(process_name)
-                    .unwrap_or_else(|| "App".into())
+                pid.and_then(process_name).unwrap_or_else(|| "App".into())
             } else {
                 display
             };
-            found.push((name, volume));
+            let path = pid
+                .filter(|pid| *pid != 0)
+                .and_then(image_path)
+                .map(|path| String::from_utf16_lossy(&path));
+            found.push((name, path, volume));
         }
     }
     Ok(found)
@@ -193,6 +346,7 @@ fn group(sessions: impl IntoIterator<Item = (String, f32, bool)>) -> Vec<App> {
                 name,
                 percent: percent(volume),
                 muted,
+                path: None,
             }),
         }
     }
@@ -204,30 +358,28 @@ pub fn snapshot() -> Result<Mixer, String> {
     let read = || -> windows::core::Result<Mixer> {
         let device = device()?;
         let endpoint = endpoint(&device)?;
-        let name = unsafe {
-            device
-                .OpenPropertyStore(STGM_READ)
-                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
-                .map(|value| value.to_string())
-                .unwrap_or_default()
-        };
-        // "Monitor (AMD High Definition Audio Device)": o parêntese é o driver
-        // e cortava o nome; fica só "Monitor", como nas configurações rápidas.
-        let name = name.split(" (").next().unwrap_or_default().to_owned();
-        let apps = sessions(&device)?
-            .into_iter()
-            .filter_map(|(name, volume)| unsafe {
-                Some((
-                    name,
-                    volume.GetMasterVolume().ok()?,
-                    volume.GetMute().ok()?.as_bool(),
-                ))
-            });
+        let name = short_name(&friendly_name(&device)).to_owned();
+        let current = unsafe { device.GetId()?.to_string() }.unwrap_or_default();
+        let found = sessions(&device)?;
+        let mut apps = group(found.iter().filter_map(|(name, _, volume)| unsafe {
+            Some((
+                name.clone(),
+                volume.GetMasterVolume().ok()?,
+                volume.GetMute().ok()?.as_bool(),
+            ))
+        }));
+        for app in &mut apps {
+            app.path = found
+                .iter()
+                .find(|(name, path, _)| *name == app.name && path.is_some())
+                .and_then(|(_, path, _)| path.clone());
+        }
         Ok(Mixer {
             device: name,
+            outputs: outputs(&current).unwrap_or_default(),
             percent: percent(unsafe { endpoint.GetMasterVolumeLevelScalar()? }),
             muted: unsafe { endpoint.GetMute()? }.as_bool(),
-            apps: group(apps),
+            apps,
         })
     };
     read().map_err(|error| format!("Áudio indisponível: {}", error.message()))
@@ -258,9 +410,9 @@ pub fn set_system(percent: Option<u8>, muted: Option<bool>) {
 pub fn set_app(name: &str, percent: Option<u8>, muted: Option<bool>) {
     let _com = Com::new();
     let result = (|| -> windows::core::Result<()> {
-        for (_, volume) in sessions(&device()?)?
+        for (_, _, volume) in sessions(&device()?)?
             .into_iter()
-            .filter(|(session, _)| session == name)
+            .filter(|(session, _, _)| session == name)
         {
             unsafe {
                 if let Some(percent) = percent {
@@ -296,11 +448,13 @@ mod tests {
                     name: "Chrome".into(),
                     percent: 50,
                     muted: false,
+                    path: None,
                 },
                 App {
                     name: "Spotify".into(),
                     percent: 100,
                     muted: false,
+                    path: None,
                 },
             ]
         );
