@@ -1,8 +1,14 @@
 # Ilha
 
+[![CI](https://github.com/RuanParreira/ilha/actions/workflows/ci.yml/badge.svg)](https://github.com/RuanParreira/ilha/actions/workflows/ci.yml)
+[![Versão](https://img.shields.io/github/v/release/RuanParreira/ilha?label=vers%C3%A3o)](https://github.com/RuanParreira/ilha/releases/latest)
+[![Licença](https://img.shields.io/github/license/RuanParreira/ilha?label=licen%C3%A7a)](LICENSE)
+
 Uma ilha dinâmica no topo da tela do Windows: música, agenda, timer, tarefas,
 volume, arquivos e seus agentes de código (Claude Code e Codex) num só lugar,
 sempre à mão e fora do caminho.
+
+![A ilha aberta na aba Início, com o player, a semana e os atalhos de timer e tarefas](docs/img/ilha.png)
 
 Feita em Rust com [libcosmic](https://github.com/pop-os/libcosmic). Roda
 inteira no seu computador: **não acessa a internet** e não coleta nada.
@@ -36,8 +42,8 @@ se recolhe a um traço para não cobrir as abas; em tela cheia, some.
 
 - **Início:** a semana com os dias marcados, o player e atalhos para o timer
   e as tarefas. Clicar na semana abre a agenda: calendário do mês e
-  compromissos do dia, com aviso antes da hora (5, 10, 15 ou 30 minutos) ou
-  de dia todo.
+  compromissos do dia. Os com horário avisam 5, 10, 15 ou 30 minutos antes
+  (ou só na hora); os de dia todo avisam às 9:00.
 - **Timer:** contagem simples ou pomodoro, com som do Windows no fim. A
   contagem segue visível com a ilha fechada.
 - **Mixer:** volume geral, troca da saída de som e volume de cada app que
@@ -48,7 +54,7 @@ se recolhe a um traço para não cobrir as abas; em tela cheia, some.
 - **Agents:** aparece se você usa o Claude Code ou o Codex. Mostra um pet que
   acompanha o que o agente está fazendo (um por sessão), os tokens de hoje e
   dos últimos 7 dias e os limites do plano do Claude. Quando um turno
-  termina ou pede aprovação, a ilha avisa.
+  termina, a ilha avisa.
 
 O player funciona com qualquer app que publique controles de mídia no Windows
 (Spotify, navegadores, etc.).
@@ -99,6 +105,20 @@ O código está em `src` e os recursos (ícones e fonte) em `assets`. As cores,
 medidas e peças da interface estão em
 [docs/design-system.md](docs/design-system.md), e as próximas funções, em
 [docs/roadmap.md](docs/roadmap.md).
+
+## Limitações conhecidas
+
+- Leitores de tela ainda não leem os controles da ilha (a navegação por Tab
+  funciona).
+- Pedidos de aprovação do Claude Code ainda não aparecem na ilha: dependem
+  dos hooks do Claude no Windows, que estão no [roadmap](docs/roadmap.md).
+- O instalador não é assinado, por isso o aviso do Windows ao abrir.
+
+## Contribuir
+
+Issues e pull requests são bem-vindos. O CI confere formatação, clippy e
+testes em cada PR; rode os mesmos comandos de [Compilar](#compilar) antes
+de enviar.
 
 ## História
 
