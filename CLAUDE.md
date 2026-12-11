@@ -44,7 +44,7 @@ Depois de mudar a ilha, instalar com `install` e conferir na tela. Para validar 
   2. Rodar `.\scripts\windows.ps1 release -Version X.Y.Z`. Ele muda o `Cargo.toml` e o `Cargo.lock`, compila e gera `target\installer\IlhaSetup-X.Y.Z.exe`.
   3. O usuário testa o instalador. Os comandos do Claude rodam numa sandbox: o registro que eles gravam (Aplicativos instalados, aviso de "já instalada") não vale no Windows real.
   4. Commit `chore(windows): versão X.Y.Z` e tag anotada `windows-vX.Y.Z`.
-  5. Push só com autorização: `git push origin master windows windows-vX.Y.Z`.
+  5. Push só com autorização: `git push origin master windows-vX.Y.Z`.
   6. Com autorização, publicar o GitHub Release: `gh release create windows-vX.Y.Z target\installer\IlhaSetup-X.Y.Z.exe --title "Ilha para Windows X.Y.Z"`, com notas curtas sobre o que mudou. O link de Download do README (`releases/latest`) passa a apontar para ele. Não há atualização automática, porque a ilha não acessa a rede. Quem já tem a ilha roda o instalador novo.
 
 ## Commits
