@@ -109,6 +109,8 @@ descontinuada; o código dela está guardado na tag
 
 ## Licença
 
+Copyright (C) 2026 Ruan Parreira.
+
 Código sob a [GPL-3.0](LICENSE): você pode usar, estudar, modificar e
 redistribuir, inclusive versões alteradas, desde que elas sigam sob a GPL-3.0
 com o código-fonte disponível. A fonte Poppins segue a própria licença, a
