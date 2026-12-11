@@ -41,6 +41,8 @@ Name: "startup"; Description: "Iniciar a ilha junto com o Windows"
 
 [Files]
 Source: "target\release\{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+; A Poppins vai embutida no .exe; a OFL pede a licença junto.
+Source: "assets\fonts\poppins\OFL.txt"; DestDir: "{app}"; DestName: "Poppins-OFL.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Ilha"; Filename: "{app}\{#Exe}"; WorkingDir: "{app}"
