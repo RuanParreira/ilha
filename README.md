@@ -11,7 +11,8 @@ sempre à mão e fora do caminho.
 ![A ilha aberta na aba Início, com o player, a semana e os atalhos de timer e tarefas](docs/img/ilha.png)
 
 Feita em Rust com [libcosmic](https://github.com/pop-os/libcosmic). Roda
-inteira no seu computador: **não acessa a internet** e não coleta nada.
+inteira no seu computador: **não acessa a internet** e não coleta nada
+(detalhes em [Privacidade](#privacidade)).
 
 ## Download
 
@@ -48,13 +49,13 @@ se recolhe a um traço para não cobrir as abas; em tela cheia, some.
   contagem segue visível com a ilha fechada.
 - **Mixer:** volume geral, troca da saída de som e volume de cada app que
   está tocando.
-- **Tarefas:** uma lista rápida para o dia, com progresso.
+- **Tarefas:** uma lista rápida de afazeres, com progresso.
 - **Bandeja:** arraste arquivos do Explorador para a ilha e depois arraste-os
   para onde quiser. Ela guarda só o caminho; os arquivos não saem do lugar.
 - **Agents:** aparece se você usa o Claude Code ou o Codex. Mostra um pet que
   acompanha o que o agente está fazendo (um por sessão), os tokens de hoje e
-  dos últimos 7 dias e os limites do plano do Claude. Quando um turno
-  termina, a ilha avisa.
+  dos últimos 7 dias e os limites do plano. Quando um turno termina, a ilha
+  avisa.
 
 O player funciona com qualquer app que publique controles de mídia no Windows
 (Spotify, navegadores, etc.).
@@ -68,8 +69,9 @@ Windows ou de arquivos locais:
 - capas e controles de mídia vêm das sessões de mídia do Windows;
 - os dados dos agentes vêm dos logs locais em `%USERPROFILE%\.claude` e
   `%USERPROFILE%\.codex`, lidos só para contar tokens e saber o estado da
-  sessão. Os limites do Claude são consultados com o próprio
-  `claude -p /usage`.
+  sessão. Os limites do Codex também vêm desses logs; os do Claude, do
+  próprio Claude Code (`claude -p /usage`), que consulta a sua conta. A ilha
+  em si não abre nenhuma conexão.
 
 ## Compilar
 
