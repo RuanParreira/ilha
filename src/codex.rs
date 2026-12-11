@@ -739,7 +739,7 @@ mod tests {
             &mut tracker,
             &mut file,
             "session_meta",
-            json!({"id":"one","cwd":"/tmp/ilha","originator":"Codex Desktop"}),
+            json!({"id":"one","cwd":r"C:\Projetos\ilha","originator":"Codex Desktop"}),
             5,
         );
         let record = json!({"response_id":"r1","turn_id":"t1","usage":{"input_tokens":100,"cached_input_tokens":80,"output_tokens":20,"reasoning_output_tokens":12}});
@@ -765,7 +765,7 @@ mod tests {
             &mut tracker,
             &mut file,
             "session_meta",
-            json!({"id":"one","cwd":"/tmp/ilha"}),
+            json!({"id":"one","cwd":r"C:\Projetos\ilha"}),
             10,
         );
         event(
@@ -855,7 +855,7 @@ mod tests {
         let at: DateTime<Local> = SystemTime::now().into();
         let line = format!(
             "{}\n",
-            json!({"type":"session_meta","timestamp":at.to_rfc3339(),"payload":{"id":"one","cwd":"/tmp/ação"}})
+            json!({"type":"session_meta","timestamp":at.to_rfc3339(),"payload":{"id":"one","cwd":r"C:\Projetos\ação"}})
         );
         let split = line.find('ç').unwrap() + 1;
         std::fs::write(&path, &line.as_bytes()[..split]).unwrap();

@@ -1,13 +1,12 @@
 //! Compromissos marcados no calendário da ilha. Só locais: ficam em
-//! `~/.local/share/ilha/agenda.json`, sem sincronizar com nada (a ilha não
+//! `%LOCALAPPDATA%\Ilha\agenda.json`, sem sincronizar com nada (a ilha não
 //! acessa a rede).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike};
 use serde::{Deserialize, Serialize};
 
-const STORE: &str = ".local/share/ilha/agenda.json";
 /// Quanto antes do horário vem o primeiro lembrete.
 pub const HEADS_UP: TimeDelta = TimeDelta::minutes(10);
 
@@ -28,7 +27,6 @@ impl Entry {
         self.time.map(|t| self.date.and_time(t))
     }
 
-    #[cfg(windows)]
     fn at_and_lead(&self) -> Option<(NaiveDateTime, TimeDelta)> {
         Some((self.at()?, self.heads_up()))
     }
@@ -40,15 +38,6 @@ impl Entry {
     }
 }
 
-/// Lembrete que deu a hora.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Reminder {
-    /// Faltam `HEADS_UP` para começar.
-    Soon(String),
-    /// Começa agora.
-    Now(String),
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Agenda {
     /// Em ordem (dia, hora); os sem hora vêm antes no dia.
@@ -56,7 +45,6 @@ pub struct Agenda {
 }
 
 impl Agenda {
-    #[cfg(windows)]
     pub fn load_from(path: &Path) -> std::io::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -70,7 +58,6 @@ impl Agenda {
         Ok(agenda)
     }
 
-    #[cfg(windows)]
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write;
         if let Some(dir) = path.parent() {
@@ -83,42 +70,6 @@ impl Agenda {
         file.sync_all()?;
         drop(file);
         std::fs::rename(tmp, path)
-    }
-
-    pub fn load() -> Self {
-        let entries: Vec<Entry> = store()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|text| {
-                serde_json::from_str(&text)
-                    .inspect_err(|err| tracing::warn!(%err, "agenda.json inválido"))
-                    .ok()
-            })
-            .unwrap_or_default();
-        let mut agenda = Agenda { entries };
-        agenda.sort();
-        agenda
-    }
-
-    pub fn save(&self) {
-        let Some(path) = store() else {
-            return;
-        };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        let text = match serde_json::to_string_pretty(&self.entries) {
-            Ok(text) => text,
-            Err(err) => {
-                tracing::warn!(%err, "não consegui montar a agenda");
-                return;
-            }
-        };
-        // Escreve num temporário e renomeia: uma queda no meio não apaga a
-        // agenda inteira.
-        let tmp = path.with_extension("json.tmp");
-        if let Err(err) = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
-            tracing::warn!(%err, "não consegui salvar a agenda");
-        }
     }
 
     fn sort(&mut self) {
@@ -144,32 +95,9 @@ impl Agenda {
         self.on(day).next().is_some()
     }
 
-    /// Próximo compromisso de hoje em diante: com hora, só os que ainda não
-    /// começaram; sem hora, os de hoje contam o dia inteiro.
-    pub fn next(&self, now: NaiveDateTime) -> Option<&Entry> {
-        self.entries.iter().find(|e| match e.at() {
-            Some(at) => at >= now,
-            None => e.date >= now.date(),
-        })
-    }
-
-    /// Lembretes cujo instante caiu em (`since`, `now`]. Se os dois caem no
-    /// mesmo intervalo (marcado para daqui a pouco), vale só o "agora".
-    pub fn due(&self, since: NaiveDateTime, now: NaiveDateTime) -> Vec<Reminder> {
-        self.hits(since, now)
-            .map(|(e, now)| {
-                if now {
-                    Reminder::Now(e.title.clone())
-                } else {
-                    Reminder::Soon(e.title.clone())
-                }
-            })
-            .collect()
-    }
-
-    /// Como `due`, com o compromisso inteiro (para saber a antecedência).
-    /// `true` = começa agora.
-    #[cfg(windows)]
+    /// Lembretes cujo instante caiu em (`since`, `now`], com `true` quando o
+    /// compromisso começa agora. Se os dois caem no mesmo intervalo (marcado
+    /// para daqui a pouco), vale só o "agora".
     pub fn due_entries(&self, since: NaiveDateTime, now: NaiveDateTime) -> Vec<(&Entry, bool)> {
         self.hits(since, now).collect()
     }
@@ -195,7 +123,6 @@ impl Agenda {
 
     /// Próximo instante depois de `after` em que algum lembrete dispara: a
     /// ilha agenda o tique para ele em vez de conferir a cada minuto.
-    #[cfg(windows)]
     pub fn next_alert(&self, after: NaiveDateTime) -> Option<NaiveDateTime> {
         self.entries
             .iter()
@@ -234,10 +161,6 @@ pub fn fmt_time(t: NaiveTime) -> String {
     }
 }
 
-fn store() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| Path::new(&h).join(STORE))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,6 +171,13 @@ mod tests {
 
     fn hm(h: u32, m: u32) -> NaiveTime {
         NaiveTime::from_hms_opt(h, m, 0).unwrap()
+    }
+
+    fn due(a: &Agenda, since: NaiveDateTime, now: NaiveDateTime) -> Vec<(&str, bool)> {
+        a.due_entries(since, now)
+            .into_iter()
+            .map(|(e, now)| (e.title.as_str(), now))
+            .collect()
     }
 
     fn entry(day: u32, time: Option<NaiveTime>, title: &str) -> Entry {
@@ -292,39 +222,17 @@ mod tests {
     }
 
     #[test]
-    fn next_skips_what_already_started() {
-        let mut a = Agenda::default();
-        a.add(entry(3, Some(hm(9, 0)), "reunião"));
-        a.add(entry(3, None, "feriado"));
-        a.add(entry(4, Some(hm(15, 0)), "dentista"));
-        let at = |h, m| d(3).and_time(hm(h, m));
-        assert_eq!(a.next(at(8, 0)).unwrap().title, "feriado");
-        a.remove(&entry(3, None, "feriado"));
-        assert_eq!(a.next(at(8, 0)).unwrap().title, "reunião");
-        assert_eq!(a.next(at(9, 1)).unwrap().title, "dentista");
-    }
-
-    #[test]
     fn reminds_ahead_and_on_time() {
         let mut a = Agenda::default();
         a.add(entry(3, Some(hm(15, 0)), "dentista"));
         a.add(entry(3, None, "feriado"));
         let at = |h, m| d(3).and_time(hm(h, m));
-        assert!(a.due(at(14, 49), at(14, 49)).is_empty());
-        assert_eq!(
-            a.due(at(14, 49), at(14, 50)),
-            [Reminder::Soon("dentista".into())]
-        );
-        assert!(a.due(at(14, 50), at(14, 59)).is_empty());
-        assert_eq!(
-            a.due(at(14, 59), at(15, 0)),
-            [Reminder::Now("dentista".into())]
-        );
+        assert!(due(&a, at(14, 49), at(14, 49)).is_empty());
+        assert_eq!(due(&a, at(14, 49), at(14, 50)), [("dentista", false)]);
+        assert!(due(&a, at(14, 50), at(14, 59)).is_empty());
+        assert_eq!(due(&a, at(14, 59), at(15, 0)), [("dentista", true)]);
         // Dormiu por cima dos dois: só o "agora".
-        assert_eq!(
-            a.due(at(14, 0), at(15, 5)),
-            [Reminder::Now("dentista".into())]
-        );
+        assert_eq!(due(&a, at(14, 0), at(15, 5)), [("dentista", true)]);
     }
 
     #[test]
@@ -339,21 +247,15 @@ mod tests {
             ..entry(3, Some(hm(16, 0)), "reunião")
         });
         let at = |h, m| d(3).and_time(hm(h, m));
-        assert_eq!(
-            a.due(at(14, 29), at(14, 30)),
-            [Reminder::Soon("dentista".into())]
-        );
+        assert_eq!(due(&a, at(14, 29), at(14, 30)), [("dentista", false)]);
         assert!(
-            a.due(at(14, 49), at(14, 50)).is_empty(),
+            due(&a, at(14, 49), at(14, 50)).is_empty(),
             "não avisa nos 10 min"
         );
         assert!(
-            a.due(at(15, 49), at(15, 50)).is_empty(),
+            due(&a, at(15, 49), at(15, 50)).is_empty(),
             "lead 0: sem aviso antes"
         );
-        assert_eq!(
-            a.due(at(15, 59), at(16, 0)),
-            [Reminder::Now("reunião".into())]
-        );
+        assert_eq!(due(&a, at(15, 59), at(16, 0)), [("reunião", true)]);
     }
 }

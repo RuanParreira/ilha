@@ -2,7 +2,7 @@
 //!
 //! O Claude Code grava cada sessão em `~/.claude/projects/<projeto>/<id>.jsonl`;
 //! cada resposta do modelo traz `message.usage`. Na partida lemos os arquivos
-//! recentes; depois o inotify avisa quando um arquivo cresce e lemos só o que
+//! recentes; depois o `notify` avisa quando um arquivo cresce e lemos só o que
 //! foi acrescentado. Nada sai da máquina.
 //!
 //! Uma mesma resposta aparece em várias linhas (uma por bloco de conteúdo,
@@ -56,9 +56,9 @@ const CLEAR_LINK: Duration = Duration::from_secs(10);
 const ENDED_KEEP: Duration = Duration::from_secs(24 * 3600);
 /// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
 /// (`<sessão>.waiting`), compactações em curso (`<sessão>.compacting`) e
-/// sessões encerradas (`<sessão>.ended`), relativo ao HOME (no Windows,
-/// `%LOCALAPPDATA%\Ilha\claude`). Ver docs/arquitetura.md.
-const WAITING_DIR: &str = ".cache/ilha/claude";
+/// sessões encerradas (`<sessão>.ended`): `%LOCALAPPDATA%\Ilha\claude`. Sem
+/// `LOCALAPPDATA`, o mesmo caminho a partir da pasta do usuário.
+const WAITING_DIR: &str = r"AppData\Local\Ilha\claude";
 /// Sem `~/.claude/projects`, de quanto em quanto tempo ver se apareceu.
 const INSTALL_CHECK: Duration = Duration::from_secs(5 * 60);
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
@@ -117,15 +117,18 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         let mut watcher = match watcher {
             Ok(w) => w,
             Err(err) => {
-                tracing::warn!(?err, "inotify indisponível; consumo do Claude desativado");
+                tracing::warn!(
+                    ?err,
+                    "observador de arquivos indisponível; consumo do Claude desativado"
+                );
                 return;
             }
         };
         if let Err(err) = watcher.watch(&root, RecursiveMode::Recursive) {
-            tracing::warn!(?err, "não consegui observar ~/.claude/projects");
+            tracing::warn!(?err, "não consegui observar a pasta de projetos do Claude");
             return;
         }
-        // Pasta dos hooks: criada já para o inotify poder observá-la.
+        // Pasta dos hooks: criada já para o `notify` poder observá-la.
         let waiting_dir = crate::agents::windows_dir("claude")
             .unwrap_or_else(|| root.join("../../").join(WAITING_DIR));
         forget_old_ends(&waiting_dir);
@@ -1041,17 +1044,12 @@ impl Limits {
 /// `--no-session-persistence` evita um log novo (que pareceria atividade).
 pub async fn fetch_limits() -> Option<Limits> {
     let home = std::env::home_dir()?;
-    // O serviço systemd não tem `~/.local/bin` (onde o instalador põe o
-    // `claude`) no PATH.
-    let local = home.join(if cfg!(windows) {
-        ".local/bin/claude.exe"
-    } else {
-        ".local/bin/claude"
-    });
+    // O instalador nativo põe o `claude` em `~/.local/bin`, que nem sempre
+    // está no PATH da ilha.
+    let local = home.join(".local/bin/claude.exe");
     // Instalado pelo npm, no Windows é um `claude.cmd`, que o `Command` não
     // acha pelo PATH só com o nome.
     let npm = std::env::var_os("APPDATA")
-        .filter(|_| cfg!(windows))
         .map(|dir| std::path::Path::new(&dir).join("npm").join("claude.cmd"))
         .filter(|path| path.is_file());
     let program = if local.is_file() {
@@ -1075,7 +1073,6 @@ pub async fn fetch_limits() -> Option<Limits> {
     .stdin(std::process::Stdio::null())
     .kill_on_drop(true);
     // Sem isso o Windows abre uma janela de console a cada consulta.
-    #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let output = match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => out,
@@ -1313,7 +1310,7 @@ mod tests {
         let now = chrono::Utc::now().to_rfc3339();
         let line = |id: &str, out: u64| {
             format!(
-                r#"{{"type":"assistant","timestamp":"{now}","requestId":"r-{id}","cwd":"/home/x/meu-projeto","message":{{"id":"{id}","usage":{{"input_tokens":10,"output_tokens":{out},"cache_creation_input_tokens":100,"cache_read_input_tokens":1000}}}}}}"#
+                r#"{{"type":"assistant","timestamp":"{now}","requestId":"r-{id}","cwd":"C:\\Users\\x\\meu-projeto","message":{{"id":"{id}","usage":{{"input_tokens":10,"output_tokens":{out},"cache_creation_input_tokens":100,"cache_read_input_tokens":1000}}}}}}"#
             ) + "\n"
         };
 
@@ -1416,11 +1413,11 @@ mod tests {
         };
         let a = dir.join("aaa.jsonl");
         let b = dir.join("bbb.jsonl");
-        std::fs::write(&a, ask("/x/alfa")).unwrap();
-        std::fs::write(&b, ask("/x/beta")).unwrap();
+        std::fs::write(&a, ask(r"C:\\x\\alfa")).unwrap();
+        std::fs::write(&b, ask(r"C:\\x\\beta")).unwrap();
         // Subagente conta para a sessão que o chamou.
         let helper = sub.join("agent-1.jsonl");
-        std::fs::write(&helper, ask("/x/alfa")).unwrap();
+        std::fs::write(&helper, ask(r"C:\\x\\alfa")).unwrap();
         assert_eq!(session_id(&helper), "aaa");
 
         let mut tracker = Tracker::default();
@@ -1435,7 +1432,7 @@ mod tests {
         // Só a sessão "beta" termina: só ela comemora.
         let end =
             r#"{"type":"system","subtype":"turn_duration","durationMs":1000}"#.to_owned() + "\n";
-        std::fs::write(&b, ask("/x/beta") + &end).unwrap();
+        std::fs::write(&b, ask(r"C:\\x\\beta") + &end).unwrap();
         tracker.read_new(&b);
         let stats = tracker.stats();
         let beta = stats.sessions.iter().find(|s| s.project == "beta").unwrap();
@@ -1450,7 +1447,8 @@ mod tests {
     fn restart_mid_turn_stays_active() {
         let dir = std::env::temp_dir().join(format!("ilha-restart-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let ask = r#"{"type":"user","cwd":"/x/alfa","message":{"content":"oi"}}"#.to_owned() + "\n";
+        let ask =
+            r#"{"type":"user","cwd":"C:\\x\\alfa","message":{"content":"oi"}}"#.to_owned() + "\n";
         let end =
             r#"{"type":"system","subtype":"turn_duration","durationMs":1000}"#.to_owned() + "\n";
         std::fs::write(dir.join("aberto.jsonl"), &ask).unwrap();
@@ -1619,7 +1617,7 @@ mod tests {
         let now = chrono::Utc::now().to_rfc3339();
         let reply = |id: &str, out: u64| {
             format!(
-                r#"{{"type":"assistant","timestamp":"{now}","cwd":"/x/proj","message":{{"id":"{id}","usage":{{"output_tokens":{out}}}}}}}"#
+                r#"{{"type":"assistant","timestamp":"{now}","cwd":"C:\\x\\proj","message":{{"id":"{id}","usage":{{"output_tokens":{out}}}}}}}"#
             ) + "\n"
         };
         let main = dir.join("sss.jsonl");
@@ -1644,7 +1642,7 @@ mod tests {
         let path = dir.join("desktop.jsonl");
         let now = Local::now().to_rfc3339();
         let line = format!(
-            "{{\"type\":\"user\",\"entrypoint\":\"claude-desktop\",\"cwd\":\"/tmp/project\",\"timestamp\":\"{now}\"}}\n"
+            "{{\"type\":\"user\",\"entrypoint\":\"claude-desktop\",\"cwd\":\"C:\\\\Projetos\\\\project\",\"timestamp\":\"{now}\"}}\n"
         );
         std::fs::write(&path, line).unwrap();
         let mut tracker = Tracker::scan(&dir);
@@ -1670,17 +1668,11 @@ mod tests {
     #[test]
     fn desktop_title_and_scratch_project() {
         assert_eq!(
-            project_name("/home/u/.config/Claude/scratch-workspaces/a/b/scratch-2026-11-09-8e4dad"),
-            "Desktop"
-        );
-        assert_eq!(project_name("/home/u/Projetos/ilha"), "ilha");
-        assert_eq!(
             project_name(
                 r"C:\Users\u\AppData\Local\Claude-Data\claude-x\scratch-workspaces\a\b\scratch-2026-11-13-0dec21"
             ),
             "Desktop"
         );
-        #[cfg(windows)]
         assert_eq!(project_name(r"C:\Projetos\ilha"), "ilha");
         let dir = std::env::temp_dir().join(format!("ilha-claude-title-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1708,7 +1700,7 @@ mod tests {
         let old = (Local::now() - chrono::Duration::minutes(5)).to_rfc3339();
         let now = Local::now().to_rfc3339();
         let line = |ts: &str| {
-            format!("{{\"type\":\"user\",\"cwd\":\"/x/proj\",\"timestamp\":\"{ts}\"}}\n")
+            format!("{{\"type\":\"user\",\"cwd\":\"C:\\\\x\\\\proj\",\"timestamp\":\"{ts}\"}}\n")
         };
         std::fs::write(proj.join("a.jsonl"), line(&old)).unwrap();
         std::fs::write(proj.join("b.jsonl"), line(&now)).unwrap();
@@ -1737,7 +1729,7 @@ mod tests {
         std::fs::create_dir_all(&marks).unwrap();
         let at = |secs: i64| (Local::now() + chrono::Duration::seconds(secs)).to_rfc3339();
         let line = |ts: &str| {
-            format!("{{\"type\":\"user\",\"cwd\":\"/x/proj\",\"timestamp\":\"{ts}\"}}\n")
+            format!("{{\"type\":\"user\",\"cwd\":\"C:\\\\x\\\\proj\",\"timestamp\":\"{ts}\"}}\n")
         };
         std::fs::write(proj.join("a.jsonl"), line(&at(-300))).unwrap();
         // "b" é o `/clear` de "a" (começou junto); "c" é outro terminal que

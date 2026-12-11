@@ -31,7 +31,7 @@ use windows::core::{HSTRING, IUnknown, Interface, Owned};
 
 const TICKS: f64 = 10_000_000.0;
 const EPOCH_TICKS: i128 = 116_444_736_000_000_000;
-/// Mesmo intervalo do modo mídia no COSMIC, para seek não encolher a ilha.
+/// Tolerância a pausas curtas, para seek e troca de faixa não encolherem a ilha.
 const MEDIA_LINGER: Duration = Duration::from_secs(4);
 const PLAYER_RETURN_DELAY: Duration = Duration::from_secs(1);
 const COMMAND_ERROR_SHOWN: Duration = Duration::from_secs(5);

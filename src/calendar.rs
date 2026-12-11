@@ -34,11 +34,6 @@ pub fn weekday_name(day: NaiveDate) -> &'static str {
     WEEKDAY_NAMES[day.weekday().num_days_from_sunday() as usize]
 }
 
-/// Mês abreviado, em minúsculas: "out".
-pub fn short_month(day: NaiveDate) -> String {
-    MONTHS[day.month0() as usize].chars().take(3).collect()
-}
-
 /// Primeiro dia do mês `offset` meses depois do de `today`.
 pub fn month_start(today: NaiveDate, offset: i32) -> NaiveDate {
     let first = today.with_day(1).expect("dia 1 sempre existe");

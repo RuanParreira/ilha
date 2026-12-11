@@ -1,5 +1,5 @@
 //! Aba Agents: consumo do Claude Code e do Codex, limites do plano e o
-//! mascote, seguindo a composição da versão COSMIC.
+//! mascote.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime};

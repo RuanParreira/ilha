@@ -34,25 +34,9 @@ fn label(value: impl Into<String>, size: u16, color: Color) -> Element<'static, 
         .into()
 }
 
-fn symbol(name: &'static str, size: u16, alpha: f32) -> Element<'static, Message> {
-    let handle = match name {
-        "accessories-clock-symbolic" => {
-            icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-timer-symbolic.svg"))
-        }
-        "audio-x-generic-symbolic" => icon::from_svg_bytes(include_bytes!(
-            "../assets/icons/ilha-media-audio-symbolic.svg"
-        )),
-        "x-office-calendar-symbolic" => {
-            icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-calendar-symbolic.svg"))
-        }
-        "ilha-tray-symbolic" => {
-            let mut handle = icon::from_svg_bytes(crate::tray_core::ICON_SVG);
-            handle.symbolic = true;
-            handle
-        }
-        _ => icon::from_name(name).size(size).handle(),
-    };
-    handle.icon().size(size).opacity(alpha).into()
+/// Ícone próprio na cor do texto.
+fn symbol(svg: &'static [u8], size: u16, alpha: f32) -> Element<'static, Message> {
+    tinted_icon(svg, size, white(1.0), alpha)
 }
 
 /// Aba do painel: só o texto, com um tracinho azul embaixo da ativa.
@@ -1096,7 +1080,7 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
 }
 
 /// Ícones próprios da bandeja: traço fino com a cor do tipo (vermelho PDF,
-/// azul imagem, âmbar compactado...); os do tema tinham cara de Linux.
+/// azul imagem, âmbar compactado...), no lugar dos ícones do tema.
 fn file_icon(name: &str, size: u16, alpha: f32) -> Element<'static, Message> {
     let rgb = |hex: u32| {
         Color::from_rgb8(
@@ -1110,39 +1094,39 @@ fn file_icon(name: &str, size: u16, alpha: f32) -> Element<'static, Message> {
             include_bytes!("../assets/icons/tray/folder.svg"),
             rgb(0xfac775),
         ),
-        "application-pdf" => (
+        "pdf" => (
             include_bytes!("../assets/icons/tray/pdf.svg"),
             rgb(0xf09595),
         ),
-        "image-x-generic" => (
+        "image" => (
             include_bytes!("../assets/icons/tray/image.svg"),
             rgb(0x85b7eb),
         ),
-        "audio-x-generic" => (
+        "audio" => (
             include_bytes!("../assets/icons/tray/audio.svg"),
             rgb(0xed93b1),
         ),
-        "video-x-generic" => (
+        "video" => (
             include_bytes!("../assets/icons/tray/video.svg"),
             rgb(0xafa9ec),
         ),
-        "package-x-generic" => (
+        "archive" => (
             include_bytes!("../assets/icons/tray/archive.svg"),
             rgb(0xfac775),
         ),
-        "text-x-script" => (
+        "code" => (
             include_bytes!("../assets/icons/tray/code.svg"),
             rgb(0x5dcaa5),
         ),
-        "x-office-document" => (
+        "document" => (
             include_bytes!("../assets/icons/tray/document.svg"),
             rgb(0x85b7eb),
         ),
-        "x-office-spreadsheet" => (
+        "sheet" => (
             include_bytes!("../assets/icons/tray/sheet.svg"),
             rgb(0x97c459),
         ),
-        "x-office-presentation" => (
+        "slides" => (
             include_bytes!("../assets/icons/tray/slides.svg"),
             rgb(0xf0997b),
         ),
@@ -1158,7 +1142,7 @@ fn tray_tile(path: &std::path::Path, selected: bool, alpha: f32) -> Element<'sta
         .to_string_lossy()
         .into_owned();
     let body = column::with_children(vec![
-        file_icon(crate::tray_core::icon_name(path), 24, alpha),
+        file_icon(crate::tray_core::file_kind(path), 24, alpha),
         text::caption(name)
             .size(ds::TEXT_SMALL)
             .line_height(1.2)
@@ -1222,10 +1206,10 @@ pub fn tray_scroll_id() -> cosmic::iced::widget::Id {
 pub fn compact_tray(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
     let count = ilha.tray.files.items.len();
     row::with_children(vec![
-        symbol("ilha-tray-symbolic", 14, alpha),
+        symbol(crate::tray_core::ICON_SVG, 14, alpha),
         widget::Space::new().width(Length::Fill).into(),
         label(count.to_string(), 12, white(alpha)),
-        symbol("text-x-generic-symbolic", 12, alpha),
+        symbol(include_bytes!("../assets/icons/tray/text.svg"), 12, alpha),
     ])
     .spacing(4)
     .width(320)
@@ -1478,7 +1462,7 @@ fn rounded_art(
         image.into()
     } else {
         symbol(
-            "audio-x-generic-symbolic",
+            include_bytes!("../assets/icons/ilha-media-audio-symbolic.svg"),
             if size < 40.0 { 16 } else { 32 },
             0.55 * alpha,
         )
@@ -2062,7 +2046,7 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .into()
 }
 
-/// Laranja no timer e no foco; verde na pausa do pomodoro (como no COSMIC).
+/// Azul no timer e no foco; verde na pausa do pomodoro.
 fn timer_color(kind: timer::Kind) -> Color {
     if kind == timer::Kind::Break {
         GREEN
@@ -2079,7 +2063,11 @@ fn timer_ring(ilha: &Ilha, size: f32, with_name: bool, alpha: f32) -> Element<'s
             .class(cosmic::theme::Text::Color(white(alpha)))
             .into(),
         None if with_name => column::with_children(vec![
-            symbol("accessories-clock-symbolic", 24, alpha),
+            symbol(
+                include_bytes!("../assets/icons/ilha-timer-symbolic.svg"),
+                24,
+                alpha,
+            ),
             label("Timer", 12, white(0.55 * alpha)),
         ])
         .spacing(6)
@@ -2316,11 +2304,15 @@ pub fn countdown(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
     .into()
 }
 
-/// Aviso de timer concluído na ilha fechada, como no COSMIC: o que é à
-/// esquerda, o texto à direita.
+/// Aviso de timer concluído na ilha fechada: o ícone à esquerda, o texto à
+/// direita.
 pub fn timer_notice(text: &str, alpha: f32) -> Element<'static, Message> {
     row::with_children(vec![
-        symbol("accessories-clock-symbolic", 16, alpha),
+        symbol(
+            include_bytes!("../assets/icons/ilha-timer-symbolic.svg"),
+            16,
+            alpha,
+        ),
         widget::Space::new().width(Length::Fill).into(),
         label(text, 14, white(alpha)),
     ])
@@ -2341,7 +2333,11 @@ pub fn agenda_notice(
         Alert::Today(title) => (title, "hoje".to_owned()),
     };
     row::with_children(vec![
-        symbol("x-office-calendar-symbolic", 16, alpha),
+        symbol(
+            include_bytes!("../assets/icons/ilha-calendar-symbolic.svg"),
+            16,
+            alpha,
+        ),
         text::body(title.to_owned())
             .size(13)
             .ellipsize(ONE_LINE)

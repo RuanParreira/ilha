@@ -1,4 +1,4 @@
-//! Calendário mensal, seguindo a composição da versão COSMIC.
+//! Calendário mensal e agenda do dia.
 
 use chrono::{Datelike, Local, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use cosmic::Element;

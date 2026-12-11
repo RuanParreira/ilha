@@ -107,7 +107,7 @@ impl State {
     }
 
     /// Tira da lista os arquivos que não existem mais (apagados ou movidos
-    /// pelo Explorer), como a versão COSMIC faz.
+    /// pelo Explorer).
     pub fn prune(&mut self) {
         let mut files = self.files.clone();
         if files.prune() {

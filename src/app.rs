@@ -15,10 +15,10 @@ use crate::timer::{Kind, Timer};
 
 pub const SURFACE: Size = Size::new(720.0, 340.0);
 const CLOSED: (f32, f32) = (160.0, 32.0);
-/// Como no COSMIC: com o mouse em cima, a ilha fechada cresce este tanto.
+/// Com o mouse em cima, a ilha fechada cresce este tanto.
 const HOVER_GROW: (f32, f32) = (40.0, 6.0);
-/// Escondida em tela cheia: encolhe para o centro do topo. (O COSMIC alarga
-/// para 190; aqui a ilha passava os últimos quadros como uma faixa fina.)
+/// Escondida em tela cheia: encolhe para o centro do topo. (Alargando, a ilha
+/// passava os últimos quadros como uma faixa fina.)
 const HIDDEN: (f32, f32) = (120.0, 0.0);
 /// Abaixo desta altura a ilha esmaece junto com a altura; acima do balanço
 /// da mola ao fechar (~29 px), então só a entrada/saída de tela cheia usa.
@@ -34,7 +34,7 @@ const TUCK_MOTION: Motion = Motion {
 };
 /// Espera ao sair da tela cheia antes de a ilha voltar.
 const RESTORE_DELAY: Duration = Duration::from_millis(250);
-/// Quanto o aviso de timer concluído fica na ilha fechada (como no COSMIC).
+/// Quanto o aviso de timer concluído fica na ilha fechada.
 const NOTICE_DURATION: Duration = Duration::from_secs(3);
 /// Quanto o painel fica sendo desenhado invisível depois de iniciar.
 const WARM_UP: Duration = Duration::from_millis(500);
@@ -1214,7 +1214,7 @@ impl Ilha {
                 {
                     let result = update.controller.send(&id, &track, Action::Seek(fraction));
                     update.error = result.as_ref().err().cloned();
-                    // Como no COSMIC: mostra já a nova posição, sem voltar à antiga.
+                    // Mostra já a nova posição, sem voltar à antiga.
                     let length = self
                         .player()
                         .filter(|player| player.id == id && player.track == track)
@@ -1306,7 +1306,7 @@ impl Ilha {
                 }
                 Ok(())
             }
-            // Como no COSMIC: tela cheia recolhe e esconde a ilha.
+            // Tela cheia recolhe e esconde a ilha.
             Message::Fullscreen(on) => {
                 // Saindo, a volta espera `RESTORE_DELAY` (ver `Restore`).
                 self.restoring = !on && self.fullscreen;
@@ -1570,7 +1570,7 @@ impl Ilha {
                 }
                 Ok(())
             }
-            // Como no COSMIC: ao acabar, som, aviso na ilha fechada e, no
+            // Ao acabar: som, aviso na ilha fechada e, no
             // pomodoro, a pausa emendada; o timer simples se encerra.
             Message::Tick => {
                 let now = SystemTime::now();
@@ -1824,7 +1824,7 @@ impl Ilha {
             self.tray.hovered = false;
             self.tray.close_pending = false;
         }
-        // Como no COSMIC: a escolha de um player pausado acaba ao fechar.
+        // A escolha de um player pausado acaba ao fechar.
         if !open && !self.player().is_some_and(|player| player.playing) {
             self.pinned = None;
         }
@@ -2517,7 +2517,7 @@ impl Ilha {
                 alpha
             }
         };
-        // Troca de página como no COSMIC: a antiga sai (fade_out) enquanto a
+        // Troca de página: a antiga sai (fade_out) enquanto a
         // nova entra (fade_in); as abas ficam paradas.
         if let Some(old) = self.leaving {
             let alpha = reveal * self.anim.fade_out() * coverage(old);
@@ -2543,7 +2543,7 @@ impl Ilha {
                 self.panel_size(),
             ));
         }
-        // O aviso passa na frente do contador e do player, como no COSMIC.
+        // O aviso passa na frente do contador e do player.
         if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {
             let opacity = (1.0 - reveal)
                 * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)

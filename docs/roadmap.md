@@ -60,10 +60,10 @@ janela. Preferências em `%LOCALAPPDATA%\Ilha\config.json`, aplicadas ao vivo.
 
 ## 3. Notificações do sistema
 
-- [ ] Mostrar na ilha as notificações dos outros apps do Windows, como na
-      versão COSMIC. Exige investigar a API (`UserNotificationListener`), a
-      permissão do usuário e se funciona sem empacotamento (MSIX). Não mostrar
-      nada sem uma fonte confiável.
+- [ ] Mostrar na ilha as notificações dos outros apps do Windows. Exige
+      investigar a API (`UserNotificationListener`), a permissão do usuário e
+      se funciona sem empacotamento (MSIX). Não mostrar nada sem uma fonte
+      confiável.
 
 ## Depois
 

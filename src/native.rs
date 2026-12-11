@@ -72,8 +72,8 @@ pub fn animations_enabled() -> bool {
     enabled != 0
 }
 
-/// Som de timer concluído: o de lembrete do esquema de sons do Windows (no
-/// COSMIC, o alarme do freedesktop). Assíncrono; sem o alias, toca o padrão.
+/// Som de timer concluído: o de lembrete do esquema de sons do Windows.
+/// Assíncrono; sem o alias, toca o padrão.
 pub fn alert() {
     // SAFETY: string estática terminada em NUL; sem módulo de recursos.
     unsafe {

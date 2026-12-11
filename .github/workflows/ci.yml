@@ -3,10 +3,22 @@ name: CI
 on:
   push:
     branches: [master]
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "docs/**", "LICENSE"]
 
 permissions:
   contents: read
+
+# Um push novo cancela a execução anterior do mesmo branch.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Sem informação de depuração: a compilação e o cache ficam bem menores.
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   check:
@@ -17,12 +29,15 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Só o master grava o cache; PRs só leem.
+          save-if: ${{ github.ref == 'refs/heads/master' }}
       - name: Formatação
         run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Testes
         run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
       - name: Scripts
         shell: powershell
         run: .\scripts\test_windows.ps1

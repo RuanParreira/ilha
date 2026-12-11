@@ -5,10 +5,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-/// No Windows, dados da ilha para um agente (marcas dos hooks, eventos):
+/// Dados da ilha para um agente (marcas dos hooks, eventos):
 /// `%LOCALAPPDATA%\Ilha\<agente>`, junto da agenda, em vez de criar `~/.cache`
-/// no perfil. No Linux cada adaptador mantém o caminho XDG dele.
-#[cfg(windows)]
+/// no perfil.
 pub fn windows_dir(agent: &str) -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Ilha").join(agent))
 }

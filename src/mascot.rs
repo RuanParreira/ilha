@@ -558,13 +558,11 @@ impl<Message> canvas::Program<Message, Theme, Renderer> for Mascot {
 }
 
 /// Colunas do corpo: à direita delas ficam o balão e os acessórios.
-#[allow(dead_code)] // só a ilha Windows usa
 pub const BODY_COLS: i32 = 12;
 
 impl Mascot {
     /// Só o corpo, sem o balão de ação, na escala dada (inteira: fracionária
     /// borra o pixel art), num espaço menor que o desenho inteiro.
-    #[allow(dead_code)] // só a ilha Windows usa
     pub fn body(
         &self,
         renderer: &Renderer,
