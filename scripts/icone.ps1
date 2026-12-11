@@ -1,8 +1,8 @@
-﻿# Gera o ícone da ilha (apps/ilha-windows/assets/ilha.ico), desenhado do zero
+﻿# Gera o ícone da ilha (assets/ilha.ico), desenhado do zero
 # com System.Drawing: quadrado azul, a ilha como cápsula preta e um ponto verde.
 # Uso: .\scripts\icone.ps1 [-Out <arquivo.ico>] [-Preview <prefixo dos PNGs>]
 
-param([string] $Out = (Join-Path (Split-Path -Parent $PSScriptRoot) "apps\ilha-windows\assets\ilha.ico"), [string] $Preview)
+param([string] $Out = (Join-Path (Split-Path -Parent $PSScriptRoot) "assets\ilha.ico"), [string] $Preview)
 Add-Type -AssemblyName System.Drawing
 
 function Round-Rect($g, $brush, [float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {

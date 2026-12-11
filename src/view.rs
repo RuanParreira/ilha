@@ -36,15 +36,15 @@ fn label(value: impl Into<String>, size: u16, color: Color) -> Element<'static, 
 
 fn symbol(name: &'static str, size: u16, alpha: f32) -> Element<'static, Message> {
     let handle = match name {
-        "accessories-clock-symbolic" => icon::from_svg_bytes(include_bytes!(
-            "../../../data/icons/ilha-timer-symbolic.svg"
-        )),
+        "accessories-clock-symbolic" => {
+            icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-timer-symbolic.svg"))
+        }
         "audio-x-generic-symbolic" => icon::from_svg_bytes(include_bytes!(
-            "../../../data/icons/ilha-media-audio-symbolic.svg"
+            "../assets/icons/ilha-media-audio-symbolic.svg"
         )),
-        "x-office-calendar-symbolic" => icon::from_svg_bytes(include_bytes!(
-            "../../../data/icons/ilha-calendar-symbolic.svg"
-        )),
+        "x-office-calendar-symbolic" => {
+            icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-calendar-symbolic.svg"))
+        }
         "ilha-tray-symbolic" => {
             let mut handle = icon::from_svg_bytes(crate::tray_core::ICON_SVG);
             handle.symbolic = true;
@@ -196,7 +196,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .into(),
         container(if total == 0 {
             tinted_icon(
-                include_bytes!("../../../data/icons/ilha-checkbox-symbolic.svg"),
+                include_bytes!("../assets/icons/ilha-checkbox-symbolic.svg"),
                 22,
                 white(0.35),
                 alpha,
@@ -263,7 +263,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let input = pill(
         row::with_children(vec![
             tinted_icon(
-                include_bytes!("../../../data/icons/ilha-plus-symbolic.svg"),
+                include_bytes!("../assets/icons/ilha-plus-symbolic.svg"),
                 14,
                 white(0.5),
                 alpha,
@@ -430,7 +430,7 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .width(Length::Fixed(220.0));
     let apps: Element<'_, Message> = if mixer.apps.is_empty() {
         empty_state(
-            include_bytes!("../../../data/icons/ilha-volume-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-volume-symbolic.svg"),
             "Nenhum app tocando som",
             None,
             Length::Fill,
@@ -501,13 +501,13 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
 fn output_chip(output: &crate::audio::Output, alpha: f32) -> Element<'_, Message> {
     let svg: &'static [u8] = match output.kind {
         crate::audio::OutputKind::Headphones => {
-            include_bytes!("../../../data/icons/ilha-headphones-symbolic.svg")
+            include_bytes!("../assets/icons/ilha-headphones-symbolic.svg")
         }
         crate::audio::OutputKind::Display => {
-            include_bytes!("../../../data/icons/ilha-display-symbolic.svg")
+            include_bytes!("../assets/icons/ilha-display-symbolic.svg")
         }
         crate::audio::OutputKind::Speakers => {
-            include_bytes!("../../../data/icons/ilha-volume-symbolic.svg")
+            include_bytes!("../assets/icons/ilha-volume-symbolic.svg")
         }
     };
     let current = output.current;
@@ -679,9 +679,9 @@ fn wide_slider(percent: u8, muted: bool, alpha: f32) -> Element<'static, Message
     // Ícone de som dentro da barra: preto sobre o preenchimento, claro sobre
     // o fundo quando o volume é baixo demais para cobri-lo.
     let svg: &'static [u8] = if muted {
-        include_bytes!("../../../data/icons/ilha-volume-muted-symbolic.svg")
+        include_bytes!("../assets/icons/ilha-volume-muted-symbolic.svg")
     } else {
-        include_bytes!("../../../data/icons/ilha-volume-symbolic.svg")
+        include_bytes!("../assets/icons/ilha-volume-symbolic.svg")
     };
     let ink = if percent >= 15 && !muted {
         Color::BLACK
@@ -741,12 +741,10 @@ fn volume_slider(
 fn mute_button(muted: bool, target: MixerTarget, alpha: f32) -> Element<'static, Message> {
     let handle = if muted {
         icon::from_svg_bytes(include_bytes!(
-            "../../../data/icons/ilha-volume-muted-symbolic.svg"
+            "../assets/icons/ilha-volume-muted-symbolic.svg"
         ))
     } else {
-        icon::from_svg_bytes(include_bytes!(
-            "../../../data/icons/ilha-volume-symbolic.svg"
-        ))
+        icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-volume-symbolic.svg"))
     };
     button::custom(
         handle
@@ -918,7 +916,7 @@ fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, M
     // Marcador redondo: vazado pendente; azul com ✓ quando feita.
     let mark = container(if done {
         tinted_icon(
-            include_bytes!("../../../data/icons/ilha-check-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-check-symbolic.svg"),
             11,
             GREEN,
             alpha,
@@ -995,7 +993,7 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         container(
             row::with_children(vec![
                 tinted_icon(
-                    include_bytes!("../../../data/icons/ilha-download-symbolic.svg"),
+                    include_bytes!("../assets/icons/ilha-download-symbolic.svg"),
                     16,
                     white(ds::INK_DIM),
                     alpha,
@@ -1109,49 +1107,46 @@ fn file_icon(name: &str, size: u16, alpha: f32) -> Element<'static, Message> {
     };
     let (svg, color): (&'static [u8], Color) = match name {
         "folder" => (
-            include_bytes!("../../../data/icons/tray/folder.svg"),
+            include_bytes!("../assets/icons/tray/folder.svg"),
             rgb(0xfac775),
         ),
         "application-pdf" => (
-            include_bytes!("../../../data/icons/tray/pdf.svg"),
+            include_bytes!("../assets/icons/tray/pdf.svg"),
             rgb(0xf09595),
         ),
         "image-x-generic" => (
-            include_bytes!("../../../data/icons/tray/image.svg"),
+            include_bytes!("../assets/icons/tray/image.svg"),
             rgb(0x85b7eb),
         ),
         "audio-x-generic" => (
-            include_bytes!("../../../data/icons/tray/audio.svg"),
+            include_bytes!("../assets/icons/tray/audio.svg"),
             rgb(0xed93b1),
         ),
         "video-x-generic" => (
-            include_bytes!("../../../data/icons/tray/video.svg"),
+            include_bytes!("../assets/icons/tray/video.svg"),
             rgb(0xafa9ec),
         ),
         "package-x-generic" => (
-            include_bytes!("../../../data/icons/tray/archive.svg"),
+            include_bytes!("../assets/icons/tray/archive.svg"),
             rgb(0xfac775),
         ),
         "text-x-script" => (
-            include_bytes!("../../../data/icons/tray/code.svg"),
+            include_bytes!("../assets/icons/tray/code.svg"),
             rgb(0x5dcaa5),
         ),
         "x-office-document" => (
-            include_bytes!("../../../data/icons/tray/document.svg"),
+            include_bytes!("../assets/icons/tray/document.svg"),
             rgb(0x85b7eb),
         ),
         "x-office-spreadsheet" => (
-            include_bytes!("../../../data/icons/tray/sheet.svg"),
+            include_bytes!("../assets/icons/tray/sheet.svg"),
             rgb(0x97c459),
         ),
         "x-office-presentation" => (
-            include_bytes!("../../../data/icons/tray/slides.svg"),
+            include_bytes!("../assets/icons/tray/slides.svg"),
             rgb(0xf0997b),
         ),
-        _ => (
-            include_bytes!("../../../data/icons/tray/text.svg"),
-            white(0.7),
-        ),
+        _ => (include_bytes!("../assets/icons/tray/text.svg"), white(0.7)),
     };
     tinted_icon(svg, size, color, alpha)
 }
@@ -1179,12 +1174,10 @@ fn tray_tile(path: &std::path::Path, selected: bool, alpha: f32) -> Element<'sta
     // × no canto, por cima: o conteúdo fica centrado no cartão inteiro.
     let remove = container(
         button::custom(
-            icon::from_svg_bytes(include_bytes!(
-                "../../../data/icons/ilha-close-symbolic.svg"
-            ))
-            .icon()
-            .size(9)
-            .opacity(0.45 * alpha),
+            icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-close-symbolic.svg"))
+                .icon()
+                .size(9)
+                .opacity(0.45 * alpha),
         )
         .padding(6)
         .on_press(Message::TrayRemove(path.to_owned()))
@@ -1407,7 +1400,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .height(HOME_GLYPH)
         .into(),
         None => tinted_icon(
-            include_bytes!("../../../data/icons/ilha-alarm-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-alarm-symbolic.svg"),
             HOME_GLYPH as u16,
             white(ds::INK),
             alpha,
@@ -1417,7 +1410,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         shortcut(timer_glyph, timer_title, timer_detail, Page::Timer),
         shortcut(
             tinted_icon(
-                include_bytes!("../../../data/icons/ilha-checkbox-symbolic.svg"),
+                include_bytes!("../assets/icons/ilha-checkbox-symbolic.svg"),
                 HOME_GLYPH as u16,
                 white(ds::INK),
                 alpha,
@@ -1549,19 +1542,19 @@ fn transport(
 ) -> Element<'static, Message> {
     let (svg, title): (&'static [u8], _) = match action {
         media::Action::Previous => (
-            include_bytes!("../../../data/icons/ilha-media-previous-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-media-previous-symbolic.svg"),
             "Anterior",
         ),
         media::Action::Next => (
-            include_bytes!("../../../data/icons/ilha-media-next-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-media-next-symbolic.svg"),
             "Próxima",
         ),
         _ if playing => (
-            include_bytes!("../../../data/icons/ilha-media-pause-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-media-pause-symbolic.svg"),
             "Pausar",
         ),
         _ => (
-            include_bytes!("../../../data/icons/ilha-media-play-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-media-play-symbolic.svg"),
             "Reproduzir",
         ),
     };
@@ -1870,7 +1863,7 @@ fn player_selector<'a>(
         return None;
     }
     let switch = icon::from_svg_bytes(include_bytes!(
-        "../../../data/icons/ilha-media-switch-symbolic.svg"
+        "../assets/icons/ilha-media-switch-symbolic.svg"
     ))
     .icon()
     .size(10)
@@ -2093,7 +2086,7 @@ fn timer_ring(ilha: &Ilha, size: f32, with_name: bool, alpha: f32) -> Element<'s
         .align_x(Alignment::Center)
         .into(),
         None => tinted_icon(
-            include_bytes!("../../../data/icons/ilha-alarm-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-alarm-symbolic.svg"),
             30,
             white(0.45),
             alpha,
@@ -2157,15 +2150,15 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     }];
     if let Some(timer) = ilha.timer {
         let toggle: &'static [u8] = if timer.paused() {
-            include_bytes!("../../../data/icons/ilha-media-play-symbolic.svg")
+            include_bytes!("../assets/icons/ilha-media-play-symbolic.svg")
         } else {
-            include_bytes!("../../../data/icons/ilha-media-pause-symbolic.svg")
+            include_bytes!("../assets/icons/ilha-media-pause-symbolic.svg")
         };
         info.push(
             row::with_children(vec![
                 round_button(toggle, Message::Pause, alpha),
                 round_button(
-                    include_bytes!("../../../data/icons/ilha-media-stop-symbolic.svg"),
+                    include_bytes!("../assets/icons/ilha-media-stop-symbolic.svg"),
                     Message::Cancel,
                     alpha,
                 ),
@@ -2224,7 +2217,7 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let pomodoro = ds::tile(
         row::with_children(vec![
             tinted_icon(
-                include_bytes!("../../../data/icons/ilha-brain-symbolic.svg"),
+                include_bytes!("../assets/icons/ilha-brain-symbolic.svg"),
                 16,
                 Color {
                     a: 1.0,

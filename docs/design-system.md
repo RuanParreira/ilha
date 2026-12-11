@@ -1,6 +1,6 @@
 # Design system da ilha (Windows)
 
-Os valores e as peças ficam em `apps/ilha-windows/src/ds.rs`. As páginas usam
+Os valores e as peças ficam em `src/ds.rs`. As páginas usam
 esses nomes em vez de números soltos, para todas terem o mesmo respiro, os
 mesmos cantos e os mesmos tons.
 
@@ -16,7 +16,7 @@ mesmos cantos e os mesmos tons.
 ## Fonte
 
 Poppins (Regular, Medium, SemiBold e Bold), embutida no `.exe`. Os arquivos e
-a licença (SIL Open Font License 1.1, `OFL.txt`) ficam em `data/fonts/poppins/`.
+a licença (SIL Open Font License 1.1, `OFL.txt`) ficam em `assets/fonts/poppins/`.
 A ilha aponta a fonte da interface do libcosmic para ela ao iniciar (`app::run`),
 então todo texto usa a Poppins. Ela é mais larga que a anterior: textos lado a
 lado precisam de folga.

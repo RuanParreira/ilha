@@ -3,8 +3,8 @@
 ; Saída: target\installer\IlhaSetup-<versão>.exe
 
 #define Exe "ilha-windows.exe"
-; Versão única em apps/ilha-windows/Cargo.toml; vem do executável compilado.
-#define Version GetStringFileInfo(SourcePath + "/../../target/release/" + Exe, "ProductVersion")
+; Versão única no Cargo.toml; vem do executável compilado.
+#define Version GetStringFileInfo(SourcePath + "/target/release/" + Exe, "ProductVersion")
 #if Version == ""
   #error Compile antes: cargo build --release -p ilha-windows --locked
 #endif
@@ -24,7 +24,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
-OutputDir=..\..\target\installer
+OutputDir=target\installer
 OutputBaseFilename=IlhaSetup-{#Version}
 SetupIconFile=assets\ilha.ico
 UninstallDisplayIcon={app}\{#Exe}
@@ -40,7 +40,7 @@ Name: "pt"; MessagesFile: "compiler:Languages\BrazilianPortuguese.isl"
 Name: "startup"; Description: "Iniciar a ilha junto com o Windows"
 
 [Files]
-Source: "..\..\target\release\{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "target\release\{#Exe}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Ilha"; Filename: "{app}\{#Exe}"; WorkingDir: "{app}"

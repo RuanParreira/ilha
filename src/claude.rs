@@ -126,15 +126,8 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             return;
         }
         // Pasta dos hooks: criada já para o inotify poder observá-la.
-        #[cfg(windows)]
         let waiting_dir = crate::agents::windows_dir("claude")
             .unwrap_or_else(|| root.join("../../").join(WAITING_DIR));
-        // Pelo HOME, não pela pasta do Claude (que o `CLAUDE_CONFIG_DIR` muda).
-        #[cfg(not(windows))]
-        let waiting_dir = std::env::home_dir().map_or_else(
-            || root.join("../../").join(WAITING_DIR),
-            |h| h.join(WAITING_DIR),
-        );
         forget_old_ends(&waiting_dir);
         if std::fs::create_dir_all(&waiting_dir).is_ok()
             && let Err(err) = watcher.watch(&waiting_dir, RecursiveMode::NonRecursive)
@@ -1009,16 +1002,6 @@ impl Window {
     pub fn left(&self, now: DateTime<Local>) -> Option<TimeDelta> {
         self.resets.map(|r| (r - now).max(TimeDelta::zero()))
     }
-
-    /// Fração da janela já passada (0–1): onde o uso "deveria" estar se o
-    /// consumo fosse uniforme.
-    // Só a ilha COSMIC mostra o tracinho do ritmo.
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn pace(&self, now: DateTime<Local>) -> Option<f32> {
-        let left = self.left(now)?;
-        let done = 1.0 - left.num_seconds() as f32 / self.span.num_seconds() as f32;
-        Some(done.clamp(0.0, 1.0))
-    }
 }
 
 const SESSION_SPAN: TimeDelta = TimeDelta::hours(5);
@@ -1305,9 +1288,6 @@ mod tests {
         assert_eq!(fmt_left(week.left(now).unwrap()), "4d 21h");
         assert_eq!(fmt_when(session.resets.unwrap(), now), "18:19");
         assert_eq!(fmt_when(week.resets.unwrap(), now), "2 nov");
-        // 5 h de janela, faltam 2h19: passou pouco mais da metade.
-        let pace = session.pace(now).unwrap();
-        assert!((0.53..0.54).contains(&pace), "{pace}");
         assert_eq!(
             parse_reset("Nov 2, 2pm", now),
             Some(Local.with_ymd_and_hms(2026, 11, 2, 14, 0, 0).unwrap())

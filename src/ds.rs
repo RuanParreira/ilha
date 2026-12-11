@@ -9,13 +9,13 @@ use cosmic::widget::{self, button, container};
 
 use crate::app::Message;
 
-/// Fonte da ilha (OFL, em `data/fonts/poppins`).
+/// Fonte da ilha (OFL, em `assets/fonts/poppins`).
 pub const FONT_FAMILY: &str = "Poppins";
 pub const FONTS: [&[u8]; 4] = [
-    include_bytes!("../../../data/fonts/poppins/Poppins-Regular.ttf"),
-    include_bytes!("../../../data/fonts/poppins/Poppins-Medium.ttf"),
-    include_bytes!("../../../data/fonts/poppins/Poppins-SemiBold.ttf"),
-    include_bytes!("../../../data/fonts/poppins/Poppins-Bold.ttf"),
+    include_bytes!("../assets/fonts/poppins/Poppins-Regular.ttf"),
+    include_bytes!("../assets/fonts/poppins/Poppins-Medium.ttf"),
+    include_bytes!("../assets/fonts/poppins/Poppins-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/poppins/Poppins-Bold.ttf"),
 ];
 
 // Cores de destaque.

@@ -50,7 +50,7 @@ switch ($Action) {
         # Binarios de desenvolvimento precisam parar antes da recompilacao;
         # a instalacao existente segue ativa ate o novo arquivo estar pronto.
         Stop-Island $buildPaths
-        & (Get-Cargo) build --release -p ilha-windows --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
+        & (Get-Cargo) build --release --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
         if ($LASTEXITCODE -ne 0) { throw 'A compilacao falhou; a instalacao anterior foi preservada.' }
         New-Item -ItemType Directory -Path $installDirectory -Force | Out-Null
         $pendingBinary = Join-Path $installDirectory 'ilha-windows.exe.new'
@@ -68,9 +68,9 @@ switch ($Action) {
     }
     'stop' { Stop-Island ($buildPaths + @($executable)) }
     'release' {
-        # A versao fica so em apps\ilha-windows\Cargo.toml; o instalador a le do .exe.
+        # A versao fica so em Cargo.toml; o instalador a le do .exe.
         $cargo = Get-Cargo
-        $manifest = Join-Path $projectRoot 'apps\ilha-windows\Cargo.toml'
+        $manifest = Join-Path $projectRoot 'Cargo.toml'
         if ($Version) {
             $text = [IO.File]::ReadAllText($manifest)
             $text = ([regex] '(?m)^version = "[^"]*"').Replace($text, "version = `"$Version`"", 1)
@@ -80,14 +80,14 @@ switch ($Action) {
             if ($LASTEXITCODE -ne 0) { throw 'Nao foi possivel atualizar o Cargo.lock.' }
         }
         Stop-Island $buildPaths
-        & $cargo build --release -p ilha-windows --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
+        & $cargo build --release --locked --manifest-path (Join-Path $projectRoot 'Cargo.toml')
         if ($LASTEXITCODE -ne 0) { throw 'A compilacao falhou.' }
         $iscc = @((Get-Command iscc -ErrorAction SilentlyContinue | ForEach-Object Source),
             (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe'),
             (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')) |
             Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
         if (-not $iscc) { throw 'Inno Setup 6 nao encontrado: winget install JRSoftware.InnoSetup' }
-        & $iscc /Q (Join-Path $projectRoot 'apps\ilha-windows\installer.iss')
+        & $iscc /Q (Join-Path $projectRoot 'installer.iss')
         if ($LASTEXITCODE -ne 0) { throw 'O instalador nao foi gerado.' }
         $current = (Get-Item -LiteralPath $releaseBinary).VersionInfo.ProductVersion
         $installer = Join-Path $projectRoot "target\installer\IlhaSetup-$current.exe"

@@ -1,5150 +1,2692 @@
-//! A ilha: superfície layer-shell no topo da tela que muda de forma.
-
-use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, Timelike};
-use cosmic::app::{Core, Settings, Task};
-use cosmic::iced::advanced::text::{Ellipsize, EllipsizeHeightLimit};
-use cosmic::iced::clipboard::dnd::DndAction;
-use cosmic::iced::platform_specific::shell::commands::layer_surface::{
-    Anchor, KeyboardInteractivity, Layer, get_layer_surface, set_input_zone,
-    set_keyboard_interactivity,
-};
-use cosmic::iced::runtime::platform_specific::wayland::layer_surface::{
-    IcedMargin, IcedOutput, SctkLayerSurfaceSettings,
-};
-use cosmic::iced::widget::progress_bar::{self, ProgressBar};
-use cosmic::iced::widget::slider;
-use cosmic::iced::widget::{Stack, canvas, image};
-use cosmic::iced::window::Id as SurfaceId;
-use cosmic::iced::{
-    self, Alignment, Border, Color, Length, Padding, Rectangle, Subscription, event, keyboard,
-    mouse,
-};
-use cosmic::widget::{self, button, container, icon, mouse_area, text};
-use cosmic::{Application, Apply, Element};
-use futures::SinkExt;
+use chrono::{Local, NaiveDate};
 
-use crate::agenda::{self, Agenda, Reminder};
-use crate::agents::{self, AgentStats, Provider};
-use crate::alsa;
-use crate::anim::{IslandAnim, Motion, smoothstep};
-use crate::battery::{self, Battery};
-use crate::calendar;
-use crate::camera;
-use crate::claude::{self, Limits, fmt_tokens};
-use crate::codex;
-use crate::fullscreen;
-use crate::mascot::{self, Mascot, Pose};
-use crate::media::{self, Command, Media};
-use crate::meter::{self, Meter};
-use crate::notifications::{self, Notification};
-use crate::pets::{self, Pets};
+use cosmic::iced::widget::stack;
+use cosmic::iced::{self, Color, Event, Length, Size, Subscription, Task, keyboard, mouse, window};
+use cosmic::widget::{container, mouse_area};
+
+use crate::anim::{IslandAnim, Motion};
+use crate::media::{self, Action, Player, Track};
+use crate::native::NativeWindow;
 use crate::shape::IslandShape;
-use crate::timer::{self, Ring};
-use crate::tray::{self, DragFiles, DropZone, Tray};
-use crate::volume::{self, AppStream, Volume};
-use crate::wave::{self, Wave};
+use crate::timer::{Kind, Timer};
 
-/// A superfície tem tamanho fixo (o maior modo + folga para a mola passar do
-/// alvo e para as orelhas); a ilha é desenhada dentro dela. Redimensionar a
-/// superfície a cada quadro fazia o conteúdo tremer.
-const SURFACE_W: u32 = 700;
-const SURFACE_H: u32 = 430;
-/// Ícone da aba dos agentes (estrela maior e estrelinha).
-const AGENTS_ICON: &str = "ilha-agents-symbolic";
-const AGENTS_ICON_SVG: &[u8] = include_bytes!("../data/icons/ilha-agents-symbolic.svg");
-/// Largura da ilha aberta, igual em todas as páginas: trocando de aba, só a
-/// altura anima e as abas não saem do lugar.
-const PANEL_W: f32 = 672.0;
-/// Altura da barra de abas no topo da ilha aberta e largura máxima do botão
-/// que troca de player, ao lado dela.
-const TAB_BAR: f32 = 40.0;
-const PLAYER_SWITCH_MAX: f32 = 118.0;
-/// Agents: largura da coluna do mascote e da dos tokens.
-const AGENTS_NOW: f32 = 150.0;
-const AGENTS_USAGE: f32 = 230.0;
-/// Mixer: largura da coluna do volume geral.
-const MIXER_GENERAL: f32 = 190.0;
-/// Calendário: largura da grade e altura da divisória.
-const MONTH_GRID: f32 = 330.0;
-const MONTH_DIVIDER: f32 = 220.0;
-/// Tela inicial: largura do player, altura das divisórias e lado do círculo.
-const HOME_PLAYER: f32 = 280.0;
-const HOME_DIVIDER: f32 = 96.0;
-const HOME_CORNER: f32 = 96.0;
-/// Quantos dias a faixa do calendário mostra de cada lado de hoje.
-const HOME_DAYS_AROUND: i64 = 3;
-/// Mixer: largura do nome do app, altura de cada linha, quantos apps cabem
-/// sem rolar e o máximo do slider (o pactl permite passar de 100%).
-const MIXER_APP_NAME: f32 = 110.0;
-const MIXER_APP_ROW: f32 = 32.0;
-const MIXER_APPS_SHOWN: usize = 4;
-const MIXER_MAX_PERCENT: u8 = 100;
-/// Ajustes do dispositivo: largura do nome de cada controle.
-const HARDWARE_LABEL: f32 = 90.0;
-/// Ajustes do dispositivo: controles que cabem sem rolar e a altura da lista.
-const HARDWARE_SHOWN: usize = 2;
-const HARDWARE_LIST: f32 = 92.0;
-/// Quantos controles de hardware cabem na página de ajustes.
-const ALSA_MAX_CONTROLS: usize = 3;
-/// Altura máxima das barras do gráfico de tendência.
-const TREND_HEIGHT: f32 = 40.0;
-/// Ondinhas do modo mídia: intervalo entre quadros (~20 fps) e cor quando a
-/// capa não tem cor.
-const WAVE_FRAME: Duration = Duration::from_millis(50);
-const WAVE_DEFAULT: Color = wave::DEFAULT_COLOR;
-/// Laranja do Claude, para o indicador de atividade.
-const CLAUDE_ORANGE: Color = mascot::body_color(Provider::Claude);
-/// Tamanho do pixel de arte do mascote na ilha fechada e na página do Claude.
-const MASCOT_SMALL: f32 = 2.0;
-/// Com várias sessões, cada slime no card "Agora".
-const MASCOT_MULTI: f32 = 3.0;
-const MASCOT_BIG: f32 = 4.0;
-/// Arrasto que saiu da ilha aberta por ele: espera isso antes de fechar
-/// (abrir muda a região da superfície e pode gerar um sai/entra).
-const TRAY_LEAVE_GRACE: Duration = Duration::from_millis(350);
-/// Quantos arquivos aparecem na bandeja (o resto vira "+N").
-const TRAY_SHOWN: usize = 5;
-/// Largura de cada arquivo na bandeja.
-const TRAY_TILE: f32 = 72.0;
-/// Quanto dura o carinho depois de um clique no mascote.
-const PETTED: Duration = Duration::from_millis(1500);
-/// Intervalo mínimo entre consultas de `claude /usage`, por situação.
-/// Mascote esperando aprovação.
-const WAITING_AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
-const LIMITS_WORKING: Duration = Duration::from_secs(3 * 60);
-const LIMITS_EXHAUSTED: Duration = Duration::from_secs(10 * 60);
-const LIMITS_PAGE: Duration = Duration::from_secs(60);
-/// Depois de parar, continua consultando por este tempo (pega o limite
-/// acabando no fim de um trabalho).
-const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
-/// Lado do círculo de cada dia no calendário.
-const DAY_CELL: f32 = 26.0;
-/// Capa no player expandido e o raio dos cantos dela.
-const PLAYER_ART: f32 = 112.0;
-const PLAYER_ART_RADIUS: f32 = 22.0;
-/// Largura do menu de saídas de áudio.
-const OUTPUT_MENU_WIDTH: f32 = 260.0;
-/// Recuo do conteúdo das páginas até a borda da ilha (16 + 4).
-const PAGE_INSET: f32 = 20.0;
-/// Configurações: altura de cada linha e topo dos menus da linha "Saída" e
-/// "Microfone" (logo abaixo do seletor).
-const SETTINGS_ROW: f32 = 32.0;
-const SETTINGS_ICON_SLOT: f32 = 18.0;
-/// Máximo de caracteres no seletor antes de cortar com "…".
-const SELECT_CHIP_CHARS: usize = 38;
-const SETTINGS_OUTPUT_MENU_TOP: f32 = 74.0;
-const SETTINGS_INPUT_MENU_TOP: f32 = 106.0;
-/// No mixer, topo do menu (logo abaixo do botão do dispositivo).
-const MIXER_MENU_TOP: f32 = 140.0;
-/// Resolução em que a capa é guardada (2× para telas com escala).
-const ART_PIXELS: u32 = 296;
-/// Quanto tempo um aviso (ex.: carregador conectado) fica na ilha.
-const EVENT_DURATION: Duration = Duration::from_secs(3);
-/// Lembrete de compromisso fica mais tempo: é para ler.
-const AGENDA_EVENT_DURATION: Duration = Duration::from_secs(8);
-/// Som do lembrete na hora do compromisso.
-const AGENDA_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/message-new-instant.oga";
-/// Compromissos listados ao lado do mês (o resto vira "+N").
-const AGENDA_SHOWN: usize = 3;
-const NOTIFICATION_DURATION: Duration = Duration::from_secs(4);
-/// Com o mouse sobre a notificação, confere de novo depois deste tempo.
-const NOTIFICATION_HOVER_RECHECK: Duration = Duration::from_millis(1500);
-const MAX_QUEUED_NOTIFICATIONS: usize = 5;
-/// Quanto tempo a ilha continua no modo mídia depois que a mídia para.
-const MEDIA_LINGER: Duration = Duration::from_secs(4);
-const LOW_BATTERY: u8 = 15;
-/// Hoje, no calendário.
-const TODAY_BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
-const BATTERY_GREEN: Color = Color::from_rgb(0.42, 0.85, 0.48);
-const BATTERY_RED: Color = Color::from_rgb(0.95, 0.38, 0.33);
-/// Indicador de privacidade, nas cores do iPhone: microfone e câmera em uso.
-const MIC_ORANGE: Color = Color::from_rgb(1.0, 0.62, 0.04);
-const CAMERA_GREEN: Color = Color::from_rgb(0.2, 0.84, 0.29);
-const PRIVACY_DOT: f32 = 6.0;
-/// Laranja do timer (como o do iPhone); a pausa do pomodoro é verde.
-const TIMER_ORANGE: Color = Color::from_rgb(1.0, 0.58, 0.0);
-/// Som do fim do timer.
-const TIMER_SOUND: &str = "/usr/share/sounds/freedesktop/stereo/alarm-clock-elapsed.oga";
-/// Tempos prontos da página do timer, em minutos, e a altura dos botões.
-const TIMER_PRESETS: [u64; 4] = [1, 5, 15, 25];
-const TIMER_TILE: f32 = 64.0;
-const TIMER_POMODORO: f32 = 40.0;
-/// Distância dos pontinhos até a borda direita da ilha fechada.
-const PRIVACY_INSET: f32 = 12.0;
-/// Largura máxima do nome da saída no aviso (cortado com "…").
-const OUTPUT_NAME_MAX: f32 = 180.0;
-/// Com o mouse em cima, a ilha fechada cresce este tanto (largura, altura).
-/// O conteúdo (capa, ondinhas, mascote, bandeja) acompanha uma mola
-/// própria, quadro a quadro, em pixels inteiros: desliza para as bordas e a
-/// capa aumenta. Cresce metade da largura, então, com o padding, não vaza do
-/// fundo. Texto longo não acompanharia: re-layout por quadro faz tremer.
+pub const SURFACE: Size = Size::new(720.0, 340.0);
+const CLOSED: (f32, f32) = (160.0, 32.0);
+/// Como no COSMIC: com o mouse em cima, a ilha fechada cresce este tanto.
 const HOVER_GROW: (f32, f32) = (40.0, 6.0);
-/// Quantos pixels o fundo pode ficar abaixo do tamanho do modo (balanço da
-/// mola) sem esconder o conteúdo.
-const COVERAGE_SLACK: f32 = 8.0;
-/// Lado da capa na ilha fechada (normal, com o mouse em cima).
-const MINI_ART: (f32, f32) = (20.0, 24.0);
+/// Escondida em tela cheia: encolhe para o centro do topo. (O COSMIC alarga
+/// para 190; aqui a ilha passava os últimos quadros como uma faixa fina.)
+const HIDDEN: (f32, f32) = (120.0, 0.0);
+/// Abaixo desta altura a ilha esmaece junto com a altura; acima do balanço
+/// da mola ao fechar (~29 px), então só a entrada/saída de tela cheia usa.
+const FADE_HEIGHT: f32 = 24.0;
+/// Com um app maximizado ocupando o topo (barra de tarefas embaixo), a ilha
+/// fechada vira uma linha fina que não cobre as abas; o mouse nela a traz de
+/// volta.
+const TUCKED: (f32, f32) = (140.0, 8.0);
+/// Mola da ponta: firme e sem passar do lugar (a `SOFT` levava ~0,6 s).
+const TUCK_MOTION: Motion = Motion {
+    stiffness: 220.0,
+    damping: 29.5,
+};
+/// Espera ao sair da tela cheia antes de a ilha voltar.
+const RESTORE_DELAY: Duration = Duration::from_millis(250);
+/// Quanto o aviso de timer concluído fica na ilha fechada (como no COSMIC).
+const NOTICE_DURATION: Duration = Duration::from_secs(3);
+/// Quanto o painel fica sendo desenhado invisível depois de iniciar.
+const WARM_UP: Duration = Duration::from_millis(500);
+const TRAY_LEAVE_DELAY: Duration = Duration::from_millis(350);
+/// Depois de arrastar um item para fora, quanto os avisos de arquivo da
+/// própria ilha são eco desse arrasto (chegam logo em seguida, enfileirados).
+const OWN_DRAG_ECHO: Duration = Duration::from_millis(250);
+/// Depois de um seek, a barra mostra o ponto escolhido até o player confirmar
+/// (posição a menos de `SEEK_MATCH` dele) ou passar este tempo.
+const SEEK_CONFIRM: Duration = Duration::from_secs(2);
+const SEEK_MATCH: Duration = Duration::from_millis(1500);
 
-const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
-const TWO_LINES: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(2));
-
-pub fn run() -> cosmic::iced::Result {
-    cosmic::app::run::<Ilha>(
-        Settings::default()
-            .antialiasing(true)
-            .client_decorations(true)
-            .no_main_window(true)
-            .exit_on_close(false),
-        (),
-    )
+/// Silhueta com opacidade: some esmaecendo em vez de virar uma linha.
+struct Island {
+    shape: IslandShape,
+    /// Bolinha da segunda atividade (`x0`, lado).
+    bubble: Option<(f32, f32)>,
+    /// Ponte líquida entre a ilha e a bolinha, enquanto ela viaja.
+    neck: Option<iced::widget::canvas::Path>,
+    alpha: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Mode {
-    /// Fechada sem nada para mostrar: só a pílula, sem relógio (minimalista,
-    /// como a do iPhone; o relógio do painel fica na direita).
-    Idle,
-    /// Fechada com uma atividade (mascote do Claude, bandeja).
-    Compact,
+/// Segunda atividade da ilha fechada, numa bolinha ao lado (como no HyperOS).
+/// A pílula fica com timer, depois agents, depois mídia (a música, longa,
+/// vai para a bolinha quando há outra atividade).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bubble {
     Media,
-    Event,
-    Expanded,
-    /// Mouse sobre a ilha sem mídia, ou na página do calendário.
-    Calendar,
-    /// Página de consumo do Claude Code.
-    Claude,
-    /// Mixer de volume.
-    Mixer,
-    /// Ajustes de hardware da placa de som.
-    Hardware,
-    /// Configurações de áudio.
-    AudioSettings,
-    /// Bandeja de arquivos.
-    Tray,
-    /// Notificação do sistema (a primeira da fila).
-    Notification,
-    /// Fechada com o timer correndo: aro à esquerda, tempo à direita.
-    Countdown,
-    /// Página do timer/pomodoro.
+    Agents,
+}
+
+/// A pílula fica com timer, depois agents, depois mídia; a bolinha, com a
+/// segunda. Com as três, a mídia some.
+fn bubble_for(timer: bool, agents: bool, media: bool) -> Option<Bubble> {
+    match (timer, agents, media) {
+        (true, true, _) => Some(Bubble::Agents),
+        (true, false, true) | (false, true, true) => Some(Bubble::Media),
+        _ => None,
+    }
+}
+
+/// O que a pílula mostra; trocando, o novo conteúdo entra esmaecendo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Notice,
     Timer,
-    /// Recolhida para dentro da borda: há uma janela em tela cheia.
-    Hidden,
+    Agents,
+    Media,
+    Tray,
 }
 
-impl Mode {
-    /// Ilha aberta com o mouse (uma das páginas), com as abas no topo.
-    fn is_panel(self) -> bool {
-        matches!(
-            self,
-            Mode::Expanded
-                | Mode::Calendar
-                | Mode::Claude
-                | Mode::Mixer
-                | Mode::Hardware
-                | Mode::AudioSettings
-                | Mode::Tray
-                | Mode::Timer
-        )
-    }
-
-    /// Ilha fechada: tem a altura do painel e cresce com o mouse em cima.
-    fn is_closed(self) -> bool {
-        matches!(
-            self,
-            Mode::Idle | Mode::Compact | Mode::Media | Mode::Event | Mode::Countdown
-        )
-    }
-
-    /// Página correspondente, para destacar a aba dela.
-    fn page(self) -> Option<Page> {
-        match self {
-            Mode::Expanded => Some(Page::Player),
-            Mode::Calendar => Some(Page::Calendar),
-            Mode::Claude => Some(Page::Claude),
-            Mode::Mixer | Mode::Hardware | Mode::AudioSettings => Some(Page::Mixer),
-            Mode::Tray => Some(Page::Tray),
-            Mode::Timer => Some(Page::Timer),
-            _ => None,
-        }
-    }
-
-    fn size(self) -> (f32, f32) {
-        match self {
-            // Fechada, tem a altura do painel (32px).
-            Mode::Idle => (160.0, 32.0),
-            Mode::Compact | Mode::Media => (320.0, 32.0),
-            Mode::Event => (320.0, 32.0),
-            Mode::Expanded => (PANEL_W, 176.0),
-            Mode::Calendar => (PANEL_W, 296.0),
-            Mode::Claude => (PANEL_W, 176.0),
-            Mode::Tray => (PANEL_W, 176.0),
-            Mode::Timer => (PANEL_W, 176.0),
-            Mode::Countdown => (320.0, 32.0),
-            Mode::Mixer => (PANEL_W, 176.0),
-            Mode::Hardware => (PANEL_W, 176.0),
-            Mode::AudioSettings => (PANEL_W, 176.0),
-            Mode::Notification => (380.0, 56.0),
-            Mode::Hidden => (190.0, 0.0),
+impl From<Bubble> for Slot {
+    fn from(bubble: Bubble) -> Self {
+        match bubble {
+            Bubble::Media => Slot::Media,
+            Bubble::Agents => Slot::Agents,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Entrada do conteúdo novo da pílula.
+const PILL_SWAP_SECS: f32 = 0.35;
+/// Quanto a pílula incha enquanto a bolinha sai dela ou volta (largura, altura).
+const SWELL: (f32, f32) = (4.0, 2.0);
+
+pub(crate) const BUBBLE: f32 = 32.0;
+
+/// Mola da bolinha (razão ≈ 0,69): sai devagar, como uma gota esticando a
+/// ponte, passa uns 5% do lugar e assenta. Virando no meio, mantém a
+/// velocidade. Escala 0..100 (`BUBBLE_SPAN`) para o arredondamento da mola.
+const BUBBLE_MOTION: Motion = Motion {
+    stiffness: 110.0,
+    damping: 14.5,
+};
+const BUBBLE_SPAN: f32 = 100.0;
+const BUBBLE_GAP: f32 = 8.0;
+/// Folga da região clicável da bolinha, para o antialias da borda.
+pub(crate) const BUBBLE_MARGIN: f32 = 2.0;
+/// Com o cursor em cima, a bolinha cresce como a ilha no hover.
+const BUBBLE_GROW: f32 = 6.0;
+const BUBBLE_HOVER_SECS: f32 = 0.15;
+
+impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Island {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &cosmic::Renderer,
+        _theme: &cosmic::Theme,
+        bounds: iced::Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry<cosmic::Renderer>> {
+        if self.shape.height < 1.0 || self.alpha <= 0.0 {
+            return vec![];
+        }
+        let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        let color = Color::from_rgba(0.0, 0.0, 0.0, self.alpha);
+        frame.fill(&self.shape.path(bounds.width), color);
+        if let Some((x0, side)) = self.bubble {
+            frame.fill(&crate::native::bubble_path(x0, side, 0.0), color);
+        }
+        if let Some(neck) = &self.neck {
+            frame.fill(neck, color);
+        }
+        vec![frame.into_geometry()]
+    }
+}
+/// Aberta: o conteúdo mais alto é o aro do timer e seus blocos (112).
+pub const OPEN: (f32, f32) = (PAGE_W, TABS + PAGE_TOP + 124.0 + PAGE_BOTTOM);
+/// Faixa das abas no topo do painel.
+pub const TABS: f32 = 40.0;
+/// Margens do conteúdo de toda página: 8 sob as abas, 16 na base (as mesmas
+/// das laterais). A altura de cada página é o conteúdo mais essas margens.
+pub const PAGE_TOP: f32 = 8.0;
+pub const PAGE_BOTTOM: f32 = 16.0;
+const PAGE_W: f32 = 672.0;
+/// Tarefas: o cartão da lista (campo, três linhas e o PAD).
+pub const TODO: (f32, f32) = (
+    PAGE_W,
+    TABS + PAGE_TOP + crate::view::TODO_HEIGHT + PAGE_BOTTOM,
+);
+
+#[derive(Debug, Clone, PartialEq)]
+enum Notice {
+    Timer(&'static str),
+    Agenda(crate::calendar_panel::Alert),
+    Agent(crate::agents_panel::Notice),
+}
+
+impl Notice {
+    /// Quanto fica na ilha fechada: o "agora" fica mais, para não passar
+    /// despercebido (com o mouse em cima, não sai; ver `NoticeExpired`).
+    fn duration(&self) -> Duration {
+        use crate::calendar_panel::Alert;
+        match self {
+            Notice::Timer(_) => NOTICE_DURATION,
+            Notice::Agenda(Alert::Soon { .. }) => Duration::from_secs(6),
+            Notice::Agenda(Alert::Today(_)) => Duration::from_secs(8),
+            Notice::Agenda(Alert::Now(_)) => Duration::from_secs(10),
+            Notice::Agent(_) => Duration::from_secs(6),
+        }
+    }
+}
+/// Mesmos tempos do crossfade de `anim.rs`: entra devagar, sai rápido.
+const REVEAL_IN_SECS: f32 = 0.42;
+const REVEAL_OUT_SECS: f32 = 0.22;
+
+pub fn run() -> iced::Result {
+    // Poppins embutida em todo texto: os widgets de texto do libcosmic pegam a
+    // família da fonte da interface dessa configuração global.
+    cosmic::config::COSMIC_TK
+        .write()
+        .unwrap()
+        .interface_font
+        .family = crate::ds::FONT_FAMILY.to_owned();
+    let app = iced::daemon(Ilha::new, Ilha::update, Ilha::view);
+    crate::ds::FONTS
+        .iter()
+        .fold(app, |app, font| app.font(*font))
+        .title("Ilha")
+        .theme(|_: &Ilha, _| cosmic::Theme::dark())
+        .style(|_, _| iced::theme::Style {
+            background_color: Color::TRANSPARENT,
+            text_color: Color::WHITE,
+            icon_color: Color::WHITE,
+        })
+        .subscription(Ilha::subscription)
+        .antialiasing(true)
+        .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn opening_over_an_agenda_notice_shows_the_calendar() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.notice = Some(Notice::Agenda(crate::calendar_panel::Alert::Now(
+            "Dentista".into(),
+        )));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Calendar);
+        assert_eq!(ilha.calendar.picked, Local::now().date_naive());
+        ilha.set_open(false).unwrap();
+        ilha.set_open(true).unwrap();
+        assert_ne!(ilha.page, Page::Calendar, "sem aviso, abre como sempre");
+    }
+
+    #[test]
+    fn escape_closes_the_event_form_before_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Calendar));
+        let _ = ilha.update(Message::CalendarCompose(true));
+        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
+        let _ = ilha.update(Message::Escape);
+        assert!(ilha.open && !ilha.calendar.composing);
+        assert!(
+            ilha.calendar.draft_title.is_empty(),
+            "cancelar descarta o rascunho"
+        );
+        let _ = ilha.update(Message::Escape);
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn page_switch_crossfades_from_the_old_page_only_while_open() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Timer));
+        assert_eq!(ilha.leaving, Some(Page::Home));
+        assert_eq!(ilha.anim.fade_out(), 1.0);
+        ilha.set_open(false).unwrap();
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.leaving, None, "abrir não esmaece página antiga");
+        let _ = ilha.update(Message::Close);
+        let _ = ilha.update(Message::TrayEnter);
+        assert_eq!(ilha.page, Page::Tray);
+        assert_eq!(ilha.leaving, None, "bandeja aberta pelo arrasto");
+    }
+
+    #[test]
+    fn the_second_activity_goes_to_the_bubble() {
+        use Bubble::{Agents, Media};
+        // (timer, agents, mídia) -> bolinha
+        for (timer, agents, media, bubble) in [
+            (false, false, false, None),
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, None),
+            (true, true, false, Some(Agents)),
+            (true, false, true, Some(Media)),
+            (false, true, true, Some(Media)),
+            (true, true, true, Some(Agents)),
+        ] {
+            assert_eq!(
+                bubble_for(timer, agents, media),
+                bubble,
+                "{timer} {agents} {media}"
+            );
+        }
+    }
+
+    #[test]
+    fn bubble_travels_into_the_pill_when_its_content_takes_the_pill() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        // Ilha parada no tamanho fechado, como na tela.
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // O timer acabou: a música, que estava na bolinha, volta para a pílula.
+        ilha.pill_shown = Some(Slot::Timer);
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let start = Instant::now();
+        ilha.step(start);
+        assert_eq!(
+            ilha.pill_alpha(),
+            0.0,
+            "a música só entra quando a bolinha encosta"
+        );
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let (width, _) = ilha.anim.size();
+        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
+        let mut last = home;
+        for frame in 1..40 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert!(ilha.bubble_travel || ilha.bubble_kind.is_none());
+            match ilha.bubble_rect() {
+                Some((x0, side)) => {
+                    let center = x0 + side / 2.0;
+                    // Toma impulso (recua um pouco) e então vai para a pílula.
+                    assert!(
+                        center <= home + 0.08 * (home - spot),
+                        "recua pouco: {center} (de {home})"
+                    );
+                    last = center;
+                }
+                None => break,
+            }
+        }
+        let (width, _) = ilha.anim.size();
+        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
+        assert!(
+            last > spot - 1.0 && last < SURFACE.width / 2.0 + width / 2.0 - BUBBLE / 2.0,
+            "some dentro da pílula: {last} (canto {spot})"
+        );
+        for frame in 40..80 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        assert_eq!(ilha.bubble_kind, None);
+        assert!(!ilha.bubble_travel);
+        assert_eq!(ilha.pill_alpha(), 1.0, "a capa entra na pílula");
+    }
+
+    #[test]
+    fn a_leaving_bubble_melts_into_the_pill_edge_and_the_pill_swells() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // Sem segunda atividade, a bolinha sobra e sai sem trocar de lugar.
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let start = Instant::now();
+        ilha.step(start);
+        assert!(ilha.bubble_travel && ilha.travel_edge, "volta pela borda");
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let mut swelled = false;
+        for frame in 1..120 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            swelled |= ilha.swell() > 0.5;
+            if let Some((x0, side)) = ilha.bubble_rect() {
+                assert!(x0 + side / 2.0 <= home + 3.0, "não se afasta");
+            }
+        }
+        assert_eq!(ilha.bubble_kind, None);
+        assert!(swelled, "a pílula reage");
+        assert_eq!(ilha.swell(), 0.0, "e assenta");
+    }
+
+    #[test]
+    fn turning_back_mid_way_or_a_pill_change_does_not_make_the_bubble_jump() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.pill_shown = ilha.pill_slot();
+        // Saindo pela borda, até a metade; agora ela não é mais pedida e volta.
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN / 2.0);
+        ilha.bubble_travel = true;
+        ilha.travel_edge = true;
+        let center = |ilha: &Ilha| {
+            ilha.bubble_rect()
+                .map(|(x0, side)| x0 + side / 2.0)
+                .unwrap()
+        };
+        let before = center(&ilha);
+        let start = Instant::now();
+        // Quadro sem tempo: só a virada, que não pode mover a bolinha (antes, ~14 px).
+        ilha.last_frame = Some(start);
+        ilha.step(start);
+        assert!((center(&ilha) - before).abs() <= 1.0, "virou sem saltar");
+        // O conteúdo da pílula muda sem troca de lugar: a viagem continua.
+        ilha.bubble_kind = Some(Bubble::Agents);
+        ilha.pill_shown = Some(Slot::Timer);
+        ilha.step(start + Duration::from_millis(16));
+        assert!(ilha.bubble_travel && ilha.travel_edge, "segue pela borda");
+    }
+
+    #[test]
+    fn reduced_motion_grows_the_bubble_in_place() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        crate::native::TEST_ANIMATIONS.set(false);
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let start = Instant::now();
+        for frame in 0..120 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert!(!ilha.bubble_travel && ilha.bubble_neck().is_none());
+            assert_eq!(ilha.swell(), 0.0, "sem pulso");
+            if let Some((x0, side)) = ilha.bubble_rect() {
+                assert!((x0 + side / 2.0 - home).abs() <= 1.0, "no lugar");
+            }
+        }
+        assert_eq!(ilha.bubble_kind, None);
+    }
+
+    #[test]
+    fn the_flying_art_goes_from_the_bubble_to_the_music_cover() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.anim = crate::anim::IslandAnim::new(CLOSED);
+        ilha.art_morph = Some((900.0, 16.0, 16.0));
+        assert_eq!(ilha.art_morph_rect(), Some((892.0, 8.0, 16.0)));
+        ilha.anim = crate::anim::IslandAnim::new(OPEN);
+        let (x0, y0, side) = ilha.art_morph_rect().unwrap();
+        assert_eq!(side, crate::view::MEDIA_ART);
+        // Canto da capa da página: dentro do cartão, na página centrada.
+        let inset = f32::from(crate::ds::PAD);
+        assert_eq!(x0, (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset);
+        assert_eq!(y0, TABS + PAGE_TOP + inset);
+        // Abrindo pela mola: só cresce e anda para o lugar, sem passar e voltar.
+        ilha.anim = crate::anim::IslandAnim::new(CLOSED);
+        ilha.anim.set_target(OPEN, Motion::SNAPPY);
+        let start = Instant::now();
+        let mut last = ilha.art_morph_rect().unwrap();
+        for frame in 1..120 {
+            ilha.anim.step(start + Duration::from_millis(frame * 16));
+            let now = ilha.art_morph_rect().unwrap();
+            assert!(
+                now.0 <= last.0 && now.1 >= last.1 && now.2 >= last.2,
+                "{last:?} -> {now:?}"
+            );
+            assert!(now.2 <= crate::view::MEDIA_ART);
+            last = now;
+        }
+    }
+
+    #[test]
+    fn closing_brings_the_bubble_back_without_shaking() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.open = true;
+        ilha.reveal = 1.0;
+        ilha.anim = crate::anim::IslandAnim::new(OPEN);
+        ilha.bubble_kind = Some(Bubble::Media);
+        let _ = ilha.set_open(false);
+        // Um aviso segura a bolinha (a música sozinha iria para a pílula).
+        ilha.notice = Some(Notice::Timer("Fim"));
+        let start = Instant::now();
+        let mut xs = Vec::new();
+        for frame in 0..90 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert_eq!(ilha.swell(), 0.0, "fechar não incha a pílula");
+            xs.extend(ilha.bubble_rect().map(|(x0, _)| x0));
+        }
+        // Sai da pílula para a direita e assenta com no máximo uma volta da
+        // mola (antes ia e vinha, tremendo).
+        let turns = xs
+            .windows(3)
+            .filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0)
+            .count();
+        assert!(turns <= 1, "{xs:?}");
+        assert!(xs.last() > xs.first(), "sai para a direita: {xs:?}");
+    }
+
+    #[test]
+    fn opening_mid_swap_keeps_the_bubble_where_it_is() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN / 2.0);
+        ilha.bubble_travel = true;
+        ilha.travel_edge = false;
+        let before = ilha.bubble_rect();
+        ilha.set_open(true).unwrap();
+        assert!(!ilha.travel_edge, "segue pelo canto");
+        assert_eq!(ilha.bubble_rect(), before, "sem salto");
+    }
+
+    #[test]
+    fn a_swap_never_replaces_a_travel_in_progress() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // A capa nascendo pela borda quando a pílula passa a mostrar a mídia.
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN * 0.4);
+        ilha.bubble_travel = true;
+        ilha.travel_edge = true;
+        ilha.pill_shown = None;
+        let before = ilha.bubble_rect().unwrap().0;
+        ilha.step(Instant::now());
+        assert!(ilha.travel_edge, "continua pela borda");
+        let after = ilha.bubble_rect().map_or(before, |(x0, _)| x0);
+        assert!((after - before).abs() <= 4.0, "{before} -> {after}");
+    }
+
+    #[test]
+    fn a_maximized_app_tucks_the_island_until_the_mouse_or_a_notice() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), TUCKED);
+        assert_eq!(ilha.bubble_wanted(), None, "a bolinha entra junto");
+        let _ = ilha.update(Message::Hover(true));
+        assert_eq!(ilha.target_size().1, ilha.closed_size().1 + HOVER_GROW.1);
+        let _ = ilha.update(Message::Hover(false));
+        assert_eq!(ilha.target_size(), TUCKED);
+        ilha.notice = Some(Notice::Timer("Fim"));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "o aviso aparece");
+        ilha.notice = None;
+        let _ = ilha.update(Message::Blocked(false));
+        assert_eq!(ilha.target_size(), ilha.closed_size());
+    }
+
+    #[test]
+    fn tucking_merges_the_bubble_first_and_rising_waits_for_the_pill() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "a pílula espera");
+        let start = Instant::now();
+        let mut frame = 0;
+        while ilha.bubble_kind.is_some() {
+            frame += 1;
+            assert!(frame < 120, "a bolinha se funde");
+            assert!(ilha.anim.size().1 >= CLOSED.1, "sem subir antes");
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        for frame in frame + 1..frame + 120 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        assert_eq!(ilha.anim.size(), TUCKED, "depois sobe até a ponta");
+        // Voltando, a bolinha só nasce com a pílula já embaixo.
+        let _ = ilha.update(Message::Hover(true));
+        assert!(ilha.rising());
+        assert_eq!(ilha.bubble_wanted(), None);
+        // Idem quando o app deixa de atrapalhar (Alt+Tab, desmaximizar).
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Blocked(false));
+        assert!(ilha.rising());
+        assert_eq!(ilha.bubble_wanted(), None);
+    }
+
+    #[test]
+    fn leaving_a_trend_bar_late_keeps_the_next_one() {
+        let (mut ilha, _) = Ilha::new();
+        let (monday, tuesday) = (
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
+        );
+        let _ = ilha.update(Message::TrendHover(monday, true));
+        let _ = ilha.update(Message::TrendHover(tuesday, true));
+        let _ = ilha.update(Message::TrendHover(monday, false));
+        assert_eq!(ilha.agents.trend_hover, Some(tuesday));
+        let _ = ilha.update(Message::TrendHover(tuesday, false));
+        assert_eq!(ilha.agents.trend_hover, None);
+    }
+
+    #[test]
+    fn the_bubble_does_not_open_the_island_while_hiding_for_fullscreen() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.fullscreen = true;
+        let _ = ilha.update(Message::OpenAt(Page::Media));
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn a_notice_keeps_the_bubble_until_it_passes() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        ilha.notice = Some(Notice::Timer("Fim"));
+        assert_eq!(ilha.bubble_wanted(), Some(Bubble::Media), "fica no aviso");
+        ilha.bubble_kind = Some(Bubble::Agents);
+        assert_eq!(ilha.bubble_wanted(), None, "sem agents, não volta");
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.notice = None;
+        assert_eq!(ilha.bubble_wanted(), None, "depois, vai para a pílula");
+    }
+
+    #[test]
+    fn opening_with_media_in_the_pill_shows_the_music_page() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Media);
+    }
+
+    #[test]
+    fn manual_player_choice_applies_only_while_open() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![
+            player("a", true),
+            player("b", false),
+        ])));
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::NextPlayer);
+        assert_eq!(ilha.player().unwrap().id, "b");
+        ilha.set_open(false).unwrap();
+        assert_eq!(ilha.player().unwrap().id, "a");
+        assert!(
+            ilha.compact_media()
+                .is_some_and(|p| p.id == "a" && p.playing)
+        );
+        // Pausado, a escolha não volta ao reabrir.
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.player().unwrap().id, "a");
+    }
+
+    #[test]
+    fn released_seek_shows_the_new_position_until_the_player_confirms() {
+        use crate::media::tests::{at, player, update};
+        let (mut ilha, _) = Ilha::new();
+        let paused = player("a", false);
+        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Seek(0.5));
+        let _ = ilha.update(Message::SeekReleased);
+        let shown = |ilha: &Ilha| ilha.seek_position(ilha.player().unwrap());
+        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
+        // Leitura antiga (20 s) não desfaz o seek.
+        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
+        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
+        let _ = ilha.update(Message::Media(update(vec![at(
+            paused,
+            Duration::from_secs(60),
+        )])));
+        assert_eq!(shown(&ilha), None);
+        // Sem confirmação, o tique encerra a espera depois de SEEK_CONFIRM.
+        let _ = ilha.update(Message::Seek(0.9));
+        let _ = ilha.update(Message::SeekReleased);
+        assert!(ilha.seek_sent.is_some());
+        if let Some((.., at)) = &mut ilha.seek_sent {
+            *at -= SEEK_CONFIRM;
+        }
+        let _ = ilha.update(Message::MediaTick);
+        assert!(ilha.seek_sent.is_none());
+    }
+
+    #[test]
+    fn opening_and_closing_settle_without_continuous_animation() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        for (open, size) in [(true, OPEN), (false, CLOSED)] {
+            ilha.set_open(open).unwrap();
+            for frame in 0..180 {
+                ilha.step(start + Duration::from_millis(frame * 16));
+            }
+            assert_eq!(ilha.anim.size(), size);
+            assert!(!ilha.running());
+            ilha.set_open(open).unwrap();
+            assert!(!ilha.running());
+        }
+    }
+
+    #[test]
+    fn fullscreen_closes_hides_and_restores() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        let settle = |ilha: &mut Ilha, from: u64| {
+            for frame in from..from + 300 {
+                ilha.step(start + Duration::from_millis(frame * 16));
+            }
+        };
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Hover(true));
+        let _ = ilha.update(Message::Fullscreen(true));
+        assert!(!ilha.open);
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Hover(true));
+        assert!(!ilha.open);
+        settle(&mut ilha, 0);
+        assert_eq!(ilha.anim.size(), HIDDEN);
+        let _ = ilha.update(Message::Fullscreen(false));
+        assert!(ilha.fullscreen, "a volta espera o Restore");
+        // Voltar à tela cheia antes do atraso cancela a volta.
+        let _ = ilha.update(Message::Fullscreen(true));
+        let _ = ilha.update(Message::Restore);
+        assert!(ilha.fullscreen);
+        let _ = ilha.update(Message::Fullscreen(false));
+        let _ = ilha.update(Message::Restore);
+        settle(&mut ilha, 300);
+        assert_eq!(ilha.anim.size(), CLOSED);
+    }
+
+    #[test]
+    fn quick_toggles_never_jump_content_opacity() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        let mut frame = 0;
+        let mut last = ilha.reveal_alpha();
+        for toggles in 0..12 {
+            ilha.set_open(toggles % 2 == 0).unwrap();
+            for _ in 0..(3 + toggles * 2) {
+                frame += 1;
+                ilha.step(start + Duration::from_millis(frame * 16));
+                let alpha = ilha.reveal_alpha();
+                // Passo máximo de um quadro de 16 ms no fade de saída (+ folga do easing).
+                assert!((alpha - last).abs() < 0.15, "{last} -> {alpha}");
+                last = alpha;
+            }
+        }
+    }
+
+    #[test]
+    fn finished_timer_notifies_without_opening_and_pomodoro_chains_break() {
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert!(ilha.timer.is_none());
+        assert_eq!(ilha.notice, Some(Notice::Timer("Tempo esgotado")));
+        assert!(!ilha.open);
+        assert_eq!(ilha.target_size().0, 320.0, "o aviso usa a ilha larga");
+        let _ = ilha.update(Message::NoticeExpired);
+        assert_eq!(ilha.notice, None);
+
+        let _ = ilha.update(Message::Start(Kind::Focus, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert_eq!(ilha.timer.map(|timer| timer.kind), Some(Kind::Break));
+        assert_eq!(ilha.notice, Some(Notice::Timer("Hora da pausa")));
+
+        // Aberta, a página já mostra: sem aviso.
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert_eq!(ilha.notice, None);
+    }
+
+    #[test]
+    fn calendar_resizes_and_navigation_preserves_the_agenda_and_draft() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let start = Instant::now();
+        for (index, page, size) in [
+            (0, Page::Calendar, ilha.page_size(Page::Calendar)),
+            (1, Page::Home, OPEN),
+            (2, Page::Calendar, ilha.page_size(Page::Calendar)),
+        ] {
+            let _ = ilha.update(Message::Page(page));
+            for frame in 0..180 {
+                ilha.step(start + Duration::from_millis((index * 180 + frame) * 16));
+            }
+            assert_eq!(ilha.anim.size(), size);
+            assert!(!ilha.running());
+        }
+        let day = Local::now().date_naive();
+        ilha.calendar.agenda.add(crate::agenda::Entry {
+            date: day,
+            time: None,
+            title: "Compromisso existente".into(),
+            lead: None,
+        });
+        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
+        let _ = ilha.update(Message::CalendarMonth(1));
+        let _ = ilha.update(Message::CalendarToday);
+        assert_eq!(ilha.calendar.picked, day);
+        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+        let _ = ilha.update(Message::Page(Page::Home));
+        let _ = ilha.update(Message::Page(Page::Calendar));
+        assert_eq!(ilha.calendar.draft_title, "Rascunho");
+        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+    }
+
+    #[test]
+    fn echo_of_our_own_drag_out_neither_reopens_nor_readds() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.drag_out_end = Some(Instant::now());
+        let _ = ilha.update(Message::TrayEnter);
+        let _ = ilha.update(Message::TrayDrop(vec![PathBuf::from(r"C:\x.txt")]));
+        assert!(!ilha.open && !ilha.tray.hovered);
+        assert!(ilha.tray.files.items.is_empty());
+        ilha.drag_out_end = Some(Instant::now() - OWN_DRAG_ECHO);
+        let _ = ilha.update(Message::TrayEnter);
+        assert!(
+            ilha.open,
+            "depois do eco, arrastar para a ilha volta a abrir"
+        );
+    }
+
+    #[test]
+    fn file_hover_opens_the_tray_without_focus_and_cancelled_drag_closes_it() {
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::TrayEnter);
+        assert!(ilha.open && ilha.tray.auto_opened && ilha.tray.hovered);
+        assert_eq!(ilha.page, Page::Tray);
+        let _ = ilha.update(Message::Close);
+        assert!(ilha.open, "o arrasto ainda está sobre a ilha");
+        let _ = ilha.update(Message::TrayLeave);
+        let _ = ilha.update(Message::TrayEnter);
+        let _ = ilha.update(Message::TrayLeaveExpired);
+        assert!(ilha.open, "reentrar cancela o fechamento atrasado");
+        let _ = ilha.update(Message::TrayLeave);
+        let _ = ilha.update(Message::TrayLeaveExpired);
+        assert!(!ilha.open);
+        ilha.tray
+            .files
+            .add([PathBuf::from(r"C:\arquivo de teste.txt")]);
+        assert_eq!(ilha.closed_size(), (320.0, 32.0));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Tray);
+    }
+}
+
+pub(crate) struct Ilha {
+    native: Option<NativeWindow>,
+    anim: IslandAnim,
+    open: bool,
+    hovered: bool,
+    fullscreen: bool,
+    /// Um app maximizado ocupa o topo sob a ilha (ver `TUCKED`).
+    blocked: bool,
+    /// Saiu da tela cheia; a ilha volta no próximo `Restore`.
+    restoring: bool,
+    /// Logo após iniciar, o painel é desenhado invisível uma vez: o primeiro
+    /// desenho (fontes, glifos, ícones) levava ~45 ms e engasgava a 1ª abertura.
+    warm_up: bool,
+    /// Página que sai esmaecendo na troca (ver `IslandAnim::fade_out`).
+    leaving: Option<Page>,
+    /// Progresso linear do conteúdo da ilha aberta (0 = sumiu, 1 = visível).
+    /// Inverte a partir do valor atual: abrir/fechar rápido não pisca.
+    reveal: f32,
+    /// Mola da bolinha (0 = dentro da ilha, `BUBBLE_SPAN` = no lugar dela) e o
+    /// que ela mostra; o tipo fica até ela terminar de sumir.
+    bubble: crate::anim::Spring,
+    bubble_kind: Option<Bubble>,
+    /// Cursor sobre a bolinha (ela cresce, a pílula não) e o progresso disso.
+    on_bubble: bool,
+    bubble_hover: f32,
+    /// A bolinha está em movimento (toda entrada e saída dela é uma viagem).
+    bubble_travel: bool,
+    /// Viagem pela borda direita da ilha (nascer, sumir, abrir, fechar); senão,
+    /// pelo canto esquerdo da pílula, trocando de lugar com ela.
+    travel_edge: bool,
+    /// Viagem de abrir/fechar: mira o lugar final (largura da ilha fechada),
+    /// não a borda que ainda balança na mola, e não pulsa a pílula.
+    travel_open: bool,
+    /// "Reduzir animações" do Windows: a bolinha cresce no lugar, sem viagem,
+    /// ponte, pulso nem a capa voando para a página.
+    reduced_motion: bool,
+    /// Capa voando da bolinha (ou da pílula) até a capa grande da Música, ao
+    /// abrir: centro e lado de onde saiu.
+    art_morph: Option<(f32, f32, f32)>,
+    /// O que a pílula mostra e o progresso da entrada (1 = parada).
+    pill_shown: Option<Slot>,
+    pill_fade: f32,
+    last_frame: Option<Instant>,
+    frame_period: f32,
+    pub page: Page,
+    pub calendar: crate::calendar_panel::State,
+    pub tray: crate::tray::State,
+    /// Aberta depois de arrastar itens da bandeja para fora: a pasta onde eles
+    /// caíram fica com o foco, então a ilha fecha com um clique fora dela
+    /// (gancho de mouse), não pela perda de foco.
+    keep_open: bool,
+    /// Fim do último arrasto de itens da bandeja (ver `OWN_DRAG_ECHO`).
+    drag_out_end: Option<Instant>,
+    pub todo: crate::todo::State,
+    /// Último estado lido do mixer; `None` antes da primeira leitura.
+    pub mixer: Option<Result<crate::audio::Mixer, String>>,
+    /// Slider do mixer sendo arrastado e seu valor.
+    pub mixer_drag: Option<(MixerTarget, u8)>,
+    pub mixer_scroll: f32,
+    /// Ícones dos apps do mixer por executável (`None`: sem ícone), lidos uma vez.
+    pub mixer_icons: std::collections::HashMap<String, Option<cosmic::iced::widget::image::Handle>>,
+    pub timer: Option<Timer>,
+    /// Aviso de timer concluído na ilha fechada ("Tempo esgotado"...).
+    /// Também contém lembretes de compromisso, sem substituir um aviso de timer.
+    notice: Option<Notice>,
+    /// Avisos de agenda esperando a vez (ilha aberta ou outro aviso na tela).
+    notices: std::collections::VecDeque<crate::calendar_panel::Alert>,
+    /// Aviso de agent que chegou com outro aviso na tela; sai na vez dele.
+    agent_notice: Option<crate::agents_panel::Notice>,
+    pub media: Option<media::Update>,
+    media_linger: media::Linger,
+    media_selection: media::Selection,
+    pinned: Option<String>,
+    pub seek_drag: Option<(String, Track, f32)>,
+    /// Seek enviado: sessão, faixa, posição pedida e quando.
+    seek_sent: Option<(String, Track, Duration, Instant)>,
+    pub wave_start: Instant,
+    pub agents: crate::agents_panel::State,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
-    Player,
+    Home,
+    Media,
     Calendar,
-    Claude,
-    /// Mixer: volume geral e por app.
-    Mixer,
-    /// Ajustes de hardware da placa (como o `alsamixer`).
-    Hardware,
-    /// Configurações de áudio: saída, microfone e volume dele.
-    AudioSettings,
-    /// Bandeja de arquivos (arrastar para a ilha e dela para fora).
-    Tray,
-    /// Timer e pomodoro.
     Timer,
+    Todo,
+    Tray,
+    Mixer,
+    Agents,
 }
 
-/// Qual menu suspenso está aberto.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MenuKind {
-    Output,
-    Input,
-}
-
-/// O que um slider/botão do mixer controla.
+/// O que um slider ou botão de mudo do mixer controla.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MixerTarget {
     System,
-    /// App pelo nome (`application.name`).
     App(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Event {
-    Charging(u8),
-    Unplugged(u8),
-    Full,
-    Low(u8),
-    /// Timer acabou (texto: "Tempo esgotado", "Hora da pausa"...).
-    TimerDone(&'static str),
-    /// Lembrete de compromisso: `now` na hora, senão `agenda::HEADS_UP` antes.
-    Agenda {
-        title: String,
-        now: bool,
-    },
-    /// Saída de áudio padrão mudou (ex.: fone conectado): nome curto e ícone.
-    Output {
-        name: String,
-        icon: &'static str,
-    },
-}
-
-struct Ilha {
-    core: Core,
-    surface: SurfaceId,
-    now: DateTime<Local>,
-    media: Option<Media>,
-    battery: Option<Battery>,
-    volume: Option<Volume>,
-    /// Posição (fração) enquanto a linha do tempo é arrastada.
-    seek_drag: Option<f32>,
-    /// Slider do mixer sendo arrastado e seu valor.
-    mixer_drag: Option<(MixerTarget, u8)>,
-    /// Menu suspenso das saídas de áudio aberto.
-    output_menu: bool,
-    /// Qual lista o menu suspenso mostra.
-    menu_kind: MenuKind,
-    /// Valor do slider do microfone enquanto é arrastado.
-    mic_drag: Option<u8>,
-    /// Tempo da animação das ondinhas (s) e quando ela começou.
-    wave_t: f32,
-    wave_start: Instant,
-    /// Controles de hardware da placa da saída atual (página Ajustes).
-    alsa: Vec<alsa::Control>,
-    /// Igualar PCM e PCM 1 sozinho a cada mudança de volume (salvo em disco).
-    hw_sync: bool,
-    /// Debug: abre o menu de saídas na primeira vez que o player/mixer aparecer.
-    debug_menu: bool,
-    /// Posição da faixa; só é consultada enquanto a ilha está expandida.
-    position: Option<Duration>,
-    /// Capa já recortada, e o arquivo de onde veio.
-    art: Option<(PathBuf, Art)>,
-    /// Aviso atual e seu número de série (para ignorar expirações antigas).
-    event: Option<(Event, u64)>,
-    event_seq: u64,
-    /// Último estado vindo do MPRIS. `media` é o que está na tela e pode
-    /// ficar "atrasado" durante a tolerância.
-    latest_media: Option<Media>,
-    /// Todos os players, exceto os parados.
-    players: Vec<Media>,
-    /// Player escolhido à mão na página do player (nome no barramento).
-    pinned_player: Option<String>,
-    /// Tolerância ativa (número de série) depois que a mídia parou.
-    linger: Option<u64>,
-    linger_seq: u64,
-    hovered: bool,
-    /// Página da ilha expandida quando há mídia.
-    page: Page,
-    /// Consumo do Claude Code; `None` até a primeira leitura (ou sem logs).
-    agents: Option<AgentStats>,
-    claude_only: Option<AgentStats>,
-    codex: Option<AgentStats>,
-    codex_limits: Option<Limits>,
-    selected_agent: Provider,
-    /// Você escolheu a aba do agente: a ilha não troca mais sozinha.
-    agent_chosen: bool,
-    /// Limites do plano (via `claude /usage`), quando foram consultados por
-    /// último e se há uma consulta rodando.
-    limits: Option<Limits>,
-    limits_at: Option<Instant>,
-    limits_fetching: bool,
-    /// Tempo da animação do mascote (s).
-    mascot_t: f32,
-    /// Quando o mascote foi clicado por último.
-    petted: Option<Instant>,
-    /// Bandeja de arquivos.
-    tray: Tray,
-    /// Apps usando a câmera agora.
-    camera: Vec<String>,
-    /// Timer/pomodoro em andamento (correndo ou pausado).
-    timer: Option<timer::Timer>,
-    /// Debug: indicador de privacidade fixo (`ILHA_DEBUG_PRIVACY`).
-    debug_privacy: Option<(bool, bool)>,
-    /// Um arrasto de arquivos está sobre a ilha.
-    drag_over: bool,
-    /// A ilha abriu sozinha por um arrasto (fecha quando ele sai, ou quando
-    /// o mouse sai depois de soltar: sem clique, ela não tem o foco que a
-    /// fecharia ao clicar fora).
-    drag_opened: bool,
-    /// Série da checagem de "o arrasto saiu mesmo".
-    drag_seq: u64,
-    /// Pose atual de cada pet (pela chave dele; `""` é o pet único) e
-    /// quando começou, para o susto animar desde o começo.
-    pose_changes: HashMap<String, (Pose, Instant)>,
-    /// Debug: pose fixa do mascote (`ILHA_DEBUG_MASCOT`).
-    debug_pose: Option<Pose>,
-    /// Debug: `ILHA_DEBUG_MASCOT=tour` passa por todas as poses, a partir
-    /// deste instante.
-    debug_tour: Option<Instant>,
-    /// Provedor fixo apenas para a demonstração (`ILHA_DEBUG_PROVIDER`).
-    debug_provider: Option<Provider>,
-    /// Debug: sessões fingidas, uma por pose (`ILHA_DEBUG_SESSIONS`).
-    debug_sessions: Vec<Pose>,
-    /// Cor e lugar de cada pet, estáveis enquanto a sessão existir.
-    pets: Pets,
-    /// Debug: mascote cansado (`ILHA_DEBUG_TIRED`).
-    debug_tired: bool,
-    /// Debug: touquinha de noite (`ILHA_DEBUG_NIGHT`).
-    debug_night: bool,
-    /// Mês exibido no calendário, relativo ao atual.
-    month_offset: i32,
-    /// Compromissos marcados no calendário.
-    agenda: Agenda,
-    /// Dia escolhido na página do calendário (`None`: hoje).
-    picked_day: Option<NaiveDate>,
-    /// Compromisso sendo digitado: título e hora.
-    draft_title: String,
-    draft_time: String,
-    /// A hora digitada não deu para entender.
-    draft_bad_time: bool,
-    /// Até quando os lembretes já foram checados.
-    reminded_until: chrono::NaiveDateTime,
-    /// Fila de notificações; a da frente é a exibida.
-    notifications: VecDeque<Notification>,
-    /// Série do temporizador da notificação exibida.
-    notification_seq: u64,
-    /// Há janela em tela cheia na área de trabalho ativa.
-    fullscreen: bool,
-    /// `app_id` da janela focada.
-    focused: Option<String>,
-    /// Aberta por um clique; fecha ao perder o foco (clique fora) ou com Esc.
-    open: bool,
-    /// Modo cujo conteúdo está sendo mostrado.
-    shown: Mode,
-    /// Modo anterior, cujo conteúdo ainda some em crossfade.
-    leaving: Option<Mode>,
-    anim: IslandAnim,
-}
-
 #[derive(Debug, Clone)]
-pub enum Message {
-    MinuteTick,
-    Frame(Instant),
-    Hover(bool),
-    Open,
+pub(crate) enum Message {
+    Ready(Result<NativeWindow, String>),
+    Toggle,
+    /// Clique na bolinha: abre direto na página dela.
+    OpenAt(Page),
     Close,
-    PlayersChanged(Vec<Media>),
-    /// Passa para o próximo player.
-    NextPlayer,
-    MediaCommand(Command),
-    PositionTick,
-    WaveTick,
-    MascotTick,
-    /// Arrasto de arquivos entrou na ilha / saiu / foi solto (dados em
-    /// `text/uri-list`).
+    /// A janela perdeu o foco do teclado.
+    Unfocused,
+    Quit,
+    Frame,
+    Layout,
+    Hover(bool),
+    /// Cursor sobre a janela: separa o hover da pílula do da bolinha.
+    Cursor(iced::Point),
+    Focus(bool),
+    Page(Page),
+    CalendarMonth(i32),
+    CalendarToday,
+    CalendarPick(NaiveDate),
+    CalendarTitle(String),
+    CalendarTimeToggle,
+    CalendarCompose(bool),
+    CalendarLead,
+    CalendarScrolled(f32),
+    Escape,
+    CalendarHour(String),
+    CalendarMinute(String),
+    CalendarAdd,
+    CalendarRemove(crate::agenda::Entry),
     TrayEnter,
     TrayLeave,
-    TrayLeaveCheck(u64),
-    TrayDrop(Vec<u8>),
+    TrayLeaveExpired,
+    TrayDrop(Vec<PathBuf>),
     TrayRemove(PathBuf),
     TrayClear,
-    PetMascot,
-    /// Foca o terminal da sessão com esse título.
-    FocusSession(Option<String>, Option<Provider>),
-    LimitsFetched(Option<Limits>),
-    ArtLoaded(PathBuf, Option<Art>),
-    /// Arrastando a linha do tempo (fração 0–1).
+    TrayScrolled(f32),
+    /// Roda do mouse sobre os cartões: rola para o lado.
+    TrayWheel(f32),
+    TodoDraft(String),
+    TodoAdd,
+    TodoToggle(usize),
+    TodoRemove(usize),
+    TodoClearDone,
+    TodoClearAll,
+    TodoScrolled(f32),
+    TrayDrag(PathBuf),
+    /// Clique sem arrastar num item da bandeja: marca ou desmarca.
+    TraySelect(PathBuf),
+    /// Seleção por área: trecho horizontal coberto na fileira de cartões.
+    TrayLasso(f32, f32),
+    /// Clique fora da ilha visto pelo gancho de mouse (ver `keep_open`).
+    OutsideClick,
+    Start(Kind, Duration),
+    Pause,
+    Cancel,
+    Tick,
+    NoticeExpired,
+    Fullscreen(bool),
+    Blocked(bool),
+    Restore,
+    Media(media::Update),
+    MediaCommand(Action),
+    NextPlayer,
     Seek(f32),
     SeekReleased,
-    SelectOutput(String),
-    ToggleOutputMenu,
-    ToggleInputMenu,
-    SelectInput(String),
-    SetMic(u8),
-    MicReleased,
-    ToggleMicMute,
-    AlsaLoaded(Vec<alsa::Control>),
-    /// Controle, canal (0 = E/mono, 1 = D) e valor.
-    AlsaSet(usize, usize, u8),
-    /// Iguala todos os controles da placa (PCM, PCM 1, E e D).
-    AlsaEqualize,
-    /// Resultado de uma igualada automática (se mudou algo).
-    AlsaSynced(bool),
-    ToggleHwSync,
-    AlsaTick,
-    CloseOutputMenu,
+    MediaTick,
+    WarmedUp,
+    /// Relê o mixer (a cada 1 s, só com a aba aberta).
+    MixerTick,
     MixerVolume(MixerTarget, u8),
     MixerReleased,
-    ToggleMute(MixerTarget),
-    Position(Option<Duration>),
-    BatteryChanged(Battery),
-    ClaudeChanged(AgentStats),
-    CodexChanged(codex::Update),
-    SelectAgent(Provider),
-    ShowPage(Page),
-    /// Começa um timer (pomodoro: foco, depois pausa).
-    TimerStart(timer::Kind, Duration),
-    TimerToggle,
-    TimerCancel,
-    TimerTick,
-    ShiftMonth(i32),
-    /// Escolhe um dia no calendário (para ver e marcar compromissos).
-    PickDay(NaiveDate),
-    DraftTitle(String),
-    DraftTime(String),
-    AddEntry,
-    RemoveEntry(agenda::Entry),
-    NotificationClicked,
-    NotificationReceived(Notification),
-    NotificationExpired(u64),
-    Fullscreen(fullscreen::Windows),
-    VolumeChanged(Volume),
-    CameraChanged(Vec<String>),
-    EventExpired(u64),
-    MediaLingerExpired(u64),
-    Noop,
+    MixerMute(MixerTarget),
+    MixerScrolled(f32),
+    /// Torna padrão a saída com esse id.
+    MixerOutput(String),
+    Claude(crate::agents::AgentStats),
+    Codex(crate::codex::Update),
+    LimitsFetched(Option<crate::claude::Limits>),
+    SelectAgent(crate::agents::Provider),
+    /// Cursor entrou (`true`) ou saiu da barra desse dia na tendência de uso.
+    TrendHover(chrono::NaiveDate, bool),
+    PetMascot,
+    MascotTick,
 }
 
 impl Ilha {
-    /// Modo quando o mouse não está sobre a ilha.
-    fn resting_mode(&self) -> Mode {
-        if self.event.is_some() {
-            Mode::Event
-        } else if self.timer.is_some() {
-            // O timer passa na frente da mídia: o tempo é o que importa.
-            Mode::Countdown
-        } else if self.media.as_ref().is_some_and(|m| m.playing) || self.linger.is_some() {
-            Mode::Media
-        } else if self.has_activity() {
-            Mode::Compact
-        } else {
-            Mode::Idle
+    fn new() -> (Self, Task<Message>) {
+        let (_, task) = window::open(window::Settings {
+            size: SURFACE,
+            visible: false,
+            decorations: false,
+            transparent: true,
+            resizable: false,
+            exit_on_close_request: false,
+            resize_border: 0,
+            level: window::Level::AlwaysOnTop,
+            platform_specific: window::settings::PlatformSpecific {
+                skip_taskbar: true,
+                drag_and_drop: true,
+                corner_preference: window::settings::platform::CornerPreference::DoNotRound,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        (
+            Self {
+                native: None,
+                anim: IslandAnim::new(CLOSED),
+                open: false,
+                hovered: false,
+                fullscreen: false,
+                blocked: false,
+                restoring: false,
+                warm_up: true,
+                leaving: None,
+                reveal: 0.0,
+                bubble: crate::anim::Spring::new(0.0),
+                bubble_kind: None,
+                on_bubble: false,
+                bubble_hover: 0.0,
+                bubble_travel: false,
+                travel_edge: false,
+                travel_open: false,
+                reduced_motion: !crate::native::animations_enabled(),
+                art_morph: None,
+                pill_shown: None,
+                pill_fade: 1.0,
+                last_frame: None,
+                frame_period: 1.0 / 60.0,
+                page: Page::Home,
+                calendar: crate::calendar_panel::State::new(Local::now().date_naive()),
+                tray: crate::tray::State::default(),
+                keep_open: false,
+                drag_out_end: None,
+                todo: crate::todo::State::default(),
+                mixer: None,
+                mixer_drag: None,
+                mixer_scroll: 0.0,
+                mixer_icons: Default::default(),
+                timer: None,
+                notice: None,
+                notices: Default::default(),
+                agent_notice: None,
+                media: None,
+                media_linger: media::Linger::default(),
+                media_selection: media::Selection::default(),
+                pinned: None,
+                seek_drag: None,
+                seek_sent: None,
+                wave_start: Instant::now(),
+                agents: Default::default(),
+            },
+            task.then(|id| window::run_with_handle(id, NativeWindow::new).map(Message::Ready)),
+        )
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        // Qualquer outra ação na ilha desfaz o "confirmar limpeza" pendente.
+        if matches!(
+            message,
+            Message::TodoDraft(_)
+                | Message::TodoAdd
+                | Message::TodoToggle(_)
+                | Message::TodoRemove(_)
+                | Message::TodoClearDone
+                | Message::Page(_)
+                | Message::Close
+                | Message::Escape
+        ) {
+            self.todo.confirm_clear = false;
         }
-    }
-
-    /// Algo para a ilha fechada mostrar fora mídia e avisos: mascote do
-    /// Claude ou arquivos na bandeja.
-    fn has_activity(&self) -> bool {
-        self.badge_pose().is_some() || !self.slimes().is_empty() || !self.tray.items.is_empty()
-    }
-
-    fn mode(&self) -> Mode {
-        // Avisos (volume...) passam na frente; notificações vêm em seguida e
-        // ficam paradas enquanto o mouse está sobre elas, sem expandir.
-        if self.event.is_some() {
-            Mode::Event
-        } else if !self.notifications.is_empty() {
-            Mode::Notification
-        } else if self.fullscreen {
-            Mode::Hidden
-        } else if self.open {
-            match self.page {
-                Page::Player => Mode::Expanded,
-                Page::Claude if self.agents.is_some() => Mode::Claude,
-                Page::Mixer if self.volume.is_some() => Mode::Mixer,
-                Page::Hardware if self.volume.is_some() => Mode::Hardware,
-                Page::AudioSettings if self.volume.is_some() => Mode::AudioSettings,
-                Page::Tray => Mode::Tray,
-                Page::Timer => Mode::Timer,
-                _ => Mode::Calendar,
+        let task = if matches!(
+            message,
+            Message::Page(Page::Agents) | Message::OpenAt(Page::Agents)
+        ) {
+            self.agents
+                .refresh_limits(Some(crate::agents_panel::LIMITS_PAGE))
+        } else {
+            Task::none()
+        };
+        let result = match message {
+            Message::Ready(Ok(native)) => {
+                if let Err(err) = native.position() {
+                    crate::native::show_error(&format!(
+                        "Não foi possível posicionar a ilha: {err}"
+                    ));
+                    return iced::exit();
+                }
+                self.native = Some(native);
+                self.calendar.load();
+                self.tray.load();
+                self.todo.load();
+                // Tela cheia já avisada antes da janela existir: invisível ela
+                // não tem quadros, então nasce escondida em vez de piscar.
+                if self.fullscreen {
+                    self.anim = IslandAnim::new(HIDDEN);
+                }
+                // Mostra a janela (criada invisível), salvo se escondida.
+                self.layout()
             }
-        } else {
-            self.resting_mode()
+            Message::Ready(Err(err)) => Err(err),
+            Message::Quit => return iced::exit(),
+            Message::Media(update) => {
+                let old_size = self.target_size();
+                if let (Some(pinned), Some(old)) = (&self.pinned, &self.media)
+                    && media::other_started(&old.players, &update.players, pinned)
+                {
+                    self.pinned = None;
+                }
+                self.media = Some(update);
+                self.update_media_selection(Instant::now());
+                let player = self.player().cloned();
+                self.media_linger.update(player.as_ref(), Instant::now());
+                if self.seek_drag.as_ref().is_some_and(|(id, track, _)| {
+                    !self.player().is_some_and(|player| {
+                        player.id == *id && player.track == *track && player.seek
+                    })
+                }) {
+                    self.seek_drag = None;
+                }
+                // A leitura logo após o seek costuma vir com a posição antiga.
+                let confirmed = self.player().is_none_or(|player| {
+                    self.seek_position(player)
+                        .is_none_or(|shown| player.position().abs_diff(shown) < SEEK_MATCH)
+                });
+                if confirmed {
+                    self.seek_sent = None;
+                }
+                if old_size != self.target_size() {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
+                Ok(())
+            }
+            Message::MediaCommand(action) => {
+                if let Some(update) = &self.media
+                    && let Some(player) = self.player()
+                {
+                    let result = update.controller.send(&player.id, &player.track, action);
+                    if let Some(update) = &mut self.media {
+                        update.error = result.err();
+                    }
+                }
+                Ok(())
+            }
+            Message::NextPlayer => {
+                if let Some(update) = &self.media {
+                    let next = self
+                        .player()
+                        .and_then(|player| {
+                            update
+                                .players
+                                .iter()
+                                .position(|other| other.id == player.id)
+                        })
+                        .map_or(0, |index| (index + 1) % update.players.len());
+                    self.pinned = update.players.get(next).map(|player| player.id.clone());
+                    self.media_selection
+                        .choose(update.players.get(next).cloned());
+                    self.seek_drag = None;
+                }
+                Ok(())
+            }
+            Message::Seek(fraction) => {
+                if fraction.is_finite()
+                    && let Some(player) = self.player()
+                    && player.seek
+                {
+                    self.seek_drag = Some((
+                        player.id.clone(),
+                        player.track.clone(),
+                        fraction.clamp(0.0, 1.0),
+                    ));
+                }
+                Ok(())
+            }
+            Message::SeekReleased => {
+                if let Some((id, track, fraction)) = self.seek_drag.take()
+                    && let Some(update) = &mut self.media
+                {
+                    let result = update.controller.send(&id, &track, Action::Seek(fraction));
+                    update.error = result.as_ref().err().cloned();
+                    // Como no COSMIC: mostra já a nova posição, sem voltar à antiga.
+                    let length = self
+                        .player()
+                        .filter(|player| player.id == id && player.track == track)
+                        .and_then(|player| player.length);
+                    self.seek_sent = length.filter(|_| result.is_ok()).map(|length| {
+                        (
+                            id,
+                            track,
+                            length.mul_f64(f64::from(fraction)),
+                            Instant::now(),
+                        )
+                    });
+                }
+                Ok(())
+            }
+            Message::WarmedUp => {
+                self.warm_up = false;
+                Ok(())
+            }
+            Message::MixerTick => {
+                self.read_mixer();
+                Ok(())
+            }
+            Message::MixerVolume(target, percent) => {
+                if self.mixer_drag.as_ref() != Some(&(target.clone(), percent)) {
+                    match &target {
+                        MixerTarget::System => crate::audio::set_system(Some(percent), None),
+                        MixerTarget::App(name) => crate::audio::set_app(name, Some(percent), None),
+                    }
+                    // Soltar antes da próxima leitura não volta ao valor antigo.
+                    if let Some(Ok(mixer)) = &mut self.mixer {
+                        match &target {
+                            MixerTarget::System => mixer.percent = percent,
+                            MixerTarget::App(name) => {
+                                for app in mixer.apps.iter_mut().filter(|app| &app.name == name) {
+                                    app.percent = percent;
+                                }
+                            }
+                        }
+                    }
+                    self.mixer_drag = Some((target, percent));
+                }
+                Ok(())
+            }
+            Message::MixerScrolled(offset) => {
+                self.mixer_scroll = offset;
+                Ok(())
+            }
+            Message::MixerReleased => {
+                self.mixer_drag = None;
+                Ok(())
+            }
+            Message::MixerOutput(id) => {
+                crate::audio::set_output(&id);
+                self.read_mixer();
+                Ok(())
+            }
+            Message::MixerMute(target) => {
+                if let Some(Ok(mixer)) = &mut self.mixer {
+                    match &target {
+                        MixerTarget::System => {
+                            mixer.muted = !mixer.muted;
+                            crate::audio::set_system(None, Some(mixer.muted));
+                        }
+                        MixerTarget::App(name) => {
+                            if let Some(app) = mixer.apps.iter_mut().find(|app| &app.name == name) {
+                                app.muted = !app.muted;
+                                crate::audio::set_app(name, None, Some(app.muted));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Message::MediaTick => {
+                if self.media_selection.pending() {
+                    self.update_media_selection(Instant::now());
+                }
+                if self.media_linger.expire(Instant::now()) {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
+                // Sem confirmação (seek recusado, pausado): volta à posição real.
+                if self
+                    .seek_sent
+                    .as_ref()
+                    .is_some_and(|(.., at)| at.elapsed() >= SEEK_CONFIRM)
+                {
+                    self.seek_sent = None;
+                }
+                Ok(())
+            }
+            // Como no COSMIC: tela cheia recolhe e esconde a ilha.
+            Message::Fullscreen(on) => {
+                // Saindo, a volta espera `RESTORE_DELAY` (ver `Restore`).
+                self.restoring = !on && self.fullscreen;
+                if !on || self.fullscreen {
+                    return Task::none();
+                }
+                self.fullscreen = true;
+                self.hovered = false;
+                let closed = self.set_open(false);
+                self.anim.set_target(self.target_size(), Motion::SOFT);
+                closed
+            }
+            // O app que sai da tela cheia ainda cobre o topo por alguns
+            // quadros (antes de a barra voltar); voltando já, a ilha meio
+            // transparente aparecia sobre ele, com borda clara num vídeo ou
+            // página branca.
+            Message::Restore => {
+                if !self.restoring {
+                    return Task::none();
+                }
+                self.restoring = false;
+                self.fullscreen = false;
+                self.anim.set_target(self.target_size(), Motion::SOFT);
+                // Mostra já: escondida, a janela não teria quadros.
+                self.layout()
+            }
+            Message::Blocked(on) => {
+                self.blocked = on;
+                if !self.open {
+                    self.anim.set_target(self.target_size(), TUCK_MOTION);
+                }
+                Ok(())
+            }
+            Message::Toggle if self.fullscreen => Ok(()),
+            // A bolinha ainda encolhendo ao esconder para a tela cheia.
+            Message::OpenAt(_) if self.fullscreen => Ok(()),
+            Message::Page(page) => {
+                self.art_morph = None;
+                if page == Page::Tray {
+                    self.tray.prune();
+                }
+                if matches!(page, Page::Mixer | Page::Media) {
+                    self.read_mixer();
+                }
+                self.tray.auto_opened = false;
+                self.tray.close_pending = false;
+                if self.page != page {
+                    self.leaving = Some(self.page);
+                    self.page = page;
+                    if page == Page::Calendar {
+                        self.calendar.month =
+                            crate::calendar::month_start(Local::now().date_naive(), 0);
+                    }
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                    self.anim.restart_fade();
+                }
+                Ok(())
+            }
+            // Eco do nosso próprio arrasto: a ilha também é alvo de arquivos e
+            // recebe esses avisos só depois que o arrasto termina; tratados, ela
+            // reabria vazia ou guardava de novo o item solto sobre ela.
+            Message::TrayEnter | Message::TrayLeave | Message::TrayDrop(_)
+                if self
+                    .drag_out_end
+                    .is_some_and(|end| end.elapsed() < OWN_DRAG_ECHO) =>
+            {
+                Ok(())
+            }
+            Message::TrayEnter => {
+                if !self.fullscreen {
+                    self.tray.enter();
+                    self.tray.prune();
+                    let was_open = self.open;
+                    if !self.open {
+                        self.tray.auto_opened = true;
+                        self.open = true;
+                        self.notice = None;
+                    }
+                    if self.page != Page::Tray {
+                        // Abrindo agora, não há página antiga na tela para esmaecer.
+                        self.leaving = was_open.then_some(self.page);
+                        self.page = Page::Tray;
+                        self.anim.restart_fade();
+                    }
+                    self.anim.set_target(self.target_size(), Motion::SNAPPY);
+                }
+                Ok(())
+            }
+            Message::TrayLeave => {
+                self.tray.leave();
+                Ok(())
+            }
+            Message::TrayLeaveExpired => {
+                if self.tray.close_pending && !self.tray.hovered {
+                    self.set_open(false)
+                } else {
+                    Ok(())
+                }
+            }
+            Message::TrayDrop(paths) => {
+                self.tray.hovered = false;
+                self.tray.close_pending = false;
+                self.tray.add(paths);
+                self.anim.set_target(self.target_size(), Motion::SOFT);
+                Ok(())
+            }
+            Message::TrayRemove(path) => {
+                self.tray.remove(&path);
+                Ok(())
+            }
+            Message::TodoDraft(text) => {
+                self.todo.draft = text;
+                Ok(())
+            }
+            Message::TodoAdd => {
+                self.todo.add();
+                Ok(())
+            }
+            Message::TodoToggle(index) => {
+                self.todo.toggle(index);
+                Ok(())
+            }
+            Message::TodoRemove(index) => {
+                self.todo.remove(index);
+                Ok(())
+            }
+            Message::TodoClearDone => {
+                self.todo.clear_done();
+                Ok(())
+            }
+            Message::TodoClearAll => {
+                if self.todo.confirm_clear {
+                    self.todo.clear_all();
+                } else {
+                    self.todo.confirm_clear = true;
+                }
+                Ok(())
+            }
+            Message::TodoScrolled(offset) => {
+                self.todo.scroll = offset;
+                Ok(())
+            }
+            Message::TrayScrolled(offset) => {
+                self.tray.scroll = offset;
+                Ok(())
+            }
+            Message::TrayWheel(dx) => {
+                return cosmic::iced::widget::scrollable::scroll_by(
+                    crate::view::tray_scroll_id(),
+                    cosmic::iced::widget::scrollable::AbsoluteOffset { x: dx, y: 0.0 },
+                );
+            }
+            Message::TrayClear => {
+                self.tray.clear();
+                Ok(())
+            }
+            Message::TrayDrag(path) => {
+                // Um marcado apagado por fora recusaria o arrasto de todos.
+                self.tray.prune();
+                if self.tray.files.items.contains(&path)
+                    && let Some(native) = &self.native
+                {
+                    let paths = self.tray.drag_set(&path);
+                    let result = native.drag_files(&paths);
+                    self.drag_out_end = Some(Instant::now());
+                    match result {
+                        Ok(true) => {
+                            self.tray.remove_all(&paths);
+                            self.tray.selected.clear();
+                            // Bandeja vazia: acabou. Sobrou item: fica aberta para
+                            // o próximo, mesmo sem o foco, que a pasta tomou.
+                            if self.tray.files.items.is_empty() {
+                                return self.update(Message::Close);
+                            }
+                            self.keep_open = true;
+                            crate::native::watch_outside_clicks(true);
+                        }
+                        Ok(false) => {}
+                        Err(error) => self.tray.error = Some(error),
+                    }
+                }
+                Ok(())
+            }
+            Message::CalendarMonth(delta) => {
+                self.calendar.shift(delta);
+                self.retarget_calendar();
+                Ok(())
+            }
+            Message::CalendarToday => {
+                self.calendar.today(Local::now().date_naive());
+                self.retarget_calendar();
+                Ok(())
+            }
+            Message::CalendarPick(day) => {
+                self.calendar.picked = day;
+                self.calendar.bad_time = false;
+                Ok(())
+            }
+            Message::CalendarTitle(title) => {
+                self.calendar.draft_title = title;
+                Ok(())
+            }
+            Message::CalendarScrolled(offset) => {
+                self.calendar.scroll = offset;
+                Ok(())
+            }
+            Message::CalendarLead => {
+                self.calendar.cycle_lead();
+                Ok(())
+            }
+            Message::CalendarCompose(on) => {
+                self.calendar.composing = on;
+                self.calendar.bad_time = false;
+                if !on {
+                    self.calendar.cancel();
+                }
+                if on {
+                    return cosmic::widget::text_input::focus(crate::calendar_panel::title_id());
+                }
+                Ok(())
+            }
+            // Esc fecha primeiro o formulário do calendário; depois, a ilha.
+            Message::Escape if self.page == Page::Calendar && self.calendar.composing => {
+                return self.update(Message::CalendarCompose(false));
+            }
+            Message::Escape => return self.update(Message::Close),
+            Message::CalendarTimeToggle => {
+                self.calendar.toggle_time(Local::now().time());
+                Ok(())
+            }
+            Message::CalendarHour(value) => {
+                self.calendar.edit_time(true, value);
+                Ok(())
+            }
+            Message::CalendarMinute(value) => {
+                self.calendar.edit_time(false, value);
+                Ok(())
+            }
+            Message::CalendarAdd => {
+                self.calendar.add();
+                Ok(())
+            }
+            Message::CalendarRemove(entry) => {
+                self.calendar.remove(&entry);
+                Ok(())
+            }
+            Message::Start(kind, duration) => {
+                self.timer = Some(Timer::start(kind, duration, SystemTime::now()));
+                Ok(())
+            }
+            Message::Pause => {
+                if let Some(timer) = &mut self.timer {
+                    timer.toggle(SystemTime::now());
+                }
+                Ok(())
+            }
+            Message::Cancel => {
+                self.timer = None;
+                if !self.open {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
+                Ok(())
+            }
+            // Como no COSMIC: ao acabar, som, aviso na ilha fechada e, no
+            // pomodoro, a pausa emendada; o timer simples se encerra.
+            Message::Tick => {
+                let now = SystemTime::now();
+                if let Some(timer) = self.timer.filter(|timer| timer.done(now)) {
+                    self.timer = timer.next(now);
+                    crate::native::alert();
+                    // Aberta, a página já mostra; o aviso só fecharia ela.
+                    if !self.open {
+                        // O timer passa na frente; o aviso que estava volta para a fila.
+                        match self.notice.take() {
+                            Some(Notice::Agenda(alert)) => self.notices.push_front(alert),
+                            Some(Notice::Agent(notice)) => {
+                                self.agent_notice.get_or_insert(notice);
+                            }
+                            _ => {}
+                        }
+                        self.notice = Some(Notice::Timer(match timer.kind {
+                            Kind::Plain => "Tempo esgotado",
+                            Kind::Focus => "Hora da pausa",
+                            Kind::Break => "Pausa acabou",
+                        }));
+                        self.anim.set_target(self.target_size(), Motion::SOFT);
+                    }
+                }
+                let alerts = self.calendar.reminders(Local::now().naive_local());
+                if alerts
+                    .iter()
+                    .any(|alert| matches!(alert, crate::calendar_panel::Alert::Now(_)))
+                {
+                    crate::native::alert();
+                }
+                // Nenhum se perde: vão para a fila e aparecem um de cada vez.
+                self.notices.extend(alerts);
+                self.show_next_notice();
+                Ok(())
+            }
+            // Com o mouse em cima o aviso fica: sai no tique seguinte ao tirar.
+            Message::NoticeExpired if self.hovered => Ok(()),
+            Message::NoticeExpired => {
+                self.notice = None;
+                self.show_next_notice();
+                if !self.open {
+                    let motion = if self.tucked() {
+                        TUCK_MOTION
+                    } else {
+                        Motion::SOFT
+                    };
+                    self.anim.set_target(self.target_size(), motion);
+                }
+                Ok(())
+            }
+            Message::Focus(backwards) if self.open => {
+                return if backwards {
+                    iced::widget::operation::focus_previous()
+                } else {
+                    iced::widget::operation::focus_next()
+                };
+            }
+            Message::Focus(_) => Ok(()),
+            Message::Toggle => self.set_open(!self.open),
+            Message::OpenAt(page) => self.set_open(true).map(|()| {
+                if self.page != page {
+                    self.page = page;
+                    if page == Page::Media {
+                        self.read_mixer();
+                    }
+                    self.anim.set_target(self.target_size(), Motion::SNAPPY);
+                }
+                self.start_art_morph();
+            }),
+            Message::Unfocused if self.keep_open => Ok(()),
+            Message::Unfocused => return self.update(Message::Close),
+            Message::OutsideClick if self.keep_open => return self.update(Message::Close),
+            Message::OutsideClick => Ok(()),
+            Message::TraySelect(path) => {
+                self.tray.toggle(&path);
+                Ok(())
+            }
+            Message::TrayLasso(from, to) => {
+                // Exibidos do mais recente para o mais antigo (ver `tray_page`).
+                let count = self.tray.files.items.len();
+                self.tray.selected = crate::view::lasso_hits(count, self.tray.scroll, from, to)
+                    .into_iter()
+                    .map(|shown| self.tray.files.items[count - 1 - shown].clone())
+                    .collect();
+                Ok(())
+            }
+            Message::Close if self.tray.hovered => Ok(()),
+            Message::Close => self.set_open(false),
+            Message::Frame => {
+                if let Some(native) = &self.native {
+                    native.wait_for_compositor();
+                }
+                // Instante depois da espera: o quadro é calculado para a
+                // composição em que vai aparecer.
+                self.step(Instant::now());
+                self.layout()
+            }
+            Message::Layout => {
+                if let Some(native) = &self.native
+                    && let Err(err) = native.position()
+                {
+                    crate::native::show_error(&format!(
+                        "Não foi possível posicionar a ilha: {err}"
+                    ));
+                    return iced::exit();
+                }
+                self.layout()
+            }
+            Message::Claude(stats) => {
+                let notice = self.agents.set_claude(stats);
+                self.agent_changed(notice);
+                return self.agents.refresh_limits(None);
+            }
+            Message::Codex(update) => {
+                let notice = self.agents.set_codex(update);
+                self.agent_changed(notice);
+                Ok(())
+            }
+            Message::LimitsFetched(limits) => {
+                self.agents.limits_fetched(limits);
+                // Esgotado, o mascote dormindo passa a ocupar a ilha fechada.
+                if !self.open {
+                    self.anim.set_target(self.target_size(), Motion::SOFT);
+                }
+                Ok(())
+            }
+            Message::SelectAgent(provider) => {
+                self.agents.select(provider);
+                if provider == crate::agents::Provider::Claude {
+                    return self
+                        .agents
+                        .refresh_limits(Some(crate::agents_panel::LIMITS_PAGE));
+                }
+                Ok(())
+            }
+            Message::TrendHover(day, entered) => {
+                // Passando à barra vizinha, a entrada nela pode chegar antes
+                // da saída da anterior: a saída só limpa o próprio dia.
+                if entered {
+                    self.agents.trend_hover = Some(day);
+                } else if self.agents.trend_hover == Some(day) {
+                    self.agents.trend_hover = None;
+                }
+                Ok(())
+            }
+            Message::PetMascot => {
+                self.agents.pet();
+                Ok(())
+            }
+            Message::MascotTick => {
+                self.agents.tick();
+                Ok(())
+            }
+            Message::Cursor(at) => {
+                // Com a bolinha, a pílula não cresce para os lados (ver
+                // `target_size`): a bolinha não sai de baixo do cursor.
+                self.on_bubble = !self.open
+                    && self.bubble_rect().is_some_and(|(x0, side)| {
+                        // O mesmo raio da região da bolinha (`NativeWindow::layout`):
+                        // a janela só tem pílula e bolinha, então fora deste raio
+                        // o cursor está na pílula.
+                        let r = side / 2.0 + BUBBLE_MARGIN;
+                        let (dx, dy) = (at.x - (x0 + side / 2.0), at.y - BUBBLE.max(side) / 2.0);
+                        dx * dx + dy * dy <= r * r
+                    });
+                // Também decide o hover da entrada (ver `Hover`).
+                if !self.open {
+                    self.anim.set_target(self.target_size(), Motion::HOVER);
+                }
+                Ok(())
+            }
+            Message::Hover(on) => {
+                // Encolhendo para esconder, o cursor pode cruzar a ilha.
+                self.hovered = on && !self.fullscreen;
+                if !on {
+                    self.on_bubble = false;
+                }
+                if !on && self.tray.auto_opened && !self.tray.hovered {
+                    self.tray.close_pending = true;
+                }
+                if !self.open {
+                    if on && let Some(native) = &mut self.native {
+                        native.remember_focus();
+                    }
+                    // Entrando com a bolinha na tela, quem decide é o `Cursor`
+                    // (na bolinha, a pílula não cresce); senão a pílula começava
+                    // a crescer antes de saber onde o cursor está.
+                    if !on || self.bubble_kind.is_none() {
+                        let motion = if self.tucked() {
+                            TUCK_MOTION
+                        } else {
+                            Motion::HOVER
+                        };
+                        self.anim.set_target(self.target_size(), motion);
+                    }
+                }
+                Ok(())
+            }
+        };
+        if let Err(err) = result {
+            crate::native::show_error(&format!(
+                "Não foi possível configurar a janela da ilha: {err}"
+            ));
+            return iced::exit();
         }
+        task
     }
 
-    /// Ajusta animação e região de input ao modo atual.
-    fn retarget(&mut self) -> Task<Message> {
-        let mode = self.mode();
-        if mode == self.shown {
-            return Task::none();
+    /// Relê o mixer e carrega o ícone dos apps novos.
+    fn read_mixer(&mut self) {
+        let mixer = crate::audio::snapshot();
+        if let Ok(mixer) = &mixer {
+            for path in mixer.apps.iter().filter_map(|app| app.path.as_ref()) {
+                if !self.mixer_icons.contains_key(path) {
+                    let icon = crate::media::exe_icon(path);
+                    self.mixer_icons.insert(path.clone(), icon);
+                }
+            }
         }
-        // Abrir/fechar com o mouse responde com a mola rápida; trocas
-        // sozinhas (mídia começou, aviso, tela cheia) com a suave.
-        // Notificação "salta" como resposta a algo que chegou; mesma mola.
-        let snappy = |m: Mode| m.is_panel() || m == Mode::Notification;
-        let motion = if snappy(mode) || snappy(self.shown) {
-            Motion::SNAPPY
-        } else {
-            Motion::SOFT
-        };
-        // Troca de página com a ilha aberta (início ↔ calendário): sem
-        // crossfade. A aba clicada fica sob o cursor, ainda "acesa", e
-        // aparecia sobreposta à página nova enquanto a antiga sumia.
-        let page_switch = |m: Mode| m.is_panel();
-        self.leaving = if page_switch(mode) && page_switch(self.shown) {
-            None
-        } else {
-            Some(self.shown)
-        };
-        // Trocando de página com a ilha aberta, a região de mouse cobre a
-        // página antiga e a nova: o cursor não pode "sair" da ilha só porque
-        // ela encolheu.
-        let zone = if self.shown.is_panel() && mode.is_panel() {
-            bounding_box(input_zone(self.shown).into_iter().chain(input_zone(mode)))
-        } else if self.hover_grown(mode) {
-            vec![island_rect(self.target_size(mode))]
-        } else {
-            input_zone(mode)
-        };
-        // O menu de saídas pertence à página onde foi aberto.
-        if self.shown.is_panel() {
-            self.output_menu = false;
-        }
-        if self.debug_menu && matches!(mode, Mode::Mixer | Mode::AudioSettings) {
-            self.debug_menu = false;
-            self.output_menu = true;
-        }
-        self.shown = mode;
-        self.anim.set_target(self.target_size(mode), motion);
-        self.anim.set_hover(self.hover_grown(mode));
-        self.anim.restart_fade();
-        set_input_zone(self.surface, Some(zone))
+        self.mixer = Some(mixer);
     }
 
-    /// O mouse está sobre a ilha fechada (vazia, mascote, mídia ou aviso).
-    fn hover_grown(&self, mode: Mode) -> bool {
-        self.hovered && mode.is_closed()
+    fn set_open(&mut self, open: bool) -> Result<(), String> {
+        if self.open == open {
+            return Ok(());
+        }
+        // Sem o movimento do mouse (aberta ou sem bolinha), não vale mais.
+        self.on_bubble = false;
+        self.agents.trend_hover = None;
+        // Abrindo, a bolinha entra na ilha que cresce; fechando, sai dela.
+        // No meio de uma troca com a pílula, ela segue pelo canto: trocar a
+        // origem para a borda direita a fazia saltar uns 130 px.
+        let swapping = self.bubble_travel && !self.travel_edge;
+        self.reduced_motion = !crate::native::animations_enabled();
+        if !swapping {
+            self.bubble_travel = !self.reduced_motion;
+            self.travel_edge = true;
+            self.travel_open = true;
+        }
+        self.art_morph = None;
+        if let Some(native) = &mut self.native {
+            native.set_open(open)?;
+        }
+        self.open = open;
+        if !open {
+            self.tray.auto_opened = false;
+            self.tray.selected.clear();
+            self.keep_open = false;
+            crate::native::watch_outside_clicks(false);
+            self.tray.hovered = false;
+            self.tray.close_pending = false;
+        }
+        // Como no COSMIC: a escolha de um player pausado acaba ao fechar.
+        if !open && !self.player().is_some_and(|player| player.playing) {
+            self.pinned = None;
+        }
+        // A escolha manual só vale aberta: refaz já, sem esperar outro aviso do Windows.
+        self.update_media_selection(Instant::now());
+        // Abrir com um aviso de compromisso na tela leva ao dia dele.
+        let agenda_notice = open && matches!(self.notice, Some(Notice::Agenda(_)));
+        let agent_notice =
+            open && (matches!(self.notice, Some(Notice::Agent(_))) || self.agent_notice.is_some());
+        if open {
+            // Aberta, a página do timer mostra o estado; o aviso sai.
+            self.notice = None;
+            self.agent_notice = None;
+        } else {
+            self.seek_drag = None;
+            self.mixer_drag = None;
+            let player = self.player().cloned();
+            self.media_linger.update(player.as_ref(), Instant::now());
+        }
+        if open {
+            self.leaving = None;
+            // Ao abrir, some da bandeja o que foi apagado ou movido pelo Explorer.
+            self.tray.prune();
+            // Abre no que a ilha fechada mostrava.
+            self.page = if agent_notice || self.compact_agents() {
+                Page::Agents
+            } else if self.timer.is_some() {
+                Page::Timer
+            } else if self.pill_media() {
+                Page::Media
+            } else if !self.tray.files.items.is_empty()
+                && self.timer.is_none()
+                && self.compact_media().is_none()
+            {
+                Page::Tray
+            } else {
+                Page::Home
+            };
+            if agenda_notice {
+                self.page = Page::Calendar;
+                self.calendar.today(Local::now().date_naive());
+            }
+            // O volume do app na aba Música vem do mixer.
+            if self.page == Page::Media {
+                self.read_mixer();
+            }
+        }
+        self.start_art_morph();
+        // Fechou: avisos que chegaram com ela aberta aparecem agora.
+        self.show_next_notice();
+        self.anim.set_target(self.target_size(), Motion::SNAPPY);
+        Ok(())
     }
 
-    /// Tamanho para onde a ilha anima: o do modo, maior com o mouse sobre ela
-    /// fechada.
-    fn target_size(&self, mode: Mode) -> (f32, f32) {
-        let (w, h) = mode.size();
-        if self.hover_grown(mode) {
-            (w + HOVER_GROW.0, h + HOVER_GROW.1)
+    /// Tamanho para onde a ilha anima; fechada, maior com o mouse em cima.
+    fn target_size(&self) -> (f32, f32) {
+        if self.fullscreen {
+            return HIDDEN;
+        }
+        // Recolhendo, a bolinha se funde antes; só então a pílula sobe.
+        if self.tucked() && self.bubble_kind.is_none() {
+            return TUCKED;
+        }
+        if self.open {
+            return self.panel_size();
+        }
+        let (w, h) = self.closed_size();
+        // Na bolinha, só ela cresce. Com a bolinha na tela, a pílula cresce só
+        // para baixo: crescendo para os lados, empurraria a bolinha.
+        if self.hovered && !(self.on_bubble && self.bubble_kind.is_some()) {
+            let grow = if self.bubble_kind.is_some() {
+                0.0
+            } else {
+                HOVER_GROW.0
+            };
+            (w + grow, h + HOVER_GROW.1)
         } else {
             (w, h)
         }
     }
 
-    /// Tamanho em que o conteúdo é montado (ver `HOVER_GROW`).
-    fn content_size(&self, mode: Mode) -> (f32, f32) {
-        let (w, h) = mode.size();
-        // A contagem da bandeja é um número curto, sem reticências; vazia,
-        // não há o que acompanhar. Os pontinhos de privacidade ficam presos à
-        // borda direita, então também acompanham.
-        let (mic, cam) = self.privacy();
-        let follows = matches!(mode, Mode::Media | Mode::Event | Mode::Countdown)
-            || (mode.is_closed() && (mic || cam))
-            || (mode == Mode::Compact
-                && (self.badge_pose().is_some()
-                    || !self.slimes().is_empty()
-                    || !self.tray.items.is_empty()));
-        if !follows {
-            return (w, h);
-        }
-        // Pares: centralizado, o conteúdo (mascote de 22 px, capa) não cai em
-        // meio pixel, o que borrava a pixel art e piscava quadro a quadro.
-        let p = self.anim.hover();
-        let even = |v: f32| (v / 2.0).round() * 2.0;
-        (even(w + p * HOVER_GROW.0 / 2.0), even(h + p * HOVER_GROW.1))
+    /// Fechada sobre um app maximizado, sem aviso nem mouse em cima: vira a
+    /// linha fina, que não cobre as abas nem pega os cliques delas.
+    fn tucked(&self) -> bool {
+        self.blocked && !self.open && !self.hovered && !self.fullscreen && self.notice.is_none()
     }
 
-    /// Lista de players mudou.
-    fn on_players(&mut self, players: Vec<Media>) -> Task<Message> {
-        if let Some(pinned) = &self.pinned_player
-            && media::other_started(&self.players, &players, pinned)
+    /// Voltando da ponta (mouse, aviso ou o app que deixou de atrapalhar) ou da
+    /// tela cheia, a bolinha espera a pílula descer: nascendo antes, ficava
+    /// pendurada embaixo dela. Só segura o nascimento, não uma bolinha à vista.
+    fn rising(&self) -> bool {
+        self.bubble_kind.is_none() && !self.open && self.anim.size().1 < CLOSED.1 - 4.0
+    }
+
+    /// A pílula mostra os agents (só o timer passa na frente; a mídia vai
+    /// para a bolinha).
+    fn compact_agents(&self) -> bool {
+        self.timer.is_none() && self.agents.compact_active()
+    }
+
+    /// O que a pílula mostra agora; o aviso passa na frente de tudo.
+    fn pill_slot(&self) -> Option<Slot> {
+        if self.notice.is_some() {
+            Some(Slot::Notice)
+        } else if self.timer.is_some() {
+            Some(Slot::Timer)
+        } else if self.compact_agents() {
+            Some(Slot::Agents)
+        } else if self.pill_media() {
+            Some(Slot::Media)
+        } else if !self.tray.files.items.is_empty() {
+            Some(Slot::Tray)
+        } else {
+            None
+        }
+    }
+
+    /// Opacidade do conteúdo da pílula, entrando depois de uma troca.
+    fn pill_alpha(&self) -> f32 {
+        // Trocando de lugar com a bolinha, segue o movimento dela: o conteúdo
+        // aparece quando ela encosta, ou quando ela abre espaço saindo.
+        if self.bubble_travel && !self.travel_edge {
+            let s = crate::anim::smoothstep;
+            return if self.bubble_kind.map(Slot::from) == self.pill_shown {
+                1.0 - s(0.0, 0.3, self.bubble_progress())
+            } else {
+                s(0.15, 0.6, self.bubble_progress())
+            };
+        }
+        crate::anim::smoothstep(0.4, 1.0, self.pill_fade)
+    }
+
+    /// A pílula mostra a mídia: sem timer nem agents.
+    fn pill_media(&self) -> bool {
+        self.timer.is_none() && !self.agents.compact_active() && self.compact_media().is_some()
+    }
+
+    /// Dados novos de um agente: mostra o aviso (se você não está olhando a
+    /// sessão) e ajusta a largura da ilha fechada.
+    fn agent_changed(&mut self, notice: Option<crate::agents_panel::Notice>) {
+        // Aberta, a aba Agents já mostra o estado.
+        if let Some(notice) = notice
+            && !self.open
+            && !self.fullscreen
+            && !crate::native::foreground_exe()
+                .is_some_and(|exe| crate::agents_panel::watching(&notice, &exe))
         {
-            self.pinned_player = None;
+            // Com outro aviso na tela, espera a vez (fica só o mais novo).
+            self.agent_notice = Some(notice);
+            self.show_next_notice();
         }
-        self.players = players;
-        self.on_media(self.picked_player())
-    }
-
-    fn picked_player(&self) -> Option<Media> {
-        media::pick(&self.players, self.pinned_player.as_deref()).cloned()
-    }
-
-    /// Mídia parou de tocar (seek, troca de faixa, player reiniciando o
-    /// MPRIS): segura o modo mídia por `MEDIA_LINGER` antes de voltar à
-    /// ilha vazia, para ela não piscar.
-    fn on_media(&mut self, media: Option<Media>) -> Task<Message> {
-        self.latest_media = media.clone();
-        let playing = media.as_ref().is_some_and(|m| m.playing);
-        let was_playing = self.media.as_ref().is_some_and(|m| m.playing);
-
-        if playing {
-            self.linger = None;
-            return self.show_media(media);
-        }
-
-        let mut tasks = Vec::new();
-        if was_playing && self.linger.is_none() {
-            self.linger_seq += 1;
-            let seq = self.linger_seq;
-            self.linger = Some(seq);
-            tasks.push(cosmic::task::future(async move {
-                tokio::time::sleep(MEDIA_LINGER).await;
-                Message::MediaLingerExpired(seq)
-            }));
-        }
-
-        // Se o player sumiu durante a tolerância, continua mostrando a
-        // última faixa (pausada) em vez de esvaziar a ilha.
-        // Aberta, a escolha manual de outro player pausado continua valendo.
-        let shown = if self.linger.is_some() && (!self.open || media.is_none()) {
-            media::during_linger(media, self.media.as_ref())
-        } else {
-            media
-        };
-        tasks.push(self.show_media(shown));
-        Task::batch(tasks)
-    }
-
-    /// Troca a mídia exibida e carrega capa/posição se preciso.
-    fn show_media(&mut self, media: Option<Media>) -> Task<Message> {
-        let same_track = |a: &Media, b: &Media| a.bus_name == b.bus_name && a.title == b.title;
-        if !matches!((&self.media, &media), (Some(a), Some(b)) if same_track(a, b)) {
-            self.position = None;
-        }
-        self.media = media;
-
-        let wanted = self.media.as_ref().and_then(|m| m.art.clone());
-        let loaded = self.art.as_ref().map(|(p, _)| p);
-        let load_art = match wanted {
-            Some(path) if loaded != Some(&path) => cosmic::task::future(load_art(path)),
-            Some(_) => Task::none(),
-            None => {
-                self.art = None;
-                Task::none()
-            }
-        };
-        let position = if self.open {
-            self.fetch_position()
-        } else {
-            Task::none()
-        };
-        Task::batch([load_art, position])
-    }
-
-    /// Relê os controles de hardware da placa da saída atual.
-    fn fetch_alsa(&self) -> Task<Message> {
-        match self.volume.as_ref().and_then(|v| v.alsa_card) {
-            Some(card) => {
-                cosmic::task::future(async move { Message::AlsaLoaded(alsa::read(card).await) })
-            }
-            None => Task::none(),
-        }
-    }
-
-    /// O menu pode sair da ilha: a região de mouse inclui o menu aberto.
-    fn update_menu_zone(&self) -> Task<Message> {
-        let mut zone = input_zone(self.shown);
-        if self.output_menu {
-            let items = self.volume.as_ref().map_or(0, |v| match self.menu_kind {
-                MenuKind::Output => v.outputs.len() + 1,
-                MenuKind::Input => v.inputs.len(),
-            });
-            zone.push(menu_rect(self.shown, self.menu_kind, items));
-        }
-        set_input_zone(self.surface, Some(bounding_box(zone.into_iter())))
-    }
-
-    /// Fecha a ilha aberta e devolve o foco do teclado (desligar e religar a
-    /// interatividade faz o compositor tirar o foco dela; sem isso, depois
-    /// de um Esc a pessoa ficaria digitando "no vazio").
-    fn close(&mut self) -> Task<Message> {
         if !self.open {
-            return Task::none();
-        }
-        self.open = false;
-        self.output_menu = false;
-        self.drag_opened = false;
-        self.drag_over = false;
-        // Na próxima abertura, volta ao player e ao mês atual.
-        self.page = Page::Player;
-        self.month_offset = 0;
-        self.picked_day = None;
-        self.draft_bad_time = false;
-        // Escolha de um player pausado só vale enquanto está aberta: fechada,
-        // a ilha mostra o que está tocando.
-        let media = if self.media.as_ref().is_some_and(|m| !m.playing) {
-            self.pinned_player = None;
-            self.on_media(self.picked_player())
-        } else {
-            Task::none()
-        };
-        Task::batch([
-            media,
-            set_keyboard_interactivity(self.surface, KeyboardInteractivity::None),
-            set_keyboard_interactivity(self.surface, KeyboardInteractivity::OnDemand),
-        ])
-    }
-
-    fn fetch_position(&self) -> Task<Message> {
-        match &self.media {
-            Some(media) if media.length.is_some() => {
-                let bus_name = media.bus_name.clone();
-                cosmic::task::future(
-                    async move { Message::Position(media::position(bus_name).await) },
-                )
-            }
-            _ => Task::none(),
+            self.anim.set_target(self.target_size(), Motion::SOFT);
         }
     }
 
-    fn show_event(&mut self, event: Event) -> Task<Message> {
-        self.event_seq += 1;
-        let seq = self.event_seq;
-        let duration = if matches!(event, Event::Agenda { .. }) {
-            AGENDA_EVENT_DURATION
+    /// Mostra o próximo aviso da fila se a ilha está fechada e livre.
+    fn show_next_notice(&mut self) {
+        if self.open || self.notice.is_some() {
+            return;
+        }
+        if let Some(alert) = self.notices.pop_front() {
+            self.notice = Some(Notice::Agenda(alert));
+        } else if let Some(notice) = self.agent_notice.take() {
+            self.notice = Some(Notice::Agent(notice));
         } else {
-            EVENT_DURATION
-        };
-        self.event = Some((event, seq));
-        cosmic::task::future(async move {
-            tokio::time::sleep(duration).await;
-            Message::EventExpired(seq)
-        })
+            return;
+        }
+        self.anim.set_target(self.target_size(), Motion::SOFT);
     }
 
-    fn on_battery(&mut self, new: Battery) -> Task<Message> {
-        let old = self.battery.replace(new);
-        let Some(old) = old else {
-            return Task::none();
-        };
-        let event = if new.charging && !old.charging {
-            Event::Charging(new.percent)
-        } else if !new.charging && !new.full && (old.charging || old.full) {
-            Event::Unplugged(new.percent)
-        } else if new.full && !old.full {
-            Event::Full
-        } else if !new.charging && new.percent <= LOW_BATTERY && old.percent > LOW_BATTERY {
-            Event::Low(new.percent)
-        } else {
-            return Task::none();
-        };
-        self.show_event(event)
-    }
-
-    /// `alpha` vai para imagens, botões e barras, que não herdam a cor do
-    /// container.
-    fn view_content(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
-        match mode {
-            Mode::Expanded => self.view_expanded(alpha),
-            Mode::Calendar => self.view_calendar(alpha),
-            Mode::Claude => self.view_claude(alpha),
-            Mode::Tray => self.view_tray(alpha),
-            Mode::Timer => self.view_timer(alpha),
-            Mode::Countdown => self.view_countdown(alpha),
-            Mode::Mixer => self.view_mixer(alpha),
-            Mode::Hardware => self.view_hardware(alpha),
-            Mode::AudioSettings => self.view_audio_settings(alpha),
-            Mode::Event => match &self.event {
-                Some((event, _)) => self.view_event(event, alpha),
-                None => self.view_compact(alpha),
-            },
-            Mode::Media => self.view_media(alpha),
-            Mode::Compact => self.view_compact(alpha),
-            Mode::Idle => widget::Space::new().into(),
-            Mode::Notification => match self.notifications.front() {
-                Some(n) => self.view_notification(n, alpha),
-                None => self.view_compact(alpha),
-            },
-            Mode::Hidden => widget::Space::new().into(),
+    /// Mês com outro número de semanas muda a altura do calendário.
+    fn retarget_calendar(&mut self) {
+        if self.open && self.page == Page::Calendar {
+            self.anim.set_target(self.target_size(), Motion::SOFT);
         }
     }
 
-    fn view_notification<'a>(&self, n: &'a Notification, alpha: f32) -> Element<'a, Message> {
-        let icon: Element<'_, Message> = match &n.icon {
-            notifications::Icon::Image(handle) => album_art(handle, 36.0, 8.0, alpha),
-            notifications::Icon::Named(name) => faded_icon(name.as_str(), 28, alpha).into(),
-            notifications::Icon::Mascot(pose, provider, tint) => self.tinted_mascot(
-                *pose,
-                MASCOT_MULTI,
-                alpha,
-                (*provider, pets::tint(*provider, *tint)),
-                None,
-                "",
-            ),
-            notifications::Icon::None => {
-                faded_icon("preferences-system-notifications-symbolic", 24, alpha).into()
-            }
-        };
-        // O título vai até duas linhas quando não há corpo.
-        let title = text::body(&n.summary).font(cosmic::iced::Font {
-            weight: cosmic::iced::font::Weight::Medium,
-            ..cosmic::font::default()
-        });
-        let mut lines: Vec<Element<'_, Message>> = Vec::new();
-        if n.body.is_empty() {
-            lines.push(title.ellipsize(TWO_LINES).into());
-        } else {
-            let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-            lines.push(title.ellipsize(ONE_LINE).into());
-            lines.push(
-                text::caption(&n.body)
-                    .class(cosmic::theme::Text::Color(dim))
-                    .ellipsize(ONE_LINE)
-                    .into(),
-            );
-        }
+    pub fn panel_size(&self) -> (f32, f32) {
+        self.page_size(self.page)
+    }
 
-        // O pet reserva espaço à direita para os acessórios (o "!", a
-        // ferramenta): ocupa a largura toda dele, alinhado à esquerda.
-        let icon_w = match n.icon {
-            notifications::Icon::Mascot(..) => mascot::size(MASCOT_MULTI).0,
-            _ => 36.0,
-        };
-        let row = widget::row::with_children(vec![
-            container(icon)
-                .width(Length::Fixed(icon_w))
-                .align_x(Alignment::Center)
-                .into(),
-            widget::column::with_children(lines)
-                .width(Length::Fill)
-                .spacing(2)
-                .into(),
-        ])
-        .spacing(12)
-        .align_y(Alignment::Center);
-
-        // Clicar abre o app (se a notificação disser qual) e dispensa.
-        // Aqui o `mouse_area` só trata clique; o hover vem da superfície.
-        mouse_area(row)
-            .on_press(Message::NotificationClicked)
-            .interaction(mouse::Interaction::Pointer)
+    /// Camada do painel no tamanho da página, centrada no topo.
+    fn centered(
+        content: cosmic::Element<'_, Message>,
+        (w, h): (f32, f32),
+    ) -> cosmic::Element<'_, Message> {
+        container(container(content).width(w).height(h))
+            .width(Length::Fill)
+            .align_x(iced::Alignment::Center)
             .into()
     }
 
-    fn push_notification(&mut self, n: Notification) -> Task<Message> {
-        self.notifications.push_back(n);
-        // Fila longa demais: descarta as mais antigas ainda não vistas.
-        while self.notifications.len() > MAX_QUEUED_NOTIFICATIONS {
-            self.notifications.remove(1);
-        }
-        if self.notifications.len() == 1 {
-            self.arm_notification(NOTIFICATION_DURATION)
-        } else {
-            Task::none()
+    /// Tamanho da página; o calendário acompanha as semanas do mês.
+    pub fn page_size(&self, page: Page) -> (f32, f32) {
+        match page {
+            Page::Calendar => (
+                PAGE_W,
+                TABS + PAGE_TOP
+                    + crate::calendar_panel::content_height(&self.calendar)
+                    + PAGE_BOTTOM,
+            ),
+            Page::Todo => TODO,
+            Page::Agents => (
+                PAGE_W,
+                TABS + PAGE_TOP + crate::agents_panel::HEIGHT + PAGE_BOTTOM,
+            ),
+            Page::Mixer => (
+                PAGE_W,
+                TABS + PAGE_TOP + crate::view::MIXER_HEIGHT + PAGE_BOTTOM,
+            ),
+            _ => OPEN,
         }
     }
 
-    /// Aviso quando o Claude termina o turno ou pede aprovação com você em
-    /// outra janela (no terminal você já está vendo).
-    /// Vem com a chave do pet: a cor dele só é conhecida depois de
-    /// `rebuild_agents` (sessão nova), então `pet_tinted` a põe depois.
-    fn agent_notice(&self, stats: &AgentStats) -> Option<(Notification, String)> {
-        let before = self.stats_for(stats.provider)?;
-        // Por sessão: uma terminar enquanto outra trabalha também avisa.
-        let was = |id: &str| before.sessions.iter().find(|s| s.id == id);
-        let (summary, pose, session) = stats.sessions.iter().find_map(|s| {
-            let prev = was(&s.id);
-            if s.waiting && !prev.is_some_and(|p| p.waiting) {
-                Some((
-                    format!("{} precisa de você", stats.provider.label()),
-                    Pose::Waiting,
-                    s,
-                ))
-            } else if s.celebrating && !s.waiting && !prev.is_some_and(|p| p.celebrating) {
-                Some((
-                    format!("{} terminou", stats.provider.label()),
-                    Pose::Celebrating,
-                    s,
-                ))
-            } else {
-                None
-            }
-        })?;
-        if self.focused.as_deref().is_some_and(|id| {
-            if session.desktop {
-                fullscreen::is_agent_desktop(stats.provider, id)
-            } else {
-                fullscreen::is_terminal(id)
-            }
-        }) || notifications::do_not_disturb()
+    /// Fechada, sem o hover.
+    fn closed_size(&self) -> (f32, f32) {
+        if self.timer.is_some()
+            || self.notice.is_some()
+            || self.compact_media().is_some()
+            || !self.tray.files.items.is_empty()
+            || self.agents.compact_active()
         {
+            (320.0, 32.0)
+        } else {
+            CLOSED
+        }
+    }
+
+    pub fn player(&self) -> Option<&Player> {
+        self.media_selection.player()
+    }
+
+    fn update_media_selection(&mut self, now: Instant) {
+        if let Some(update) = &self.media {
+            self.media_selection.update(
+                &update.players,
+                if self.open {
+                    self.pinned.as_deref()
+                } else {
+                    None
+                },
+                update.current.as_deref(),
+                now,
+            );
+        }
+    }
+
+    /// Posição pedida no último seek enquanto o player não confirma.
+    pub fn seek_position(&self, player: &Player) -> Option<Duration> {
+        let (id, track, target, at) = self.seek_sent.as_ref()?;
+        let elapsed = at.elapsed();
+        if *id != player.id || *track != player.track || elapsed >= SEEK_CONFIRM {
             return None;
         }
-        let key = pets::key(session).to_owned();
+        let position = if player.playing {
+            *target + elapsed
+        } else {
+            *target
+        };
+        Some(
+            player
+                .length
+                .map_or(position, |length| position.min(length)),
+        )
+    }
+
+    pub fn compact_media(&self) -> Option<&Player> {
+        self.media_linger.player()
+    }
+
+    fn running(&self) -> bool {
+        self.anim.running()
+            || self.reveal != if self.open { 1.0 } else { 0.0 }
+            || !self.bubble.settled()
+            || self.bubble.value != self.bubble_target() * BUBBLE_SPAN
+            || self.pill_slot() != self.pill_shown
+            || self.pill_fade < 1.0
+            || self.bubble_hover != if self.on_bubble { 1.0 } else { 0.0 }
+    }
+
+    /// Para onde a bolinha anima. Trocando de conteúdo, ela some antes e volta
+    /// com o novo (a troca no mesmo quadro era um salto).
+    fn bubble_target(&self) -> f32 {
+        let wanted = self.bubble_wanted();
+        if wanted.is_some() && (self.bubble_kind.is_none() || self.bubble_kind == wanted) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    /// O que vai na bolinha: a segunda atividade, quando há duas.
+    fn bubble_wanted(&self) -> Option<Bubble> {
+        if self.open || self.fullscreen || self.tucked() || self.rising() {
+            return None;
+        }
+        // Com um aviso na pílula, a bolinha fica como está: quando ele passa,
+        // ela desliza para a pílula se o conteúdo dela for o próximo (ex.: o
+        // agent terminou e a música volta). Sumindo junto, ela não voltava.
+        if self.notice.is_some() {
+            return self.bubble_kind.filter(|kind| match kind {
+                Bubble::Media => self.compact_media().is_some(),
+                Bubble::Agents => self.agents.compact_active(),
+            });
+        }
+        bubble_for(
+            self.timer.is_some(),
+            self.agents.compact_active(),
+            self.compact_media().is_some(),
+        )
+    }
+
+    /// Abrindo na Música com a capa na bolinha ou na pílula, ela voa até a capa
+    /// grande da página em vez de sumir num lugar e surgir no outro. Ícones de
+    /// app (moldura própria na página) e "reduzir animações" ficam de fora.
+    fn start_art_morph(&mut self) {
+        self.art_morph = None;
+        if !self.open || self.page != Page::Media || self.reduced_motion {
+            return;
+        }
+        let Some(player) = self.player() else {
+            return;
+        };
+        // Com outro player escolhido na página, a capa que voaria não é a da
+        // ilha fechada (`compact_media`).
+        let same = self
+            .compact_media()
+            .is_some_and(|shown| shown.id == player.id && shown.track == player.track);
+        if !same || player.art.as_ref().is_none_or(|art| art.is_app_icon) {
+            return;
+        }
+        self.art_morph = if self.bubble_kind == Some(Bubble::Media) {
+            // Capa de 16 px no centro da bolinha (`view::bubble_media`).
+            self.bubble_rect()
+                .map(|(x0, side)| (x0 + side / 2.0, BUBBLE.max(side) / 2.0, 16.0))
+        } else if self.pill_shown == Some(Slot::Media) && self.anim.size().1 >= CLOSED.1 - 4.0 {
+            // O que a pílula mostrava (não um aviso por cima da música).
+            // Capa de 20 px na pílula: faixa de 320 px centrada, recuo de 16.
+            Some((
+                SURFACE.width / 2.0 - 160.0 + 16.0 + 10.0,
+                CLOSED.1 / 2.0,
+                20.0,
+            ))
+        } else {
+            None
+        };
+    }
+
+    /// A capa voando ocupa o lugar da capa grande da Música (que fica oculta).
+    pub fn art_morphing(&self) -> bool {
+        self.art_morph.is_some()
+    }
+
+    /// Onde a capa voando está agora (canto e lado, em pixels inteiros), pelo
+    /// quanto a ilha já abriu. Para no lugar: seguindo a passada da mola, ela
+    /// crescia além da capa e voltava, tremendo com a página já parada.
+    fn art_morph_rect(&self) -> Option<(f32, f32, f32)> {
+        let (fx, fy, fs) = self.art_morph?;
+        let (_, height) = self.anim.size();
+        let m = ((height - CLOSED.1) / (OPEN.1 - CLOSED.1)).clamp(0.0, 1.0);
+        // Capa da Música: dentro do cartão (PAD), 16 de recuo na página
+        // centrada, abaixo das abas.
+        let ts = crate::view::MEDIA_ART;
+        let inset = f32::from(crate::ds::PAD);
+        let (tx, ty) = (
+            (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset + ts / 2.0,
+            TABS + PAGE_TOP + inset + ts / 2.0,
+        );
+        // Pelo canto, não pelo centro: arredondar centro e lado separados fazia
+        // a borda voltar 1 px em alguns quadros.
+        let lerp = |from: f32, to: f32| from + (to - from) * m;
         Some((
-            Notification {
-                summary: summary.to_owned(),
-                body: session.project.clone(),
-                session_title: session.title.clone(),
-                session_desktop: session.desktop.then_some(session.provider),
-                icon: notifications::Icon::Mascot(pose, stats.provider, 0),
-                desktop_entry: None,
-            },
-            key,
+            lerp(fx - fs / 2.0, tx - ts / 2.0).round(),
+            lerp(fy - fs / 2.0, ty - ts / 2.0).round(),
+            lerp(fs, ts).round(),
         ))
     }
 
-    /// Notificação de agente com a cor do pet da sessão.
-    fn pet_tinted(&self, (mut n, key): (Notification, String)) -> Notification {
-        if let notifications::Icon::Mascot(_, provider, tint) = &mut n.icon {
-            let visible = self.slimes().into_iter().find(|s| s.key == key);
-            *tint = visible
-                .and_then(|slime| {
-                    (0..pets::MAX_SLIMES).find(|i| pets::tint(*provider, *i) == slime.tint)
-                })
-                .or_else(|| self.pets.tint(&key))
-                .unwrap_or_default();
-        }
-        n
+    /// Quanto a bolinha já andou de dentro da ilha até o lugar dela (0..~1,
+    /// passando um pouco na mola).
+    fn bubble_progress(&self) -> f32 {
+        self.bubble.value / BUBBLE_SPAN
     }
 
-    /// Agenda o fim da notificação da frente da fila.
-    fn arm_notification(&mut self, duration: Duration) -> Task<Message> {
-        self.notification_seq += 1;
-        let seq = self.notification_seq;
-        cosmic::task::future(async move {
-            tokio::time::sleep(duration).await;
-            Message::NotificationExpired(seq)
-        })
-    }
-
-    fn view_compact(&self, alpha: f32) -> Element<'_, Message> {
-        // Com o mascote na tela vira uma atividade ao vivo: ele à esquerda,
-        // há quanto tempo trabalha à direita, nada no meio.
-        let slimes = self.slimes();
-        let poses: Vec<Pose> = if slimes.is_empty() {
-            self.badge_pose().into_iter().collect()
+    /// Posição (`x0`) e lado da bolinha agora, colada à direita da ilha.
+    fn bubble_rect(&self) -> Option<(f32, f32)> {
+        let kind = self.bubble_kind?;
+        let p = self.bubble_progress();
+        let grow = BUBBLE_GROW * crate::anim::smoothstep(0.0, 1.0, self.bubble_hover);
+        // Fica inteira quase todo o caminho e só some já dentro da ilha.
+        let scale = if self.bubble_travel {
+            crate::anim::smoothstep(0.0, 0.35, p)
         } else {
-            slimes.iter().map(|s| s.pose).collect()
+            // Parada ou sem viagem ("reduzir animações"): cresce no lugar.
+            crate::anim::smoothstep(0.0, 1.0, p)
         };
-        if !poses.is_empty() {
-            let color = if poses.contains(&Pose::Waiting) {
-                WAITING_AMBER
-            } else {
-                mascot::body_color(self.mascot_provider())
+        let side = ((BUBBLE + grow) * scale).round();
+        if side < 1.0 {
+            return None;
+        }
+        let (width, _) = self.anim.size();
+        // Abrindo/fechando, a borda passa um pouco do tamanho final e volta;
+        // seguindo-a, a bolinha tremia 1 px para lá e para cá.
+        let rest = if self.travel_open {
+            self.closed_size().0
+        } else {
+            width
+        };
+        let home = SURFACE.width / 2.0 + rest / 2.0 + BUBBLE_GAP + BUBBLE / 2.0;
+        // Sai de onde o conteúdo fica na pílula (`padding` 16 + metade do
+        // ícone) ou, pela borda, do mesmo recuo a partir da borda direita.
+        let inset = 16.0
+            + match kind {
+                Bubble::Media => 10.0,
+                Bubble::Agents => 20.0,
             };
-            let mut items: Vec<Element<'_, Message>> = if slimes.is_empty() {
-                vec![self.mascot(poses[0], MASCOT_SMALL, alpha)]
-            } else {
-                slimes
-                    .iter()
-                    .map(|s| {
-                        self.tinted_mascot(
-                            s.pose,
-                            MASCOT_SMALL,
-                            alpha,
-                            (s.provider, s.tint),
-                            s.ended,
-                            &s.key,
-                        )
-                    })
-                    .collect()
-            };
-            items.push(widget::Space::new().width(Length::Fill).into());
-            // Dois ou mais trabalhando: bolinhas em onda nas cores dos
-            // agentes, em vez de um tempo e uns tokens que não diriam de quem
-            // são (o detalhe fica embaixo de cada pet, na página Agents).
-            // Todas as sessões (não só os 3 pets que cabem); no debug, os
-            // pets fingidos.
-            let poses: Vec<(Provider, Pose)> = if self.debug_sessions.is_empty() {
-                self.mascot_stats()
-                    .into_iter()
-                    .flat_map(|s| &s.sessions)
-                    .map(|s| (s.provider, pets::session_pose(s)))
-                    .collect()
-            } else {
-                slimes.iter().map(|s| (s.provider, s.pose)).collect()
-            };
-            let working: Vec<(Provider, bool)> = poses
-                .into_iter()
-                .filter(|(_, pose)| pets::is_working(*pose))
-                .map(|(provider, pose)| (provider, pose == Pose::Waiting))
-                .collect();
-            if let Some(colors) = pets::dot_colors(&working, WAITING_AMBER) {
-                let (w, h) = mascot::dots_size();
-                items.push(
-                    canvas(mascot::Dots {
-                        colors,
-                        t: self.mascot_t,
-                        alpha,
-                    })
-                    .width(Length::Fixed(w))
-                    .height(Length::Fixed(h))
-                    .into(),
-                );
-            } else if let Some(since) = self.turn_since() {
-                let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
-                let label = match self.turn_output() {
-                    0 => elapsed,
-                    output => format!("{elapsed} · ↓ {}", fmt_tokens(output)),
-                };
-                items.push(
-                    text::caption(label)
-                        .size(12)
-                        .font(cosmic::font::mono())
-                        .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
-                        .into(),
-                );
+        // Abrindo/fechando, sai da borda da pílula fechada (fixa), não da borda
+        // animada: seguindo-a, ia e vinha em zigue-zague.
+        let spot = if self.travel_edge {
+            SURFACE.width / 2.0 + rest / 2.0 - inset
+        } else {
+            SURFACE.width / 2.0 - width / 2.0 + inset
+        };
+        let center = if self.bubble_travel {
+            spot + (home - spot) * p
+        } else {
+            home
+        };
+        Some(((center - side / 2.0).round(), side))
+    }
+
+    /// Ponte líquida da bolinha viajando até a borda direita da ilha.
+    fn bubble_neck(&self) -> Option<iced::widget::canvas::Path> {
+        if !self.bubble_travel {
+            return None;
+        }
+        let (x0, side) = self.bubble_rect()?;
+        let shape = self.shape();
+        let edge = ((SURFACE.width - shape.width) / 2.0).round() + shape.width;
+        crate::native::bubble_neck(edge, x0, side, BUBBLE_GAP)
+    }
+
+    fn step(&mut self, now: Instant) {
+        let dt = crate::anim::frame_dt(self.last_frame, &mut self.frame_period, now);
+        self.anim.step(now);
+        // A ilha assentou: a capa da página assume.
+        if self.open && !self.anim.running() {
+            self.art_morph = None;
+        }
+        self.reveal = if self.open {
+            (self.reveal + dt / REVEAL_IN_SECS).min(1.0)
+        } else {
+            (self.reveal - dt / REVEAL_OUT_SECS).max(0.0)
+        };
+        let slot = self.pill_slot();
+        if slot != self.pill_shown {
+            // Fechada, o conteúdo que troca de lugar com a pílula viaja em vez
+            // de sumir num lugar e surgir no outro.
+            // Nunca desliga uma viagem em curso: a bolinha saltaria.
+            let wanted = self.bubble_wanted().map(Slot::from);
+            let swap = !self.open
+                && ((slot.is_some() && self.bubble_kind.map(Slot::from) == slot)
+                    || (self.bubble_kind.is_none()
+                        && wanted.is_some()
+                        && wanted == self.pill_shown));
+            if swap && !self.bubble_travel {
+                // Fechada, a opção pode ter mudado desde a última abertura.
+                self.reduced_motion = !crate::native::animations_enabled();
+                self.bubble_travel = !self.reduced_motion;
+                self.travel_edge = false;
+                self.travel_open = false;
             }
-            return widget::row::with_children(items)
-                .spacing(4)
-                .width(Length::Fill)
-                .align_y(Alignment::Center)
-                .into();
+            self.pill_shown = slot;
+            self.pill_fade = if slot.is_some() { 0.0 } else { 1.0 };
         }
-        // Arquivos na bandeja: ícone dela à esquerda, quantos à direita.
-        if !self.tray.items.is_empty() {
-            return widget::row::with_children(vec![
-                faded_icon(tray::ICON, 14, alpha).into(),
-                widget::Space::new().width(Length::Fill).into(),
-                text::caption(self.tray.items.len().to_string()).into(),
-                faded_icon("text-x-generic-symbolic", 12, alpha).into(),
-            ])
-            .spacing(4)
-            .width(Length::Fill)
-            .align_y(Alignment::Center)
-            .into();
+        self.pill_fade = (self.pill_fade + dt / PILL_SWAP_SECS).min(1.0);
+        // Surgindo ou sumindo sem trocar de lugar, a bolinha nasce da borda
+        // direita da pílula (ou volta para ela), como uma gota se dividindo.
+        let target = self.bubble_target() * BUBBLE_SPAN;
+        let resting = self.bubble.settled();
+        if !self.bubble_travel && resting && self.bubble.value != target {
+            // Fechada, a opção pode ter mudado desde a última abertura.
+            self.reduced_motion = !crate::native::animations_enabled();
+            self.bubble_travel = !self.reduced_motion;
+            self.travel_edge = true;
         }
-        widget::Space::new().into()
-    }
-
-    fn stats_for(&self, provider: Provider) -> Option<&AgentStats> {
-        match provider {
-            Provider::Claude => self.claude_only.as_ref(),
-            Provider::Codex => self.codex.as_ref(),
-        }
-    }
-
-    fn limits_for(&self, provider: Provider) -> Option<&Limits> {
-        match provider {
-            Provider::Claude => self.limits.as_ref(),
-            Provider::Codex => self.codex_limits.as_ref(),
-        }
-    }
-
-    fn mascot_stats(&self) -> Option<&AgentStats> {
-        if self.shown == Mode::Claude {
-            self.stats_for(self.selected_agent)
+        // Sem "reduzir animações", a mola passa um pouco; com ele, assenta direto.
+        let motion = if self.reduced_motion {
+            Motion::SOFT
         } else {
-            self.agents.as_ref()
-        }
-    }
-
-    fn mascot_provider(&self) -> Provider {
-        self.debug_provider
-            .unwrap_or_else(|| self.mascot_stats().map(|s| s.provider).unwrap_or_default())
-    }
-
-    fn rebuild_agents(&mut self) {
-        // Sem escolha sua, o Claude volta a ser o padrão assim que os dados
-        // dele chegam (o Codex pode chegar antes, na partida).
-        if !self.agent_chosen && self.claude_only.is_some() {
-            self.selected_agent = Provider::Claude;
-        } else if self.stats_for(self.selected_agent).is_none() {
-            self.selected_agent = if self.claude_only.is_some() {
-                Provider::Claude
-            } else {
-                Provider::Codex
-            };
-        }
-        self.agents = agents::combine(self.claude_only.as_ref(), self.codex.as_ref());
-        self.assign_tints();
-    }
-
-    fn assign_tints(&mut self) {
-        let groups = [&self.claude_only, &self.codex].map(|stats| {
-            stats
-                .iter()
-                .flat_map(|s| &s.sessions)
-                .map(pets::key)
-                .collect()
-        });
-        self.pets.update(groups, Instant::now());
-    }
-
-    /// Início do turno em andamento; com várias sessões, o mais antigo.
-    fn turn_since(&self) -> Option<SystemTime> {
-        self.agents
-            .iter()
-            .flat_map(|s| &s.sessions)
-            .filter(|s| s.active || s.waiting || s.compacting)
-            .filter_map(|s| s.since)
-            .min()
-    }
-
-    /// Tokens de saída dos turnos em andamento.
-    fn turn_output(&self) -> u64 {
-        self.agents
-            .iter()
-            .flat_map(|s| &s.sessions)
-            .filter(|s| s.active || s.waiting || s.compacting)
-            .map(|s| s.turn_output)
-            .sum()
-    }
-
-    /// Pose do mascote; `None` sem logs do Claude Code.
-    fn mascot_pose(&self) -> Option<Pose> {
-        if let Some(start) = self.debug_tour {
-            return Some(tour_at(start.elapsed()).0);
-        }
-        let stats = self.mascot_stats()?;
-        if self.debug_pose.is_some() {
-            return self.debug_pose;
-        }
-        if self.petted.is_some_and(|at| at.elapsed() < PETTED) {
-            return Some(Pose::Petted);
-        }
-        // Sessão encerrada: a despedida passa na frente; parado, há quanto
-        // tempo (só muda a cada minuto, com `now`).
-        let exhausted = self
-            .limits_for(stats.provider)
-            .is_some_and(Limits::exhausted);
-        Some(pets::stats_pose(stats, exhausted, self.now))
-    }
-
-    /// Com duas ou mais sessões em andamento, um slime para cada (pose,
-    /// projeto, cor); senão, vazio e vale o mascote único.
-    fn slimes(&self) -> Vec<Slime> {
-        if self.debug_tour.is_some() {
-            return Vec::new();
-        }
-        let mut list: Vec<Slime> = if self.debug_sessions.is_empty() {
-            self.mascot_stats()
-                .into_iter()
-                .flat_map(|s| &s.sessions)
-                .enumerate()
-                .map(|(i, session)| Slime {
-                    key: pets::key(session).to_owned(),
-                    pose: pets::session_pose(session),
-                    since: session.since,
-                    output: session.turn_output,
-                    provider: session.provider,
-                    project: format!("{} · {}", session.provider.label(), session.project),
-                    title: session.title.clone(),
-                    ended: session.ended,
-                    desktop: session.desktop.then_some(session.provider),
-                    tint: pets::tint(
-                        session.provider,
-                        self.pets.tint(pets::key(session)).unwrap_or(i),
-                    ),
-                })
-                .collect()
-        } else {
-            self.debug_sessions
-                .iter()
-                .enumerate()
-                .map(|(i, pose)| Slime {
-                    key: format!("debug-{i}"),
-                    pose: *pose,
-                    since: pets::is_working(*pose)
-                        .then(|| SystemTime::now() - Duration::from_secs(60 * (i as u64 + 1))),
-                    output: 0,
-                    provider: self.selected_agent,
-                    project: format!("sessão {}", i + 1),
-                    title: None,
-                    ended: None,
-                    desktop: None,
-                    tint: pets::tint(self.selected_agent, i),
-                })
-                .collect()
+            BUBBLE_MOTION
         };
-        if list.len() < 2 {
-            return Vec::new();
-        }
-        // Cada pet no lugar em que chegou (não pula quando outro passa a
-        // esperar); quem espera aprovação nunca fica de fora.
-        list.sort_by_key(|s| self.pets.order(&s.key));
-        let mut shown = pets::visible(list, pets::MAX_SLIMES, |s| s.pose == Pose::Waiting);
-        let colors = pets::visible_colors(
-            &shown
-                .iter()
-                .map(|s| (s.provider, s.tint))
-                .collect::<Vec<_>>(),
-        );
-        for (slime, color) in shown.iter_mut().zip(colors) {
-            slime.tint = color;
-        }
-        shown
-    }
-
-    /// Na ilha fechada o mascote só aparece quando não está parado.
-    fn badge_pose(&self) -> Option<Pose> {
-        self.mascot_pose()
-            .filter(|p| !matches!(p, Pose::Idle | Pose::Bored | Pose::Napping))
-    }
-
-    fn mascot(&self, pose: Pose, scale: f32, alpha: f32) -> Element<'static, Message> {
-        let ended = self.mascot_stats().and_then(|s| s.leaving);
-        self.tinted_mascot(
-            pose,
-            scale,
-            alpha,
-            (
-                self.mascot_provider(),
-                mascot::body_color(self.mascot_provider()),
-            ),
-            ended,
-            "",
-        )
-    }
-
-    /// `ended`: quando a sessão encerrou, para a despedida contar dali.
-    fn tinted_mascot(
-        &self,
-        pose: Pose,
-        scale: f32,
-        alpha: f32,
-        appearance: (Provider, Color),
-        ended: Option<SystemTime>,
-        key: &str,
-    ) -> Element<'static, Message> {
-        let (provider, body) = appearance;
-        let (w, h) = mascot::size(scale);
-        canvas(Mascot {
-            provider,
-            pose,
-            // O carinho conta do clique: o coração sempre sobe do começo.
-            t: match (self.petted, ended) {
-                // No tour, cada pose conta do começo dela.
-                _ if self.debug_tour.is_some() => {
-                    tour_at(self.debug_tour.unwrap().elapsed()).1.as_secs_f32()
-                }
-                (Some(at), _) if pose == Pose::Petted => at.elapsed().as_secs_f32(),
-                (_, Some(at)) if matches!(pose, Pose::Leaving | Pose::Cleared) => {
-                    at.elapsed().unwrap_or_default().as_secs_f32()
-                }
-                _ if pose == Pose::Startled => self
-                    .pose_changes
-                    .get(key)
-                    .filter(|(p, _)| *p == pose)
-                    .map_or(0.0, |(_, at)| at.elapsed().as_secs_f32()),
-                _ => self.mascot_t,
-            },
-            body,
-            alpha,
-            tired: self.debug_tired || self.limits_for(provider).is_some_and(Limits::nearly_out),
-            night: self.debug_night || pets::is_night(self.now),
-        })
-        .width(Length::Fixed(w))
-        .height(Length::Fixed(h))
-        .into()
-    }
-
-    /// Consulta os limites do plano se a última consulta for mais velha que
-    /// `max_age` (ou, sem ela, que o intervalo da situação atual). Parado há
-    /// muito tempo e com limite sobrando, não consulta.
-    fn refresh_limits(&mut self, max_age: Option<Duration>) -> Task<Message> {
-        let Some(stats) = &self.claude_only else {
-            return Task::none();
-        };
-        if self.limits_fetching {
-            return Task::none();
-        }
-        let recent = stats.active
-            || stats
-                .last_activity
-                .is_some_and(|t| Local::now() - t < LIMITS_TAIL);
-        let expired = self.limits.as_ref().is_some_and(|limits| {
-            [&limits.session, &limits.week]
-                .into_iter()
-                .flatten()
-                .any(|window| !window.is_current(Local::now()))
-        });
-        let max_age = max_age.or(if expired {
-            Some(LIMITS_PAGE)
-        } else if recent {
-            Some(LIMITS_WORKING)
-        } else if self.limits.as_ref().is_some_and(Limits::exhausted) {
-            Some(LIMITS_EXHAUSTED)
-        } else {
-            None
-        });
-        let due = match (self.limits_at, max_age) {
-            (None, _) => true,
-            (Some(at), Some(max)) => at.elapsed() >= max,
-            (Some(_), None) => false,
-        };
-        if !due {
-            return Task::none();
-        }
-        self.limits_fetching = true;
-        self.limits_at = Some(Instant::now());
-        cosmic::task::future(async { Message::LimitsFetched(claude::fetch_limits().await) })
-    }
-
-    fn view_claude(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(stats) = self.stats_for(self.selected_agent) else {
-            return self.view_calendar(alpha);
-        };
-        let limits = self.limits_for(self.selected_agent);
-        let today = self.now.date_naive();
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let orange = Color {
-            a: alpha,
-            ..mascot::body_color(self.selected_agent)
-        };
-        let caption = |t: String| text::caption(t).class(cosmic::theme::Text::Color(dim));
-
-        // Plano: sessão e semana, com o tracinho do ritmo.
-        let exhausted = limits.filter(|l| l.exhausted());
-        let badge = exhausted.map(|_| pill("esgotado", Color::from_rgb(0.95, 0.38, 0.33), alpha));
-        let mut plan: Vec<Element<'_, Message>> = badge.into_iter().collect();
-        match limits {
-            Some(limits) => {
-                plan.push(self.limit_meter(
-                    if self.selected_agent == Provider::Codex {
-                        "Principal"
-                    } else {
-                        "Sessão"
-                    },
-                    limits.session.as_ref(),
-                    alpha,
-                ));
-                plan.push(self.limit_meter(
-                    if self.selected_agent == Provider::Codex {
-                        "Adicional"
-                    } else {
-                        "Semana"
-                    },
-                    limits.week.as_ref(),
-                    alpha,
-                ));
-            }
-            None => {
-                let note = if self.selected_agent == Provider::Claude
-                    && (self.limits_fetching || self.limits_at.is_none())
-                {
-                    "consultando os limites…"
-                } else {
-                    "limites indisponíveis"
-                };
-                plan.push(caption(note.to_owned()).into());
+        self.bubble.set_target(target, motion);
+        self.bubble.step(dt);
+        if target > 0.0 {
+            self.bubble_kind = self.bubble_wanted();
+        } else if self.bubble.settled() {
+            self.bubble_kind = None;
+            // Fundiu-se: agora a pílula recolhida sobe até a ponta.
+            if self.tucked() {
+                self.anim.set_target(TUCKED, TUCK_MOTION);
             }
         }
-        let plan = widget::column::with_children(plan)
-            .spacing(if exhausted.is_some() { 4 } else { 14 })
-            .width(Length::Fill);
-
-        // Agora: o mascote e o que ele está fazendo.
-        let ago = if stats.active || stats.waiting {
-            "agora".to_owned()
+        if self.bubble.settled() {
+            self.bubble_travel = false;
+            self.travel_open = false;
+        }
+        self.bubble_hover = if self.on_bubble {
+            (self.bubble_hover + dt / BUBBLE_HOVER_SECS).min(1.0)
         } else {
-            stats
-                .last_activity
-                .map(|t| claude::fmt_ago(self.now - t))
-                .unwrap_or_else(|| "sem atividade".to_owned())
+            (self.bubble_hover - dt / BUBBLE_HOVER_SECS).max(0.0)
         };
-        let pose = self.mascot_pose().unwrap_or(Pose::Idle);
-        let status = if let Some(label) = pets::pose_label(pose) {
-            let color = if pose == Pose::Waiting {
-                Color {
-                    a: alpha,
-                    ..WAITING_AMBER
-                }
-            } else {
-                orange
-            };
-            text::body(label)
-                .class(cosmic::theme::Text::Color(color))
-                .ellipsize(ONE_LINE)
-                .into()
-        } else if let Some(limits) = exhausted {
-            // Dormindo até a janela esgotada zerar.
-            let until = [&limits.session, &limits.week]
-                .into_iter()
-                .flatten()
-                .find(|w| w.percent >= 100)
-                .and_then(|w| w.resets)
-                .map_or_else(
-                    || "dormindo".to_owned(),
-                    |r| format!("dormindo até {}", claude::fmt_when(r, self.now)),
-                );
-            text::body(until).ellipsize(ONE_LINE).into()
-        } else {
-            text::body(match pose {
-                Pose::Bored => "de bobeira",
-                Pose::Napping => "cochilando",
-                _ => "parado",
-            })
-            .into()
-        };
-        let project = stats.session.as_ref().map_or_else(
-            || ago.clone(),
-            |session| format!("{} · {ago}", session.project),
-        );
-        let slimes = self.slimes();
-        let now: Element<'_, Message> = if slimes.is_empty() {
-            let mut column = Vec::new();
-            if let Some(pose) = self.mascot_pose() {
-                // Clique: carinho (pulinho com coração).
-                column.push(
-                    mouse_area(
-                        container(self.mascot(pose, MASCOT_BIG, alpha)).padding(Padding {
-                            left: mascot::center_inset(MASCOT_BIG),
-                            ..Padding::ZERO
-                        }),
-                    )
-                    .on_press(Message::PetMascot)
-                    .interaction(mouse::Interaction::Pointer)
-                    .into(),
-                );
-            }
-            column.push(status);
-            column.push(caption(project).ellipsize(ONE_LINE).into());
-            widget::column::with_children(column)
-                .spacing(4)
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .into()
-        } else {
-            // Várias sessões: um slime por sessão, com o projeto embaixo
-            // (âmbar se ela espera você). Clicar foca o terminal dela.
-            widget::row::with_children(
-                slimes
-                    .into_iter()
-                    .map(|slime| {
-                        let label = caption(slime.project).ellipsize(ONE_LINE);
-                        let label = if slime.pose == Pose::Waiting {
-                            label.class(cosmic::theme::Text::Color(Color {
-                                a: alpha,
-                                ..WAITING_AMBER
-                            }))
-                        } else {
-                            label
-                        };
-                        let mut column = vec![
-                            self.tinted_mascot(
-                                slime.pose,
-                                MASCOT_MULTI,
-                                alpha,
-                                (slime.provider, slime.tint),
-                                slime.ended,
-                                &slime.key,
-                            ),
-                            label.into(),
-                        ];
-                        // O tempo e os tokens desta sessão (na ilha fechada,
-                        // com várias, ficam só as bolinhas).
-                        if let Some(since) = slime.since {
-                            let elapsed = claude::fmt_elapsed(since.elapsed().unwrap_or_default());
-                            let turn = match slime.output {
-                                0 => elapsed,
-                                output => format!("{elapsed} · ↓ {}", fmt_tokens(output)),
-                            };
-                            column.push(
-                                caption(turn)
-                                    .font(cosmic::font::mono())
-                                    .ellipsize(ONE_LINE)
-                                    .into(),
-                            );
-                        }
-                        let column = widget::column::with_children(column)
-                            .spacing(4)
-                            .width(Length::Fill)
-                            .align_x(Alignment::Center);
-                        mouse_area(column)
-                            .on_press(Message::FocusSession(slime.title, slime.desktop))
-                            .interaction(mouse::Interaction::Pointer)
-                            .into()
-                    })
-                    .collect::<Vec<Element<'_, Message>>>(),
-            )
-            .spacing(4)
-            .width(Length::Fill)
-            .into()
-        };
-
-        // Tendência: barras dos últimos 7 dias, hoje em laranja.
-        let days: Vec<NaiveDate> = (0..7u64)
-            .rev()
-            .map(|back| today - chrono::Days::new(back))
-            .collect();
-        let max = days
-            .iter()
-            .map(|d| stats.day(*d).total())
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        let bars = widget::row::with_children(
-            days.iter()
-                .map(|d| {
-                    let fraction = stats.day(*d).total() as f32 / max as f32;
-                    let color = if *d == today {
-                        orange
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.22 * alpha)
-                    };
-                    trend_bar(fraction, color, weekday_letter(*d), dim)
-                })
-                .collect::<Vec<Element<'_, Message>>>(),
-        );
-        let usage = widget::column::with_children(vec![
-            widget::row::with_children(vec![
-                text::title3(fmt_tokens(stats.day(today).total())).into(),
-                caption("hoje".to_owned()).into(),
-            ])
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .into(),
-            bars.into(),
-        ])
-        .spacing(10)
-        .width(Length::Fill);
-
-        let details = widget::row::with_children(vec![
-            container(now).width(Length::Fixed(AGENTS_NOW)).into(),
-            divider(HOME_DIVIDER, alpha),
-            plan.into(),
-            divider(HOME_DIVIDER, alpha),
-            container(usage).width(Length::Fixed(AGENTS_USAGE)).into(),
-        ])
-        .spacing(14)
-        .align_y(Alignment::Center);
-        let selector = widget::row::with_children(
-            [Provider::Claude, Provider::Codex]
-                .into_iter()
-                .map(|provider| {
-                    let selected = provider == self.selected_agent;
-                    button::custom(text::caption(provider.label()).class(
-                        cosmic::theme::Text::Color(Color {
-                            a: if selected { alpha } else { 0.55 * alpha },
-                            ..mascot::body_color(provider)
-                        }),
-                    ))
-                    .padding([2, 8])
-                    .on_press_maybe(
-                        self.stats_for(provider)
-                            .is_some()
-                            .then_some(Message::SelectAgent(provider)),
-                    )
-                    .class(cosmic::theme::Button::Custom {
-                        active: Box::new(move |_, _| icon_button_style(alpha, selected)),
-                        disabled: Box::new(move |_| icon_button_style(0.35 * alpha, false)),
-                        hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-                        pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-                    })
-                    .into()
-                })
-                .collect::<Vec<Element<'_, Message>>>(),
-        )
-        .spacing(4);
-        widget::column::with_children(vec![selector.into(), details.into()])
-            .spacing(8)
-            .into()
+        self.last_frame = self.running().then_some(now);
     }
 
-    /// Uma janela do plano: nome, tempo até zerar, % e a barra com o ritmo.
-    fn limit_meter(
-        &self,
-        label: &'static str,
-        window: Option<&claude::Window>,
-        alpha: f32,
-    ) -> Element<'static, Message> {
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let Some(window) = window.filter(|window| window.is_current(Local::now())) else {
-            let head = widget::row::with_children(vec![
-                text::body(label).into(),
-                widget::Space::new().width(Length::Fill).into(),
-                text::caption("aguardando dados")
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            ])
-            .spacing(4)
-            .align_y(Alignment::Center);
-            let bar = Meter::single(
-                0.0,
-                Color::TRANSPARENT,
-                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
-            );
-            return widget::column::with_children(vec![
-                head.into(),
-                canvas(bar)
-                    .width(Length::Fill)
-                    .height(Length::Fixed(meter::HEIGHT))
-                    .into(),
-            ])
-            .into();
-        };
-        let mut head = widget::row::with_capacity(4)
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .push(text::body(label));
-        if let Some(left) = window.left(self.now) {
-            head = head
-                .push(faded_icon("view-refresh-symbolic", 11, 0.55 * alpha))
-                .push(text::caption(claude::fmt_left(left)).class(cosmic::theme::Text::Color(dim)));
-        }
-        let color = if window.percent >= 90 {
-            Color::from_rgba(0.95, 0.38, 0.33, alpha)
-        } else {
-            Color {
-                a: alpha,
-                ..mascot::body_color(self.selected_agent)
-            }
-        };
-        let head = head
-            .push(widget::Space::new().width(Length::Fill))
-            .push(text::heading(format!("{}%", window.percent)));
-        let bar = Meter {
-            marker: window
-                .pace(self.now)
-                .map(|p| (p, Color::from_rgba(1.0, 1.0, 1.0, 0.85 * alpha))),
-            ..Meter::single(
-                f32::from(window.percent.min(100)) / 100.0,
-                color,
-                Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
-            )
-        };
-        widget::column::with_children(vec![
-            head.into(),
-            canvas(bar)
-                .width(Length::Fill)
-                .height(Length::Fixed(meter::HEIGHT))
-                .into(),
-        ])
-        .into()
+    fn reveal_alpha(&self) -> f32 {
+        crate::anim::smoothstep(0.0, 1.0, self.reveal)
     }
 
-    fn view_media(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(media) = &self.media else {
-            return self.view_compact(alpha);
-        };
-        let art: Element<'_, Message> = match &self.art {
-            Some((_, art)) => {
-                let p = self.anim.hover().min(1.0);
-                // Lado par, pelo mesmo motivo do `content_size`.
-                let side = ((MINI_ART.0 + p * (MINI_ART.1 - MINI_ART.0)) / 2.0).round() * 2.0;
-                album_art(&art.handle, side, side / 4.0, alpha)
-            }
-            None => faded_icon("audio-x-generic-symbolic", 14, alpha).into(),
-        };
-        // Como o mascote: capa à esquerda, ondinhas à direita, nada no meio
-        // (o título aparece com a ilha aberta).
-        widget::row::with_children(vec![
-            art,
-            widget::Space::new().width(Length::Fill).into(),
-            // Ondinhas na cor da capa à direita.
-            canvas(Wave {
-                t: self.wave_t,
-                playing: media.playing,
-                color: Color {
-                    a: alpha,
-                    ..self.art.as_ref().map_or(WAVE_DEFAULT, |(_, a)| a.accent)
-                },
-            })
-            .width(Length::Fixed(wave::WIDTH))
-            .height(Length::Fixed(wave::HEIGHT))
-            .into(),
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .into()
+    /// Pixels inteiros: com o contorno em frações de pixel, o renderer (que só
+    /// repinta o que mudou, em retângulos inteiros) deixava a linha parcial da
+    /// borda antiga sob a ilha depois de encolher.
+    fn shape(&self) -> IslandShape {
+        let (width, height) = self.anim.size();
+        let swell = self.swell();
+        // Em pares, para o centro não cair em meio pixel.
+        let width = width + (SWELL.0 * swell / 2.0).round() * 2.0;
+        let height = height + (SWELL.1 * swell).round();
+        IslandShape { width, height }
     }
 
-    /// Timer acabou: toca o som, avisa e, no pomodoro, emenda a pausa.
-    fn timer_tick(&mut self) -> Task<Message> {
-        let now = SystemTime::now();
-        let Some(t) = self.timer.filter(|t| t.done(now)) else {
-            return Task::none();
-        };
-        self.timer = t.next(now);
-        let mut cmd = std::process::Command::new("pw-play");
-        cmd.arg(TIMER_SOUND);
-        if let Err(err) = crate::spawn_detached(&mut cmd) {
-            tracing::warn!(?err, "não consegui tocar o som do timer");
-        }
-        // Aberta, a página já mostra; o aviso a fecharia por uns segundos.
-        if self.open {
-            return Task::none();
-        }
-        self.show_event(Event::TimerDone(match t.kind {
-            timer::Kind::Plain => "Tempo esgotado",
-            timer::Kind::Focus => "Hora da pausa",
-            timer::Kind::Break => "Pausa acabou",
-        }))
-    }
-
-    /// Lembretes de compromisso que deram a hora desde a última checagem.
-    fn check_agenda(&mut self) -> Task<Message> {
-        let now = self.now.naive_local();
-        // Voltando de uma suspensão, lembrete velho não vale mais.
-        let since = self.reminded_until.max(now - chrono::TimeDelta::minutes(5));
-        self.reminded_until = now;
-        let Some(reminder) = self.agenda.due(since, now).pop() else {
-            return Task::none();
-        };
-        let (title, now) = match reminder {
-            Reminder::Soon(title) => (title, false),
-            Reminder::Now(title) => (title, true),
-        };
-        if now {
-            let mut cmd = std::process::Command::new("pw-play");
-            cmd.arg(AGENDA_SOUND);
-            if let Err(err) = crate::spawn_detached(&mut cmd) {
-                tracing::warn!(?err, "não consegui tocar o som do lembrete");
-            }
-        }
-        // Aberta, o aviso a fecharia por uns segundos; fica só o som.
-        if self.open {
-            return Task::none();
-        }
-        self.show_event(Event::Agenda { title, now })
-    }
-
-    fn timer_color(t: &timer::Timer) -> Color {
-        if t.kind == timer::Kind::Break {
-            BATTERY_GREEN
-        } else {
-            TIMER_ORANGE
-        }
-    }
-
-    /// Fechada: aro à esquerda, tempo à direita (apagado se pausado).
-    fn view_countdown(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(t) = &self.timer else {
-            return self.view_compact(alpha);
-        };
-        let now = SystemTime::now();
-        let color = Self::timer_color(t);
-        let a = if t.paused() { 0.5 * alpha } else { alpha };
-        widget::row::with_children(vec![
-            canvas(Ring {
-                fraction: t.fraction_left(now),
-                color: Color { a, ..color },
-                track: Color {
-                    a: 0.25 * a,
-                    ..color
-                },
-                width: 2.5,
-            })
-            .width(Length::Fixed(16.0))
-            .height(Length::Fixed(16.0))
-            .into(),
-            widget::Space::new().width(Length::Fill).into(),
-            text::body(timer::fmt(t.left(now)))
-                .class(cosmic::theme::Text::Color(Color { a, ..color }))
-                .into(),
-        ])
-        .spacing(10)
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    /// Página do timer: aro com o tempo, controles e tempos prontos.
-    /// Mesmo desenho da tela inicial: à esquerda o aro e o estado, à direita
-    /// os tempos prontos, com o que está correndo aceso.
-    fn view_timer(&self, alpha: f32) -> Element<'_, Message> {
-        let now = SystemTime::now();
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let (fraction, color) = match &self.timer {
-            Some(t) => (t.fraction_left(now), Self::timer_color(t)),
-            None => (0.0, TIMER_ORANGE),
-        };
-        let inside: Element<'_, Message> = match &self.timer {
-            Some(t) => text::title3(timer::fmt(t.left(now))).into(),
-            None => faded_icon("alarm-symbolic", 32, 0.45 * alpha).into(),
-        };
-        let ring = Stack::with_children(vec![
-            canvas(Ring {
-                fraction,
-                color: Color { a: alpha, ..color },
-                track: Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha),
-                width: 5.0,
-            })
-            .width(Length::Fixed(PLAYER_ART))
-            .height(Length::Fixed(PLAYER_ART))
-            .into(),
-            container(inside)
-                .width(Length::Fixed(PLAYER_ART))
-                .height(Length::Fixed(PLAYER_ART))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into(),
-        ]);
-
-        let mut info: Vec<Element<'_, Message>> = match &self.timer {
-            Some(t) => {
-                let (title, detail) = match t.kind {
-                    timer::Kind::Plain => ("Timer", ""),
-                    timer::Kind::Focus => ("Foco", "Pomodoro"),
-                    timer::Kind::Break => ("Pausa", "Pomodoro"),
-                };
-                vec![
-                    text::heading(title)
-                        .size(15)
-                        .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
-                        .into(),
-                    text::caption(if t.paused() { "Pausado" } else { detail })
-                        .class(cosmic::theme::Text::Color(dim))
-                        .into(),
-                ]
-            }
-            None => vec![
-                text::heading("Timer").size(15).into(),
-                text::caption("Escolha um tempo")
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            ],
-        };
-        if let Some(t) = &self.timer {
-            let toggle = if t.paused() {
-                "media-playback-start-symbolic"
-            } else {
-                "media-playback-pause-symbolic"
-            };
-            info.push(
-                widget::row::with_children(vec![
-                    icon_button_sized(toggle, Message::TimerToggle, alpha, 20),
-                    icon_button_sized("process-stop-symbolic", Message::TimerCancel, alpha, 20),
-                ])
-                .spacing(2)
-                .into(),
-            );
-        }
-        let left = widget::row::with_children(vec![
-            ring.into(),
-            widget::column::with_children(info)
-                .width(Length::Fill)
-                .spacing(2)
-                .into(),
-        ])
-        .spacing(14)
-        .align_y(Alignment::Center);
-
-        let running = |kinds: &[timer::Kind], total: Duration| {
-            self.timer
-                .as_ref()
-                .is_some_and(|t| kinds.contains(&t.kind) && t.total == total)
-        };
-        let presets = TIMER_PRESETS
-            .iter()
-            .map(|&minutes| {
-                let total = Duration::from_secs(minutes * 60);
-                timer_tile(
-                    widget::column::with_children(vec![
-                        text::title4(minutes.to_string()).into(),
-                        text::caption("min")
-                            .size(10)
-                            .class(cosmic::theme::Text::Color(dim))
-                            .into(),
-                    ])
-                    .align_x(Alignment::Center)
-                    .into(),
-                    Message::TimerStart(timer::Kind::Plain, total),
-                    running(&[timer::Kind::Plain], total),
-                    TIMER_TILE,
-                    alpha,
-                )
-            })
-            .collect::<Vec<_>>();
-        let pomodoro = timer_tile(
-            widget::row::with_children(vec![
-                text::heading("Pomodoro").width(Length::Fill).into(),
-                text::caption("25 + 5 min")
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            ])
-            .padding([0, 12])
-            .align_y(Alignment::Center)
-            .into(),
-            Message::TimerStart(timer::Kind::Focus, timer::POMODORO_FOCUS),
-            running(&[timer::Kind::Focus], timer::POMODORO_FOCUS)
-                || running(&[timer::Kind::Break], timer::POMODORO_BREAK),
-            TIMER_POMODORO,
-            alpha,
-        );
-        let right = widget::column::with_children(vec![
-            widget::row::with_children(presets).spacing(8).into(),
-            pomodoro,
-        ])
-        .spacing(8)
-        .width(Length::Fill);
-
-        widget::row::with_children(vec![
-            container(left).width(Length::Fixed(HOME_PLAYER)).into(),
-            divider(HOME_DIVIDER, alpha),
-            right.into(),
-        ])
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    /// No padrão da ilha fechada: o que é à esquerda, o indicador à direita,
-    /// nada no meio.
-    fn view_event<'a>(&self, event: &'a Event, alpha: f32) -> Element<'a, Message> {
-        let tint = |c: Color| Color { a: alpha, ..c };
-        let white = tint(Color::WHITE);
-        let (icon_name, indicator): (&str, Element<'a, Message>) = match event {
-            Event::TimerDone(label) => ("alarm-symbolic", text::body(*label).into()),
-            Event::Agenda { title, now } => (
-                "x-office-calendar-symbolic",
-                widget::row::with_children(vec![
-                    container(text::body(title.as_str()).ellipsize(ONE_LINE))
-                        .max_width(OUTPUT_NAME_MAX)
-                        .into(),
-                    text::body(if *now {
-                        "agora".to_owned()
-                    } else {
-                        format!("em {} min", agenda::HEADS_UP.num_minutes())
-                    })
-                    .class(cosmic::theme::Text::Color(tint(TODAY_BLUE)))
-                    .into(),
-                ])
-                .spacing(6)
-                .into(),
-            ),
-            Event::Output { name, icon } => (
-                icon,
-                container(text::body(name.as_str()).ellipsize(ONE_LINE))
-                    .max_width(OUTPUT_NAME_MAX)
-                    .into(),
-            ),
-            Event::Charging(p) => (
-                "battery-good-charging-symbolic",
-                percent_text(*p, tint(BATTERY_GREEN)),
-            ),
-            Event::Unplugged(p) => ("battery-good-symbolic", percent_text(*p, white)),
-            Event::Full => (
-                "battery-full-charged-symbolic",
-                percent_text(100, tint(BATTERY_GREEN)),
-            ),
-            Event::Low(p) => (
-                "battery-caution-symbolic",
-                percent_text(*p, tint(BATTERY_RED)),
-            ),
-        };
-        widget::row::with_children(vec![
-            faded_icon(icon_name, 16, alpha).into(),
-            widget::Space::new().width(Length::Fill).into(),
-            indicator,
-        ])
-        .spacing(10)
-        .width(Length::Fill)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn on_volume(&mut self, new: Volume) -> Task<Message> {
-        let event = self.volume_event(new);
-        Task::batch([event, self.sync_hardware()])
-    }
-
-    /// O PipeWire, ao mudar o volume do sistema, mexe só no "PCM" da placa;
-    /// o "PCM 1" fica para trás e o fone desbalanceia. Com a opção ligada,
-    /// iguala os dois a cada mudança.
-    fn sync_hardware(&self) -> Task<Message> {
-        match self.volume.as_ref().and_then(|v| v.alsa_card) {
-            Some(card) if self.hw_sync => {
-                cosmic::task::future(async move { Message::AlsaSynced(alsa::equalize(card).await) })
-            }
-            _ => Task::none(),
-        }
-    }
-
-    fn volume_event(&mut self, new: Volume) -> Task<Message> {
-        let Some(old) = self.volume.replace(new.clone()) else {
-            // Primeiro valor é só o estado inicial.
-            return Task::none();
-        };
-        if new.sink != old.sink || new.port != old.port {
-            let port = new.port.as_deref();
-            self.show_event(Event::Output {
-                name: volume::short_name(&new.sink, &new.description, port),
-                icon: volume::output_icon(&new.sink, &new.description, port),
-            })
-        } else {
-            // Mudança de volume não vira aviso: o OSD do COSMIC já mostra
-            // (e não dá para desligar), os dois juntos poluíam a tela.
-            Task::none()
-        }
-    }
-
-    /// Microfone e câmera em uso.
-    fn privacy(&self) -> (bool, bool) {
-        if let Some(debug) = self.debug_privacy {
-            return debug;
-        }
-        (
-            self.volume
-                .as_ref()
-                .is_some_and(|v| !v.recording.is_empty()),
-            !self.camera.is_empty(),
-        )
-    }
-
-    /// Pontinhos do indicador de privacidade (laranja: microfone; verde:
-    /// câmera), um embaixo do outro.
-    fn privacy_dots(&self, alpha: f32) -> Option<Element<'_, Message>> {
-        let (mic, cam) = self.privacy();
-        let dots: Vec<Element<'_, Message>> = [(mic, MIC_ORANGE), (cam, CAMERA_GREEN)]
-            .into_iter()
-            .filter(|(on, _)| *on)
-            .map(|(_, color)| privacy_dot(color, alpha))
-            .collect();
-        (!dots.is_empty()).then(|| widget::column::with_children(dots).spacing(3).into())
-    }
-
-    /// Bandeja: arquivos soltos na ilha, para arrastar dela para outro lugar,
-    /// numa área tracejada (acesa com um arrasto em cima).
-    fn view_tray(&self, alpha: f32) -> Element<'_, Message> {
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let count = self.tray.items.len();
-        // A borda só aparece com um arrasto por cima.
-        let zone_color = if self.drag_over {
-            Color {
-                a: alpha,
-                ..CLAUDE_ORANGE
-            }
-        } else {
-            Color::TRANSPARENT
-        };
-        // Com itens, um arrasto por cima só acende a borda: trocar os itens
-        // pelo aviso tirava da tela o item sendo arrastado para fora (o
-        // cursor começa sobre a ilha), e o fim do arrasto se perdia.
-        let inside: Element<'_, Message> = if count == 0 {
-            widget::column::with_children(vec![
-                faded_icon(tray::ICON, 28, 0.45 * alpha).into(),
-                text::caption(if self.drag_over {
-                    "Solte para guardar aqui"
-                } else {
-                    "Arraste arquivos até a ilha"
-                })
-                .class(cosmic::theme::Text::Color(dim))
-                .into(),
-            ])
-            .spacing(6)
-            .align_x(Alignment::Center)
-            .into()
-        } else {
-            let mut tiles: Vec<Element<'_, Message>> = self
-                .tray
-                .items
-                .iter()
-                // Os mais recentes primeiro.
-                .rev()
-                .take(TRAY_SHOWN)
-                .map(|path| tray_tile(path, alpha))
-                .collect();
-            if count > TRAY_SHOWN {
-                tiles.push(
-                    text::body(format!("+{}", count - TRAY_SHOWN))
-                        .class(cosmic::theme::Text::Color(dim))
-                        .into(),
-                );
-            }
-            widget::row::with_children(tiles)
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into()
-        };
-        let inside = container(inside)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding([0, 8])
-            .align_x(if count == 0 {
-                Alignment::Center
-            } else {
-                Alignment::Start
-            })
-            .align_y(Alignment::Center);
-        container(
-            Stack::with_children(vec![
-                canvas(DropZone {
-                    color: zone_color,
-                    radius: 14.0,
-                })
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
-                inside.into(),
-            ])
-            .width(Length::Fill)
-            .height(Length::Fill),
-        )
-        .padding(cosmic::iced::padding::bottom(14))
-        .into()
-    }
-
-    /// Mês: a grade à esquerda e, à direita, o dia de hoje em destaque.
-    fn view_calendar(&self, alpha: f32) -> Element<'_, Message> {
-        let today = self.now.date_naive();
-        let picked = self.picked_day.unwrap_or(today);
-        let start = calendar::month_start(today, self.month_offset);
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.45 * alpha);
-
-        let mut nav: Vec<Element<'_, Message>> = vec![
-            text::title3(format!("{}.", calendar::short_month(start)))
-                .font(cosmic::font::bold())
-                .into(),
-            text::caption(start.year().to_string())
-                .class(cosmic::theme::Text::Color(dim))
-                .width(Length::Fill)
-                .into(),
-        ];
-        if self.month_offset != 0 {
-            nav.push(ghost_button(
-                text::caption("Hoje").into(),
-                Message::ShiftMonth(-self.month_offset),
-                alpha,
-            ));
-        }
-        nav.push(icon_button_sized(
-            "go-previous-symbolic",
-            Message::ShiftMonth(-1),
-            0.6 * alpha,
-            14,
-        ));
-        nav.push(icon_button_sized(
-            "go-next-symbolic",
-            Message::ShiftMonth(1),
-            0.6 * alpha,
-            14,
-        ));
-        let nav = widget::row::with_children(nav)
-            .spacing(6)
-            .align_y(Alignment::Center);
-
-        let weekdays = widget::row::with_children(
-            calendar::WEEKDAYS
-                .iter()
-                .map(|d| {
-                    container(text::caption(*d).class(cosmic::theme::Text::Color(dim)))
-                        .width(Length::Fill)
-                        .align_x(Alignment::Center)
-                        .into()
-                })
-                .collect::<Vec<Element<'_, Message>>>(),
-        );
-
-        let mut rows = vec![nav.into(), weekdays.into()];
-        for week in calendar::grid(start) {
-            rows.push(
-                widget::row::with_children(
-                    week.iter()
-                        .map(|day| {
-                            day_cell(
-                                *day,
-                                DayLook {
-                                    in_month: day.month() == start.month(),
-                                    today: *day == today,
-                                    picked: *day == picked,
-                                    marked: self.agenda.has(*day),
-                                },
-                                alpha,
-                            )
-                        })
-                        .collect::<Vec<Element<'_, Message>>>(),
-                )
-                .into(),
-            );
-        }
-        let grid = widget::column::with_children(rows)
-            .spacing(3)
-            .width(Length::Fixed(MONTH_GRID));
-
-        let side = self.day_agenda(picked, picked == today, alpha);
-
-        widget::row::with_children(vec![grid.into(), divider(MONTH_DIVIDER, alpha), side])
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .into()
-    }
-
-    /// Ao lado do mês: o dia escolhido, os compromissos dele e o campo para
-    /// marcar um novo.
-    fn day_agenda(&self, day: NaiveDate, today: bool, alpha: f32) -> Element<'_, Message> {
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.45 * alpha);
-        let number_color = if today { TODAY_BLUE } else { Color::WHITE };
-        let head = widget::row::with_children(vec![
-            text::title1(day.day().to_string())
-                .size(40)
-                .font(cosmic::font::bold())
-                .class(cosmic::theme::Text::Color(Color {
-                    a: alpha,
-                    ..number_color
-                }))
-                .into(),
-            widget::column::with_children(vec![
-                text::heading(calendar::weekday_name(day)).size(15).into(),
-                text::caption(format!(
-                    "{} de {}",
-                    calendar::MONTHS[day.month0() as usize],
-                    day.year()
-                ))
-                .class(cosmic::theme::Text::Color(dim))
-                .into(),
-            ])
-            .into(),
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center);
-
-        let entries: Vec<&agenda::Entry> = self.agenda.on(day).collect();
-        let mut list: Vec<Element<'_, Message>> = entries
-            .iter()
-            .take(AGENDA_SHOWN)
-            .map(|e| agenda_row(e, alpha))
-            .collect();
-        if entries.is_empty() {
-            list.push(
-                text::caption("Nada marcado")
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            );
-        } else if entries.len() > AGENDA_SHOWN {
-            list.push(
-                text::caption(format!("+{}", entries.len() - AGENDA_SHOWN))
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            );
-        }
-
-        let form = widget::row::with_children(vec![
-            agenda_field(
-                "Novo compromisso",
-                &self.draft_title,
-                Message::DraftTitle,
-                false,
-                alpha,
-            )
-            .width(Length::Fill)
-            .into(),
-            agenda_field(
-                "hora",
-                &self.draft_time,
-                Message::DraftTime,
-                self.draft_bad_time,
-                alpha,
-            )
-            .width(Length::Fixed(58.0))
-            .into(),
-            small_icon_button("list-add-symbolic", Message::AddEntry, alpha),
-        ])
-        .spacing(6)
-        .align_y(Alignment::Center);
-
-        widget::column::with_children(vec![
-            head.into(),
-            widget::column::with_children(list).spacing(4).into(),
-            form.into(),
-        ])
-        .spacing(12)
-        .width(Length::Fill)
-        .into()
-    }
-
-    /// Tela inicial: player, faixa do calendário e, no canto, um círculo com
-    /// o timer ou o Claude, separados por divisórias finas.
-    fn view_expanded(&self, alpha: f32) -> Element<'_, Message> {
-        widget::row::with_children(vec![
-            container(self.home_player(alpha))
-                .width(Length::Fixed(HOME_PLAYER))
-                .into(),
-            divider(HOME_DIVIDER, alpha),
-            self.home_calendar(alpha),
-            divider(HOME_DIVIDER, alpha),
-            self.home_corner(alpha),
-        ])
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    fn home_player(&self, alpha: f32) -> Element<'_, Message> {
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let art: Element<'_, Message> = match (&self.media, &self.art) {
-            (Some(_), Some((_, art))) => framed_art(art, alpha),
-            _ => container(faded_icon("audio-x-generic-symbolic", 36, alpha))
-                .width(Length::Fixed(PLAYER_ART))
-                .height(Length::Fixed(PLAYER_ART))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::theme::Container::custom(move |_| {
-                    container::Style {
-                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
-                        border: Border {
-                            radius: PLAYER_ART_RADIUS.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                }))
-                .into(),
-        };
-        let Some(media) = &self.media else {
-            return widget::row::with_children(vec![
-                art,
-                text::body("Nada tocando")
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            ])
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .into();
-        };
-
-        let mut details: Vec<Element<'_, Message>> = vec![
-            text::heading(&media.title)
-                .size(15)
-                .ellipsize(ONE_LINE)
-                .into(),
-        ];
-        for line in [&media.artist, &media.album] {
-            if !line.is_empty() {
-                details.push(
-                    text::caption(line)
-                        .class(cosmic::theme::Text::Color(dim))
-                        .ellipsize(ONE_LINE)
-                        .into(),
-                );
-            }
-        }
-        let play_icon = if media.playing {
-            "media-playback-pause-symbolic"
-        } else {
-            "media-playback-start-symbolic"
-        };
-        details.push(
-            widget::row::with_children(vec![
-                icon_button_sized(
-                    "media-skip-backward-symbolic",
-                    Message::MediaCommand(Command::Previous),
-                    alpha,
-                    16,
-                ),
-                icon_button_sized(
-                    play_icon,
-                    Message::MediaCommand(Command::PlayPause),
-                    alpha,
-                    20,
-                ),
-                icon_button_sized(
-                    "media-skip-forward-symbolic",
-                    Message::MediaCommand(Command::Next),
-                    alpha,
-                    16,
-                ),
-            ])
-            .spacing(2)
-            .align_y(Alignment::Center)
-            .into(),
-        );
-        if let Some(length) = media.length {
-            // Arrastando, mostra a posição do dedo; senão, a do player.
-            let position = match self.seek_drag {
-                Some(frac) => length.mul_f32(frac),
-                None => self.position.unwrap_or_default().min(length),
-            };
-            let frac = position.as_secs_f32() / length.as_secs_f32();
-            details.push(if media.seek_id.is_some() {
-                white_slider(
-                    0.0..=1.0f32,
-                    frac,
-                    0.001,
-                    Message::Seek,
-                    Message::SeekReleased,
-                    alpha,
-                    4.0,
-                )
-            } else {
-                bar(frac, alpha, 4)
-            });
-        }
-
-        widget::row::with_children(vec![
-            art,
-            widget::column::with_children(details)
-                .width(Length::Fill)
-                .spacing(2)
-                .into(),
-        ])
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    /// Mês e os dias em volta de hoje, sumindo para as pontas. Abre o mês
-    /// inteiro ao clicar.
-    fn home_calendar(&self, alpha: f32) -> Element<'_, Message> {
-        let today = self.now.date_naive();
-        let month = calendar::short_month(today);
-        let days = (-HOME_DAYS_AROUND..=HOME_DAYS_AROUND)
-            .map(|offset| {
-                let day = today + chrono::TimeDelta::days(offset);
-                home_day(
-                    day,
-                    offset.unsigned_abs() as usize,
-                    self.agenda.has(day),
-                    alpha,
-                )
-            })
-            .collect::<Vec<Element<'_, Message>>>();
-        let mut title: Vec<Element<'_, Message>> = vec![
-            text::title3(format!("{month}."))
-                .font(cosmic::font::bold())
-                .into(),
-        ];
-        // Próximo compromisso ao lado do mês.
-        if let Some(entry) = self.agenda.next(self.now.naive_local()) {
-            let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-            title.push(
-                text::caption(format!("{} · {}", entry.title, when(entry, today)))
-                    .class(cosmic::theme::Text::Color(dim))
-                    .ellipsize(ONE_LINE)
-                    .width(Length::Fill)
-                    .align_x(Alignment::End)
-                    .into(),
-            );
-        }
-        mouse_area(
-            widget::column::with_children(vec![
-                widget::row::with_children(title)
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .into(),
-                widget::row::with_children(days)
-                    .align_y(Alignment::Start)
-                    .into(),
-            ])
-            .spacing(10)
-            .width(Length::Fill),
-        )
-        .on_press(Message::ShowPage(Page::Calendar))
-        .interaction(mouse::Interaction::Pointer)
-        .into()
-    }
-
-    /// Círculo do canto: timer correndo; senão, o Claude; senão, atalho para
-    /// o timer.
-    fn home_corner(&self, alpha: f32) -> Element<'_, Message> {
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let (inside, page): (Element<'_, Message>, Page) = if let Some(t) = &self.timer {
-            let now = SystemTime::now();
-            let color = Self::timer_color(t);
-            let time = text::heading(timer::fmt(t.left(now)));
-            (
-                Stack::with_children(vec![
-                    canvas(Ring {
-                        fraction: t.fraction_left(now),
-                        color: Color { a: alpha, ..color },
-                        track: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
-                        width: 4.0,
-                    })
-                    .width(Length::Fixed(HOME_CORNER))
-                    .height(Length::Fixed(HOME_CORNER))
-                    .into(),
-                    centered(time),
-                ])
-                .into(),
-                Page::Timer,
-            )
-        } else if self.agents.is_some() {
-            let pose = self.mascot_pose().unwrap_or(Pose::Idle);
-            (
-                widget::column::with_children(vec![
-                    container(self.mascot(pose, MASCOT_MULTI, alpha))
-                        .padding(Padding {
-                            left: mascot::center_inset(MASCOT_MULTI),
-                            ..Padding::ZERO
-                        })
-                        .into(),
-                    text::caption("Agents")
-                        .class(cosmic::theme::Text::Color(dim))
-                        .into(),
-                ])
-                .spacing(6)
-                .align_x(Alignment::Center)
-                .into(),
-                Page::Claude,
-            )
-        } else {
-            (
-                widget::column::with_children(vec![
-                    faded_icon("alarm-symbolic", 24, alpha).into(),
-                    text::caption("Timer")
-                        .class(cosmic::theme::Text::Color(dim))
-                        .into(),
-                ])
-                .spacing(6)
-                .align_x(Alignment::Center)
-                .into(),
-                Page::Timer,
-            )
-        };
-        mouse_area(
-            container(inside)
-                .width(Length::Fixed(HOME_CORNER))
-                .height(Length::Fixed(HOME_CORNER))
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .class(cosmic::theme::Container::custom(move |_| {
-                    container::Style {
-                        background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.07 * alpha).into()),
-                        border: Border {
-                            radius: (HOME_CORNER / 2.0).into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }
-                })),
-        )
-        .on_press(Message::ShowPage(page))
-        .interaction(mouse::Interaction::Pointer)
-        .into()
-    }
-
-    /// Abas no topo da ilha aberta, à esquerda. Na tela inicial, com mais de
-    /// um player, o botão de troca fica no canto direito.
-    fn tab_layer(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
-        let (w, _) = mode.size();
-        let current = mode.page();
-        let tab = |icon_name, label, page, available: bool| -> Option<Element<'static, Message>> {
-            // O mês inteiro faz parte do início.
-            let active =
-                current == Some(page) || (page == Page::Player && current == Some(Page::Calendar));
-            available.then(|| tab_button(icon_name, label, page, active, alpha))
-        };
-        let tabs = widget::row::with_children(
-            [
-                tab("go-home-symbolic", "Início", Page::Player, true),
-                tab(AGENTS_ICON, "Agents", Page::Claude, self.agents.is_some()),
-                tab("alarm-symbolic", "Timer", Page::Timer, true),
-                tab(
-                    "audio-volume-high-symbolic",
-                    "Mixer",
-                    Page::Mixer,
-                    self.volume.is_some(),
-                ),
-                tab(tray::ICON, "Bandeja", Page::Tray, true),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>(),
-        )
-        .spacing(4)
-        .align_y(Alignment::Center);
-
-        let bar = |content: Element<'static, Message>, align| -> Element<'static, Message> {
-            container(content)
-                .width(Length::Fixed(w))
-                .height(Length::Fixed(TAB_BAR))
-                .padding([8, 16, 0, 16])
-                .align_x(align)
-                .align_y(Alignment::Center)
-                .into()
-        };
-        let mut layers = vec![bar(tabs.into(), Alignment::Start)];
-        if mode == Mode::Expanded
-            && let Some(next) = self.media.as_ref().and_then(|m| {
-                media::next_player(&self.players, &m.bus_name)
-                    .filter(|next| next.bus_name != m.bus_name)
-            })
-        {
-            layers.push(bar(
-                container(player_switch(next.identity.clone(), alpha))
-                    .max_width(PLAYER_SWITCH_MAX)
-                    .into(),
-                Alignment::End,
-            ));
-        }
-        // Engrenagem do mixer; dentro dos ajustes, o botão de voltar.
-        let corner = match mode {
-            Mode::Mixer => Some(("emblem-system-symbolic", Page::AudioSettings)),
-            Mode::AudioSettings | Mode::Hardware => Some(("window-close-symbolic", Page::Mixer)),
-            _ => None,
-        };
-        if let Some((icon_name, page)) = corner {
-            layers.push(bar(
-                small_icon_button(icon_name, Message::ShowPage(page), 0.6 * alpha),
-                Alignment::End,
-            ));
-        }
-        if mode == Mode::Tray && !self.tray.items.is_empty() {
-            layers.push(bar(
-                ghost_button(text::caption("Limpar").into(), Message::TrayClear, alpha),
-                Alignment::End,
-            ));
-        }
-        container(Stack::with_children(layers))
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
-    }
-
-    /// Menu suspenso das saídas de áudio, aberto pelo botão do dispositivo.
-    fn view_output_menu(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(volume) = &self.volume else {
-            return widget::Space::new().into();
-        };
-        if self.menu_kind == MenuKind::Input {
-            let current = volume.mic.as_ref().map(|m| m.name.as_str());
-            let items = volume
-                .inputs
-                .iter()
-                .map(|i| {
-                    menu_item(
-                        current == Some(i.name.as_str()),
-                        None,
-                        &i.description,
-                        Message::SelectInput(i.name.clone()),
-                        alpha,
-                    )
-                })
-                .collect::<Vec<_>>();
-            return menu_box(items, alpha);
-        }
-        let items = volume
-            .outputs
-            .iter()
-            .map(|o| {
-                menu_item(
-                    o.name == volume.sink,
-                    None,
-                    &o.description,
-                    Message::SelectOutput(o.name.clone()),
-                    alpha,
-                )
-            })
-            .collect::<Vec<_>>();
-        menu_box(items, alpha)
-    }
-
-    /// Ajustes de hardware: cada controle de reprodução da placa, com E e D
-    /// separados e um botão para igualar (o desbalanço do fone).
-    fn view_hardware(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(volume) = &self.volume else {
-            return self.view_calendar(alpha);
-        };
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        // Sincronizar sozinho + igualar agora (só aparece se estiver diferente).
-        let mut sync_row = widget::row::with_children(vec![
-            check_button(
-                "Manter PCM e PCM 1 iguais",
-                self.hw_sync,
-                Message::ToggleHwSync,
-                alpha,
-            ),
-            widget::Space::new().width(Length::Fill).into(),
-        ])
-        .spacing(10)
-        .align_y(Alignment::Center);
-        if !alsa::equalized(&self.alsa).is_empty() {
-            sync_row = sync_row.push(chip_button("Igualar agora", Message::AlsaEqualize, alpha));
-        }
-        sync_row = sync_row.push(
-            text::caption(short_output(&volume.description).to_owned())
-                .class(cosmic::theme::Text::Color(dim))
-                .ellipsize(ONE_LINE),
-        );
-        let mut controls: Vec<Element<'_, Message>> = Vec::new();
-        if volume.alsa_card.is_none() || self.alsa.is_empty() {
-            controls.push(
-                text::caption("Esta saída não tem controles de hardware.")
-                    .class(cosmic::theme::Text::Color(dim))
-                    .into(),
-            );
-        }
-        for (ci, control) in self.alsa.iter().enumerate().take(ALSA_MAX_CONTROLS) {
-            let names: &[&'static str] = if control.is_stereo() {
-                &["E", "D"]
-            } else {
-                &[""]
-            };
-            let sliders = control.channels.iter().zip(names).enumerate().map(
-                |(ch, (&value, name))| -> Element<'_, Message> {
-                    widget::row::with_children(vec![
-                        text::caption(*name)
-                            .class(cosmic::theme::Text::Color(dim))
-                            .width(Length::Fixed(12.0))
-                            .into(),
-                        white_slider(
-                            0..=100u8,
-                            value.min(100),
-                            1,
-                            move |v| Message::AlsaSet(ci, ch, v),
-                            Message::Noop,
-                            alpha,
-                            4.0,
-                        ),
-                        text::caption(format!("{value}%"))
-                            .width(Length::Fixed(36.0))
-                            .align_x(Alignment::End)
-                            .into(),
-                    ])
-                    .spacing(10)
-                    .align_y(Alignment::Center)
-                    .into()
-                },
-            );
-            controls.push(
-                widget::row::with_children(vec![
-                    text::body(control.label())
-                        .width(Length::Fixed(HARDWARE_LABEL))
-                        .ellipsize(ONE_LINE)
-                        .into(),
-                    widget::column::with_children(sliders.collect::<Vec<_>>())
-                        .spacing(2)
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
-        let controls = widget::column::with_children(controls).spacing(8);
-        // Dois controles cabem; a partir daí, rola.
-        let controls: Element<'_, Message> = if self.alsa.len() > HARDWARE_SHOWN {
-            widget::scrollable(controls.padding([0, 10, 0, 0]))
-                .height(Length::Fixed(HARDWARE_LIST))
-                .into()
-        } else {
-            controls.into()
-        };
-        widget::column::with_children(vec![sync_row.into(), controls])
-            .spacing(10)
-            .into()
-    }
-
-    /// Configurações de áudio (como no Vorssaint): saída, microfone e o
-    /// volume dele, mais o atalho para os ajustes de hardware.
-    fn view_audio_settings(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(volume) = &self.volume else {
-            return self.view_calendar(alpha);
-        };
-        let mic_name = volume
-            .mic
-            .as_ref()
-            .and_then(|m| volume.inputs.iter().find(|i| i.name == m.name))
-            .map_or("Nenhum", |i| i.description.as_str());
-
-        let mut rows = vec![
-            setting_row(
-                "audio-speakers-symbolic",
-                "Saída",
-                select_chip(&volume.description, Message::ToggleOutputMenu, alpha),
-                alpha,
-            ),
-            setting_row(
-                "audio-input-microphone-symbolic",
-                "Microfone",
-                select_chip(mic_name, Message::ToggleInputMenu, alpha),
-                alpha,
-            ),
-        ];
-        if let Some(mic) = &volume.mic {
-            let percent = self.mic_drag.unwrap_or(mic.percent);
-            let mic_icon = if mic.muted {
-                "microphone-sensitivity-muted-symbolic"
-            } else {
-                "audio-input-microphone-symbolic"
-            };
-            rows.push(
-                widget::row::with_children(vec![
-                    // Mesma coluna de ícone das linhas acima: o slider começa
-                    // alinhado com "Saída" e "Microfone".
-                    icon_slot(
-                        button::custom(faded_icon(mic_icon, 14, alpha))
-                            .padding(0)
-                            .on_press(Message::ToggleMicMute)
-                            .class(cosmic::theme::Button::Custom {
-                                active: Box::new(move |_, _| icon_button_style(alpha, false)),
-                                disabled: Box::new(move |_| icon_button_style(alpha, false)),
-                                hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-                                pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-                            }),
-                    ),
-                    white_slider(
-                        0..=100u8,
-                        percent.min(100),
-                        1,
-                        Message::SetMic,
-                        Message::MicReleased,
-                        alpha,
-                        4.0,
-                    ),
-                    text::caption(format!("{percent}%"))
-                        .width(Length::Fixed(36.0))
-                        .align_x(Alignment::End)
-                        .into(),
-                ])
-                .spacing(10)
-                .height(Length::Fixed(SETTINGS_ROW))
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
-        rows.push(setting_row(
-            "audio-card-symbolic",
-            "Ajustes do dispositivo",
-            chip_button("Abrir", Message::ShowPage(Page::Hardware), alpha),
-            alpha,
-        ));
-        widget::column::with_children(rows).into()
-    }
-
-    fn mixer_app(&self, name: &str) -> Option<&AppStream> {
-        self.volume.as_ref()?.apps.iter().find(|a| a.name == name)
-    }
-
-    /// Mixer: à esquerda o volume geral e a saída, à direita uma linha por app.
-    fn view_mixer(&self, alpha: f32) -> Element<'_, Message> {
-        let Some(volume) = &self.volume else {
-            return self.view_calendar(alpha);
-        };
-        let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.55 * alpha);
-        let dragged = |target: &MixerTarget, percent: u8| match &self.mixer_drag {
-            Some((t, p)) if t == target => *p,
-            _ => percent,
-        };
-
-        let system = dragged(&MixerTarget::System, volume.percent);
-        let general = widget::column::with_children(vec![
-            widget::row::with_children(vec![
-                text::title3(format!("{system}%"))
-                    .width(Length::Fill)
-                    .into(),
-                mute_button(volume.muted, MixerTarget::System, alpha),
-            ])
-            .align_y(Alignment::Center)
-            .into(),
-            mixer_slider(MixerTarget::System, system, 6.0, alpha),
-            output_chip(&volume.description, alpha),
-        ])
-        .spacing(6)
-        .width(Length::Fixed(MIXER_GENERAL));
-
-        let apps: Element<'_, Message> = if volume.apps.is_empty() {
-            container(
-                text::caption("Nenhum app tocando som").class(cosmic::theme::Text::Color(dim)),
-            )
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
-        } else {
-            let rows = volume
-                .apps
-                .iter()
-                .map(|app| {
-                    let target = MixerTarget::App(app.name.clone());
-                    let icon = match &app.icon {
-                        Some(name) => faded_icon(name.as_str(), 18, alpha),
-                        None => faded_icon("application-x-executable-symbolic", 16, alpha),
-                    };
-                    let percent = dragged(&target, app.percent);
-                    widget::row::with_children(vec![
-                        icon_slot(icon),
-                        text::body(&app.name)
-                            .size(13)
-                            .width(Length::Fixed(MIXER_APP_NAME))
-                            .ellipsize(ONE_LINE)
-                            .into(),
-                        mixer_slider(target.clone(), percent, 4.0, alpha),
-                        text::caption(format!("{percent}%"))
-                            .width(Length::Fixed(32.0))
-                            .align_x(Alignment::End)
-                            .into(),
-                        mute_button(app.muted, target, alpha),
-                    ])
-                    .spacing(8)
-                    .height(Length::Fixed(MIXER_APP_ROW))
-                    .align_y(Alignment::Center)
-                    .into()
-                })
-                .collect::<Vec<Element<'_, Message>>>();
-            let list = widget::column::with_children(rows).padding([0, 10, 0, 0]);
-            // Até 4 apps cabem; a partir daí, rola.
-            if volume.apps.len() > MIXER_APPS_SHOWN {
-                widget::scrollable(list)
-                    .height(Length::Fixed(MIXER_APP_ROW * MIXER_APPS_SHOWN as f32))
-                    .width(Length::Fill)
-                    .into()
-            } else {
-                list.width(Length::Fill).into()
-            }
-        };
-
-        widget::row::with_children(vec![general.into(), divider(HOME_DIVIDER, alpha), apps])
-            .spacing(14)
-            .align_y(Alignment::Center)
-            .into()
-    }
-
-    /// Quanto o fundo atual cobre o conteúdo de `mode` (que tem layout fixo
-    /// no tamanho do modo), suavizado: 0 = o conteúdo vazaria, 1 = cabe.
-    /// Faz o conteúdo novo só aparecer quando o fundo chega e o antigo sumir
-    /// antes de o fundo encolher por baixo dele.
-    fn coverage(&self, mode: Mode) -> f32 {
-        let (w, h) = self.anim.size();
-        let (mw, mh) = mode.size();
-        if mh <= 0.0 {
+    /// A pílula fechada incha enquanto a bolinha sai dela (ou volta), no
+    /// ritmo da bolinha: cheia no meio do caminho, normal quando ela se solta.
+    fn swell(&self) -> f32 {
+        if !self.bubble_travel || self.travel_open || self.open {
             return 0.0;
         }
-        // Folga para o balanço da mola: fechando o player (262 → 32 px), ela
-        // passa uns 5 px abaixo do alvo, e o conteúdo da ilha fechada piscava.
-        let (w, h) = (w + COVERAGE_SLACK, h + COVERAGE_SLACK);
-        smoothstep(0.85, 1.0, (w / mw).min(h / mh))
+        (std::f32::consts::PI * self.bubble_progress().clamp(0.0, 1.0)).sin()
     }
 
-    /// Conteúdo de `mode` centralizado no topo, no tamanho final do modo
-    /// (o texto não se reorganiza enquanto o fundo anima), com opacidade
-    /// `alpha`.
-    /// Menu de saídas como camada própria, em coordenadas da superfície: não
-    /// muda a estrutura da página (mudar fazia o iced recriar o estado dela e
-    /// a ilha "engasgava"). Abre para baixo do botão do dispositivo. Por baixo, uma
-    /// camada transparente fecha o menu ao clicar fora dele.
-    fn menu_layer(&self, alpha: f32) -> Element<'_, Message> {
-        let (left, top) = menu_origin(self.shown, self.menu_kind);
-        let menu = container(self.view_output_menu(alpha))
-            .padding([top as u16, 0, 0, left as u16])
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let dismiss = mouse_area(
-            widget::Space::new()
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .on_press(Message::CloseOutputMenu);
-        Stack::with_children(vec![dismiss.into(), menu.into()])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    }
-
-    fn content_layer(&self, mode: Mode, alpha: f32) -> Element<'_, Message> {
-        let (mw, mh) = self.content_size(mode);
-        let fg = Color {
-            a: alpha,
-            ..Color::WHITE
-        };
-        // Fechada, os pontinhos de privacidade ficam na direita, um pouco
-        // para dentro da curva da borda; o conteúdo abre espaço dos dois
-        // lados (simétrico, o conteúdo continua centralizado).
-        let dots = if mode.is_closed() {
-            self.privacy_dots(alpha)
-        } else {
-            None
-        };
-        let side = if dots.is_some() {
-            PRIVACY_INSET + PRIVACY_DOT + 8.0
-        } else {
-            16.0
-        };
-        let content = container(self.view_content(mode, alpha))
-            .width(Length::Fixed(mw))
-            .height(Length::Fixed(mh))
-            .padding(Padding {
-                top: if mode.is_panel() { TAB_BAR } else { 0.0 },
-                right: side,
-                bottom: 0.0,
-                left: side,
-            })
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::theme::Container::custom(move |_| {
-                container::Style {
-                    text_color: Some(fg),
-                    icon_color: Some(fg),
-                    ..Default::default()
-                }
-            }));
-        let content: Element<'_, Message> = match dots {
-            Some(dots) => Stack::with_children(vec![
-                content.into(),
-                container(dots)
-                    .width(Length::Fixed(mw))
-                    .height(Length::Fixed(mh))
-                    .padding([0.0, PRIVACY_INSET])
-                    .align_x(Alignment::End)
-                    .align_y(Alignment::Center)
-                    .into(),
-            ])
-            .into(),
-            _ => content.into(),
-        };
-        container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .into()
-    }
-}
-
-/// Região que recebe o mouse.
-fn input_zone(mode: Mode) -> Vec<Rectangle> {
-    match mode {
-        Mode::Hidden => vec![],
-        _ => vec![island_rect(mode.size())],
-    }
-}
-
-/// Menor retângulo que contém todos (nenhum = região vazia).
-fn bounding_box(rects: impl Iterator<Item = Rectangle>) -> Vec<Rectangle> {
-    rects.reduce(|a, b| a.union(&b)).into_iter().collect()
-}
-
-/// Retângulo da ilha em coordenadas da superfície (centralizada, no topo).
-fn island_rect((w, h): (f32, f32)) -> Rectangle {
-    Rectangle {
-        x: (SURFACE_W as f32 - w) / 2.0,
-        y: 0.0,
-        width: w,
-        height: h,
-    }
-}
-
-/// Como um dia aparece na grade do mês.
-#[derive(Clone, Copy)]
-struct DayLook {
-    in_month: bool,
-    today: bool,
-    /// Escolhido para ver/marcar compromissos.
-    picked: bool,
-    /// Tem compromisso.
-    marked: bool,
-}
-
-/// Dia do calendário: hoje num círculo azul, o escolhido num anel, fim de
-/// semana apagado, pontinho embaixo se tem compromisso. Dias de outros meses
-/// ficam em branco (a grade continua com 6 semanas). Clicar escolhe o dia.
-fn day_cell(day: NaiveDate, look: DayLook, alpha: f32) -> Element<'static, Message> {
-    let DayLook {
-        in_month,
-        today,
-        picked,
-        marked,
-    } = look;
-    if !in_month {
-        return widget::Space::new()
-            .width(Length::Fill)
-            .height(Length::Fixed(DAY_CELL))
-            .into();
-    }
-    let weekend = day.weekday().num_days_from_sunday().is_multiple_of(6);
-    let fg = Color::from_rgba(
-        1.0,
-        1.0,
-        1.0,
-        if weekend && !today { 0.5 } else { 1.0 } * alpha,
-    );
-    let dot_color = if today {
-        Color::from_rgba(1.0, 1.0, 1.0, alpha)
-    } else {
-        Color {
-            a: alpha,
-            ..TODAY_BLUE
+    fn layout(&mut self) -> Result<(), String> {
+        let shape = self.shape();
+        let bubble = self.bubble_rect();
+        let neck = self.bubble_neck();
+        let hide = self.fullscreen && shape.height < 1.0;
+        if let Some(native) = &mut self.native {
+            native.layout(shape, bubble, neck, hide)?;
         }
-    };
-    let dot = container(
-        container(widget::Space::new())
-            .width(Length::Fixed(3.0))
-            .height(Length::Fixed(3.0))
-            .class(cosmic::theme::Container::custom(move |_| {
-                container::Style {
-                    background: marked.then(|| dot_color.into()),
-                    border: Border {
-                        radius: 1.5.into(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }
-            })),
-    )
-    .width(Length::Fixed(DAY_CELL))
-    .height(Length::Fixed(DAY_CELL))
-    .padding(cosmic::iced::padding::bottom(3))
-    .align_x(Alignment::Center)
-    .align_y(Alignment::End);
-    let number =
-        container(text::caption(day.day().to_string()).class(cosmic::theme::Text::Color(fg)))
-            .width(Length::Fixed(DAY_CELL))
-            .height(Length::Fixed(DAY_CELL))
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .class(cosmic::theme::Container::custom(move |_| {
-                container::Style {
-                    background: today.then(|| {
-                        Color {
-                            a: alpha,
-                            ..TODAY_BLUE
-                        }
-                        .into()
-                    }),
-                    border: Border {
-                        radius: (DAY_CELL / 2.0).into(),
-                        width: if picked && !today { 1.0 } else { 0.0 },
-                        color: Color::from_rgba(1.0, 1.0, 1.0, 0.5 * alpha),
-                    },
-                    ..Default::default()
-                }
-            }));
-    container(
-        mouse_area(Stack::with_children(vec![number.into(), dot.into()]))
-            .on_press(Message::PickDay(day))
-            .interaction(mouse::Interaction::Pointer),
-    )
-    .width(Length::Fill)
-    .align_x(Alignment::Center)
-    .into()
-}
-
-/// Quando é o compromisso, curto: "15h", "amanhã 9h", "sex 6".
-fn when(entry: &agenda::Entry, today: NaiveDate) -> String {
-    let day = match (entry.date - today).num_days() {
-        0 => None,
-        1 => Some("amanhã".to_owned()),
-        2..7 => Some(calendar::weekday_name(entry.date).chars().take(3).collect()),
-        _ => Some(format!(
-            "{} {}",
-            entry.date.day(),
-            calendar::short_month(entry.date)
-        )),
-    };
-    let time = entry.time.map(agenda::fmt_time);
-    match (day, time) {
-        (Some(d), Some(t)) => format!("{d} {t}"),
-        (Some(d), None) => d,
-        (None, Some(t)) => t,
-        (None, None) => "hoje".to_owned(),
-    }
-}
-
-/// Um compromisso na lista do dia: hora, título e um "x" para apagar.
-fn agenda_row(entry: &agenda::Entry, alpha: f32) -> Element<'static, Message> {
-    let time = entry
-        .time
-        .map_or_else(|| "dia".to_owned(), agenda::fmt_time);
-    widget::row::with_children(vec![
-        text::caption(time)
-            .font(cosmic::font::mono())
-            .class(cosmic::theme::Text::Color(Color {
-                a: alpha,
-                ..TODAY_BLUE
-            }))
-            .width(Length::Fixed(42.0))
-            .into(),
-        text::body(entry.title.clone())
-            .ellipsize(ONE_LINE)
-            .width(Length::Fill)
-            .into(),
-        button::custom(faded_icon("window-close-symbolic", 10, 0.6 * alpha))
-            .padding(4)
-            .on_press(Message::RemoveEntry(entry.clone()))
-            .class(cosmic::theme::Button::Custom {
-                active: Box::new(move |_, _| icon_button_style(alpha, false)),
-                disabled: Box::new(move |_| icon_button_style(alpha, false)),
-                hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-                pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-            })
-            .into(),
-    ])
-    .spacing(6)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-/// Campo de texto do formulário de compromisso; Enter marca. `bad`: borda
-/// vermelha (hora que não deu para entender).
-fn agenda_field<'a>(
-    placeholder: &'a str,
-    value: &'a str,
-    on_input: fn(String) -> Message,
-    bad: bool,
-    alpha: f32,
-) -> widget::TextInput<'a, Message> {
-    let look = move |focused: bool| widget::text_input::Appearance {
-        background: Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into(),
-        border_radius: 8.0.into(),
-        border_offset: None,
-        border_width: if bad || focused { 1.0 } else { 0.0 },
-        border_color: if bad {
-            Color {
-                a: alpha,
-                ..BATTERY_RED
-            }
-        } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.3 * alpha)
-        },
-        label_color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
-        placeholder_color: Color::from_rgba(1.0, 1.0, 1.0, 0.4 * alpha),
-        selected_text_color: Color::from_rgba(1.0, 1.0, 1.0, alpha),
-        icon_color: None,
-        text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, alpha)),
-        selected_fill: Color {
-            a: 0.5 * alpha,
-            ..TODAY_BLUE
-        },
-    };
-    widget::text_input(placeholder, value)
-        .on_input(on_input)
-        .on_submit(|_| Message::AddEntry)
-        .size(13)
-        .padding([5, 8])
-        .style(cosmic::theme::TextInput::Custom {
-            active: Box::new(move |_| look(false)),
-            error: Box::new(move |_| look(false)),
-            hovered: Box::new(move |_| look(false)),
-            focused: Box::new(move |_| look(true)),
-            disabled: Box::new(move |_| look(false)),
-        })
-}
-
-/// Etiqueta arredondada (ex.: "esgotado") na cor `color`.
-fn pill(label: &'static str, color: Color, alpha: f32) -> Element<'static, Message> {
-    container(text::caption(label).class(cosmic::theme::Text::Color(Color { a: alpha, ..color })))
-        .padding([1, 8])
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(
-                    Color {
-                        a: 0.18 * alpha,
-                        ..color
-                    }
-                    .into(),
-                ),
-                border: Border {
-                    radius: 8.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
-/// Uma barra do gráfico de tendência, alinhada por baixo, com a letra do dia.
-fn trend_bar(
-    fraction: f32,
-    color: Color,
-    label: &'static str,
-    dim: Color,
-) -> Element<'static, Message> {
-    let height = (TREND_HEIGHT * fraction).max(3.0).round();
-    let bar = container(widget::Space::new())
-        .width(Length::Fixed(20.0))
-        .height(Length::Fixed(height))
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(color.into()),
-                border: Border {
-                    radius: 4.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }));
-    widget::column::with_children(vec![
-        container(bar)
-            .height(Length::Fixed(TREND_HEIGHT))
-            .align_y(Alignment::End)
-            .into(),
-        text::caption(label)
-            .class(cosmic::theme::Text::Color(dim))
-            .into(),
-    ])
-    .width(Length::Fill)
-    .align_x(Alignment::Center)
-    .spacing(2)
-    .into()
-}
-
-fn weekday_letter(day: NaiveDate) -> &'static str {
-    calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize]
-}
-
-/// Barra branca de espessura `girth`, com opacidade `alpha`.
-fn privacy_dot(color: Color, alpha: f32) -> Element<'static, Message> {
-    container(widget::Space::new())
-        .width(Length::Fixed(PRIVACY_DOT))
-        .height(Length::Fixed(PRIVACY_DOT))
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(Color { a: alpha, ..color }.into()),
-                border: Border {
-                    radius: (PRIVACY_DOT / 2.0).into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
-/// Porcentagem da bateria no aviso, na cor do estado.
-fn percent_text(percent: u8, color: Color) -> Element<'static, Message> {
-    text::body(format!("{percent}%"))
-        .class(cosmic::theme::Text::Color(color))
-        .into()
-}
-
-fn bar(frac: f32, alpha: f32, girth: u16) -> Element<'static, Message> {
-    tinted_bar(frac, Color::from_rgba(1.0, 1.0, 1.0, alpha), alpha, girth)
-}
-
-/// Barra na cor `color` (já com o alpha), trilho branco com opacidade `alpha`.
-fn tinted_bar(frac: f32, color: Color, alpha: f32, girth: u16) -> Element<'static, Message> {
-    ProgressBar::new(0.0..=1.0, frac)
-        .length(Length::Fill)
-        .girth(girth)
-        .class(cosmic::theme::ProgressBar::custom(move |_| {
-            progress_bar::Style {
-                background: Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
-                bar: color.into(),
-                border: Border {
-                    radius: (f32::from(girth) / 2.0).into(),
-                    ..Default::default()
-                },
-            }
-        }))
-        .into()
-}
-
-/// Ícone com opacidade `alpha`. O renderer pinta SVGs com a cor do tema mas
-/// descarta a transparência dela; só o `opacity` do ícone funciona. Sem isso
-/// os ícones aparecem antes da ilha abrir (e ficam depois de ela fechar).
-fn faded_icon(name: &str, size: u16, alpha: f32) -> icon::Icon {
-    if name == tray::ICON {
-        let mut handle = icon::from_svg_bytes(tray::ICON_SVG);
-        handle.symbolic = true;
-        return handle.icon().size(size).opacity(alpha);
-    }
-    if name == AGENTS_ICON {
-        let mut handle = icon::from_svg_bytes(AGENTS_ICON_SVG);
-        handle.symbolic = true;
-        return handle.icon().size(size).opacity(alpha);
-    }
-    icon::from_name(name).size(size).icon().opacity(alpha)
-}
-
-/// Centraliza o conteúdo de um botão de tamanho fixo.
-fn centered<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-/// Imagens e botões não herdam a cor do container, então recebem a opacidade
-/// do conteúdo explicitamente (senão surgem antes do fundo chegar).
-fn album_art(
-    handle: &image::Handle,
-    size: f32,
-    radius: f32,
-    alpha: f32,
-) -> Element<'static, Message> {
-    widget::image(handle.clone())
-        .opacity(alpha)
-        .width(Length::Fixed(size))
-        .height(Length::Fixed(size))
-        .border_radius(radius)
-        .into()
-}
-
-/// Lê a capa, corta o centro em quadrado e reduz para `ART_PIXELS`.
-/// O widget de imagem não recorta com `ContentFit::Cover`: uma miniatura 16:9
-/// (YouTube) vazava para fora da ilha.
-async fn load_art(path: PathBuf) -> Message {
-    let decode_path = path.clone();
-    let handle = tokio::task::spawn_blocking(move || {
-        let img = ::image::ImageReader::open(&decode_path)
-            .ok()?
-            .with_guessed_format()
-            .ok()?
-            .decode()
-            .ok()?;
-        let side = img.width().min(img.height());
-        let square = img
-            .crop_imm(
-                (img.width() - side) / 2,
-                (img.height() - side) / 2,
-                side,
-                side,
-            )
-            .resize_exact(
-                ART_PIXELS,
-                ART_PIXELS,
-                ::image::imageops::FilterType::Triangle,
-            )
-            .into_rgba8();
-        let accent = wave::accent_color(&square);
-        Some(Art {
-            handle: image::Handle::from_rgba(ART_PIXELS, ART_PIXELS, square.into_raw()),
-            accent,
-        })
-    })
-    .await
-    .ok()
-    .flatten();
-    Message::ArtLoaded(path, handle)
-}
-
-/// Capa já recortada.
-#[derive(Debug, Clone)]
-pub struct Art {
-    handle: image::Handle,
-    /// Cor de destaque da capa (para as ondinhas do modo mídia).
-    accent: Color,
-}
-
-/// Capa com contorno branco bem sutil por cima.
-fn framed_art(art: &Art, alpha: f32) -> Element<'static, Message> {
-    let frame = container(widget::Space::new())
-        .width(Length::Fixed(PLAYER_ART))
-        .height(Length::Fixed(PLAYER_ART))
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                border: Border {
-                    radius: PLAYER_ART_RADIUS.into(),
-                    width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.14 * alpha),
-                },
-                ..Default::default()
-            }
-        }));
-    Stack::with_children(vec![
-        album_art(&art.handle, PLAYER_ART, PLAYER_ART_RADIUS, alpha),
-        frame.into(),
-    ])
-    .width(Length::Fixed(PLAYER_ART))
-    .height(Length::Fixed(PLAYER_ART))
-    .into()
-}
-
-/// Saída de áudio com o nome curto e ▾, só texto; abre a lista de saídas.
-fn output_chip(name: &str, alpha: f32) -> Element<'static, Message> {
-    let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.6 * alpha);
-    let content = widget::row::with_children(vec![
-        text::caption(short_output(name).to_owned())
-            .class(cosmic::theme::Text::Color(dim))
-            .ellipsize(ONE_LINE)
-            .into(),
-        faded_icon("pan-down-symbolic", 10, 0.6 * alpha).into(),
-    ])
-    .spacing(4)
-    .align_y(Alignment::Center);
-    let style = move |highlighted: bool| button::Style {
-        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
-        border_radius: 8.0.into(),
-        ..Default::default()
-    };
-    button::custom(content)
-        .padding([4, 6])
-        .on_press(Message::ToggleOutputMenu)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
-/// Só o aparelho: "Fuxi-H3  Estéreo analógico" vira "Fuxi-H3".
-fn short_output(description: &str) -> &str {
-    description.split("  ").next().unwrap_or(description)
-}
-
-/// Um arquivo da bandeja: ícone e nome; arraste para fora (cópia ou
-/// movido, como o destino decidir) e ele sai da bandeja; o × também tira.
-fn tray_tile(path: &std::path::Path, alpha: f32) -> Element<'static, Message> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let icon_name = tray::icon_name(path);
-    let tile = widget::column::with_children(vec![
-        faded_icon(icon_name, 40, alpha).into(),
-        text::caption(name).size(11).ellipsize(ONE_LINE).into(),
-    ])
-    .spacing(4)
-    .width(Length::Fixed(TRAY_TILE))
-    .align_x(Alignment::Center);
-    let uris = tray::to_uri_list(&[path.to_owned()]);
-    let drag = widget::dnd_source::<Message, DragFiles>(tile)
-        .drag_content(move || DragFiles(uris.clone()))
-        .drag_icon(move |offset| {
-            (
-                icon::from_name(icon_name).size(40).icon().into(),
-                cosmic::iced::core::widget::tree::State::None,
-                offset,
-            )
-        })
-        // Solto num destino (copiado ou movido), sai da bandeja; cancelado,
-        // fica.
-        .on_finish(Some(Message::TrayRemove(path.to_owned())));
-    let remove = ghost_button(
-        faded_icon("window-close-symbolic", 10, alpha).into(),
-        Message::TrayRemove(path.to_owned()),
-        alpha,
-    );
-    Stack::with_children(vec![
-        drag.into(),
-        container(remove)
-            .width(Length::Fixed(TRAY_TILE))
-            .align_x(Alignment::End)
-            .into(),
-    ])
-    .into()
-}
-
-/// Botão discreto: só o conteúdo, com fundo leve no hover.
-fn ghost_button(
-    content: Element<'static, Message>,
-    on_press: Message,
-    alpha: f32,
-) -> Element<'static, Message> {
-    let style = move |highlighted: bool| button::Style {
-        text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha)),
-        icon_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha)),
-        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into()),
-        border_radius: 6.0.into(),
-        ..Default::default()
-    };
-    button::custom(content)
-        .padding([3, 6])
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
-/// Caixa escura do menu suspenso.
-fn menu_box(items: Vec<Element<'_, Message>>, alpha: f32) -> Element<'_, Message> {
-    container(widget::column::with_children(items).spacing(1))
-        .width(Length::Fixed(OUTPUT_MENU_WIDTH))
-        .padding(5)
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(Color::from_rgba(0.13, 0.13, 0.14, 0.98 * alpha).into()),
-                border: Border {
-                    radius: 10.0.into(),
-                    width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha),
-                },
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
-/// Seletor com o nome atual e ▾ (abre um menu suspenso).
-fn select_chip(label: &str, on_press: Message, alpha: f32) -> Element<'static, Message> {
-    // Corta o nome aqui: com reticências do layout, nomes longos empurravam
-    // o ▾ para fora do botão.
-    let label = if label.chars().count() > SELECT_CHIP_CHARS {
-        let cut: String = label.chars().take(SELECT_CHIP_CHARS - 1).collect();
-        format!("{}…", cut.trim_end())
-    } else {
-        label.to_owned()
-    };
-    let content = widget::row::with_children(vec![
-        text::caption(label).size(11).into(),
-        faded_icon("pan-down-symbolic", 10, alpha).into(),
-    ])
-    .spacing(6)
-    .align_y(Alignment::Center);
-    let style = move |highlighted: bool| button::Style {
-        text_color: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha)),
-        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.08 * alpha).into()),
-        border_radius: 6.0.into(),
-        ..Default::default()
-    };
-    button::custom(content)
-        .padding([4, 8])
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .apply(container)
-        .max_width(OUTPUT_MENU_WIDTH)
-        .into()
-}
-
-/// Coluna de largura fixa para o ícone de cada linha (alinha as linhas).
-fn icon_slot<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .width(Length::Fixed(SETTINGS_ICON_SLOT))
-        .align_x(Alignment::Center)
-        .into()
-}
-
-/// Linha de configuração: ícone, nome e o controle à direita.
-fn setting_row<'a>(
-    icon_name: &'static str,
-    label: &'static str,
-    control: Element<'a, Message>,
-    alpha: f32,
-) -> Element<'a, Message> {
-    widget::row::with_children(vec![
-        icon_slot(faded_icon(icon_name, 14, alpha)),
-        text::body(label).width(Length::Fill).into(),
-        control,
-    ])
-    .spacing(10)
-    .height(Length::Fixed(SETTINGS_ROW))
-    .align_y(Alignment::Center)
-    .into()
-}
-
-/// Item do menu suspenso: ✓ (ou ícone) à esquerda e o texto.
-fn menu_item(
-    checked: bool,
-    icon_name: Option<&'static str>,
-    label: &str,
-    on_press: Message,
-    alpha: f32,
-) -> Element<'static, Message> {
-    let lead: Element<'static, Message> = match (checked, icon_name) {
-        (true, _) => faded_icon("object-select-symbolic", 12, alpha).into(),
-        (false, Some(name)) => faded_icon(name, 12, alpha).into(),
-        (false, None) => widget::Space::new().width(Length::Fixed(12.0)).into(),
-    };
-    let row = widget::row::with_children(vec![
-        lead,
-        text::body(label.to_owned())
-            .size(12)
-            .width(Length::Fill)
-            .ellipsize(ONE_LINE)
-            .into(),
-    ])
-    .spacing(8)
-    .align_y(Alignment::Center);
-    let style = move |highlighted: bool| button::Style {
-        text_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        background: Some(
-            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.12 } else { 0.0 } * alpha).into(),
-        ),
-        border_radius: 6.0.into(),
-        ..Default::default()
-    };
-    button::custom(row)
-        .width(Length::Fill)
-        .padding([5, 8])
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
-/// Canto de cima à esquerda do menu de saídas, em coordenadas da superfície,
-/// logo abaixo do botão do dispositivo de cada página.
-fn menu_origin(mode: Mode, kind: MenuKind) -> (f32, f32) {
-    let (w, _) = mode.size();
-    let island_left = (SURFACE_W as f32 - w) / 2.0;
-    let right_aligned = island_left + w - PAGE_INSET - OUTPUT_MENU_WIDTH;
-    match mode {
-        // Configurações: menu sob o seletor da linha (saída ou microfone).
-        Mode::AudioSettings => (
-            right_aligned,
-            match kind {
-                MenuKind::Output => SETTINGS_OUTPUT_MENU_TOP,
-                MenuKind::Input => SETTINGS_INPUT_MENU_TOP,
-            },
-        ),
-        // Botão no topo à esquerda.
-        _ => (island_left + 16.0, MIXER_MENU_TOP),
-    }
-}
-
-/// Retângulo do menu de saídas aberto (para a região de mouse).
-fn menu_rect(mode: Mode, kind: MenuKind, items: usize) -> Rectangle {
-    let (x, y) = menu_origin(mode, kind);
-    Rectangle {
-        x,
-        y,
-        width: OUTPUT_MENU_WIDTH,
-        // ~31 px por item + separador + bordas.
-        height: items as f32 * 31.0 + 24.0,
-    }
-}
-
-/// Slider de volume do mixer (geral ou de um app).
-fn mixer_slider(
-    target: MixerTarget,
-    percent: u8,
-    rail: f32,
-    alpha: f32,
-) -> Element<'static, Message> {
-    white_slider(
-        0..=MIXER_MAX_PERCENT,
-        percent.min(MIXER_MAX_PERCENT),
-        1,
-        move |p| Message::MixerVolume(target.clone(), p),
-        Message::MixerReleased,
-        alpha,
-        rail,
-    )
-}
-
-/// Botão de mudo do mixer; mudo, o ícone fica apagado.
-fn mute_button(muted: bool, target: MixerTarget, alpha: f32) -> Element<'static, Message> {
-    let (icon_name, fade) = if muted {
-        ("audio-volume-muted-symbolic", 0.5 * alpha)
-    } else {
-        ("audio-volume-high-symbolic", alpha)
-    };
-    button::custom(faded_icon(icon_name, 14, fade))
-        .padding(4)
-        .on_press(Message::ToggleMute(target))
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| icon_button_style(alpha, false)),
-            disabled: Box::new(move |_| icon_button_style(alpha, false)),
-            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-        })
-        .into()
-}
-
-/// Botão de ícone pequeno e discreto.
-fn small_icon_button(
-    icon_name: &'static str,
-    on_press: Message,
-    alpha: f32,
-) -> Element<'static, Message> {
-    button::custom(faded_icon(icon_name, 16, alpha))
-        .padding(6)
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| icon_button_style(alpha, false)),
-            disabled: Box::new(move |_| icon_button_style(alpha, false)),
-            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-        })
-        .into()
-}
-
-/// Caixinha de marcar com texto.
-fn check_button(
-    label: &'static str,
-    checked: bool,
-    on_press: Message,
-    alpha: f32,
-) -> Element<'static, Message> {
-    let mark: Element<'static, Message> = if checked {
-        faded_icon("object-select-symbolic", 12, alpha).into()
-    } else {
-        widget::Space::new().width(Length::Fixed(12.0)).into()
-    };
-    let boxed = container(mark)
-        .width(Length::Fixed(18.0))
-        .height(Length::Fixed(18.0))
-        .align_x(Alignment::Center)
-        .align_y(Alignment::Center)
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: checked.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.18 * alpha).into()),
-                border: Border {
-                    radius: 5.0.into(),
-                    width: 1.0,
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.4 * alpha),
-                },
-                ..Default::default()
-            }
-        }));
-    let style = move |_highlighted: bool| button::Style {
-        text_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        ..Default::default()
-    };
-    button::custom(
-        widget::row::with_children(vec![boxed.into(), text::caption(label).size(12).into()])
-            .spacing(8)
-            .align_y(Alignment::Center),
-    )
-    .padding([4, 0])
-    .on_press(on_press)
-    .class(cosmic::theme::Button::Custom {
-        active: Box::new(move |_, _| style(false)),
-        disabled: Box::new(move |_| style(false)),
-        hovered: Box::new(move |_, _| style(true)),
-        pressed: Box::new(move |_, _| style(true)),
-    })
-    .into()
-}
-
-/// Arquivo da preferência "manter PCM e PCM 1 iguais" (`1`/`0`).
-fn hw_sync_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(std::path::Path::new(&home).join(".config/ilha/sync-hardware"))
-}
-
-/// Ligado por padrão (é o problema que a opção resolve).
-fn load_hw_sync() -> bool {
-    hw_sync_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .is_none_or(|s| s.trim() != "0")
-}
-
-fn save_hw_sync(on: bool) {
-    let Some(path) = hw_sync_path() else {
-        return;
-    };
-    let result = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(&path, if on { "1" } else { "0" }));
-    if let Err(err) = result {
-        tracing::warn!(?err, "não consegui salvar a preferência");
-    }
-}
-
-/// Botão-pílula com texto, como "Lyrics" no Vorssaint.
-fn chip_button(label: &'static str, on_press: Message, alpha: f32) -> Element<'static, Message> {
-    let style = move |highlighted: bool| button::Style {
-        text_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        background: Some(
-            Color::from_rgba(1.0, 1.0, 1.0, if highlighted { 0.18 } else { 0.1 } * alpha).into(),
-        ),
-        border_radius: 8.0.into(),
-        ..Default::default()
-    };
-    button::custom(text::caption(label).size(11))
-        .padding([4, 10])
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
-/// Slider branco de 8px, sem bolinha (a barra inteira é arrastável), no
-/// estilo do Vorssaint. Usado no volume e na linha do tempo.
-fn white_slider<T>(
-    range: std::ops::RangeInclusive<T>,
-    value: T,
-    step: T,
-    on_change: impl Fn(T) -> Message + 'static,
-    on_release: Message,
-    alpha: f32,
-    rail: f32,
-) -> Element<'static, Message>
-where
-    T: Copy + From<u8> + PartialOrd + Into<f64> + num_traits::FromPrimitive + 'static,
-{
-    let style = move |_: &cosmic::Theme| slider::Style {
-        rail: slider::Rail {
-            backgrounds: (
-                Color {
-                    a: alpha,
-                    ..Color::WHITE
-                }
-                .into(),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.2 * alpha).into(),
-            ),
-            width: rail,
-            border: Border {
-                radius: (rail / 2.0).into(),
-                ..Default::default()
-            },
-        },
-        handle: slider::Handle {
-            shape: slider::HandleShape::Circle { radius: 0.0 },
-            background: Color {
-                a: alpha,
-                ..Color::WHITE
-            }
-            .into(),
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-        },
-        breakpoint: slider::Breakpoint {
-            color: Color::TRANSPARENT,
-        },
-    };
-    widget::slider(range, value, on_change)
-        .step(step)
-        // Sem bolinha: sem o recuo de meia bolinha que o trilho teria nas pontas.
-        .handle_width(0.0)
-        .height(14.0)
-        .on_release(on_release)
-        .width(Length::Fill)
-        .class(cosmic::theme::iced::Slider::Custom {
-            active: Rc::new(style),
-            hovered: Rc::new(style),
-            dragging: Rc::new(style),
-        })
-        .into()
-}
-
-/// Botão da página do timer; o tempo que está correndo fica aceso.
-fn timer_tile(
-    content: Element<'_, Message>,
-    on_press: Message,
-    active: bool,
-    height: f32,
-    alpha: f32,
-) -> Element<'_, Message> {
-    let style = move |hovered: bool| button::Style {
-        background: Some(
-            if active {
-                Color {
-                    a: 0.22 * alpha,
-                    ..TIMER_ORANGE
-                }
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, if hovered { 0.13 } else { 0.07 } * alpha)
-            }
-            .into(),
-        ),
-        border_radius: 14.0.into(),
-        ..Default::default()
-    };
-    button::custom(centered(content))
-        .width(Length::Fill)
-        .height(Length::Fixed(height))
-        .padding(0)
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| style(false)),
-            disabled: Box::new(move |_| style(false)),
-            hovered: Box::new(move |_, _| style(true)),
-            pressed: Box::new(move |_, _| style(true)),
-        })
-        .into()
-}
-
-/// Aba da ilha aberta: ícone e nome; a atual fica numa cápsula clara.
-fn tab_button(
-    icon_name: &'static str,
-    label: &'static str,
-    page: Page,
-    active: bool,
-    alpha: f32,
-) -> Element<'static, Message> {
-    let fade = if active { alpha } else { 0.45 * alpha };
-    let fg = Color::from_rgba(1.0, 1.0, 1.0, fade);
-    let style = move |hovered: bool| button::Style {
-        icon_color: Some(fg),
-        background: (active || hovered).then(|| {
-            let a = if active { 0.13 } else { 0.06 };
-            Color::from_rgba(1.0, 1.0, 1.0, a * alpha).into()
-        }),
-        border_radius: 15.0.into(),
-        ..Default::default()
-    };
-    button::custom(
-        widget::row::with_children(vec![
-            faded_icon(icon_name, 15, fade).into(),
-            text::heading(label)
-                .size(13)
-                .class(cosmic::theme::Text::Color(fg))
-                .into(),
-        ])
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([6, 12])
-    .on_press(Message::ShowPage(page))
-    .class(cosmic::theme::Button::Custom {
-        active: Box::new(move |_, _| style(false)),
-        disabled: Box::new(move |_| style(false)),
-        hovered: Box::new(move |_, _| style(true)),
-        pressed: Box::new(move |_, _| style(true)),
-    })
-    .into()
-}
-
-/// Divisória fina entre as partes de uma página.
-fn divider(height: f32, alpha: f32) -> Element<'static, Message> {
-    container(widget::Space::new())
-        .width(Length::Fixed(1.0))
-        .height(Length::Fixed(height))
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(Color::from_rgba(1.0, 1.0, 1.0, 0.1 * alpha).into()),
-                ..Default::default()
-            }
-        }))
-        .into()
-}
-
-/// Um dia da faixa do calendário, apagando conforme a `distance` até hoje.
-/// Hoje é azul e sempre tem o pontinho; nos outros, ele marca compromisso.
-fn home_day(
-    day: NaiveDate,
-    distance: usize,
-    marked: bool,
-    alpha: f32,
-) -> Element<'static, Message> {
-    const FADE: [f32; 4] = [1.0, 0.75, 0.5, 0.25];
-    let today = distance == 0;
-    let color = if today {
-        Color {
-            a: alpha,
-            ..TODAY_BLUE
-        }
-    } else {
-        Color::from_rgba(1.0, 1.0, 1.0, FADE[distance.min(3)] * alpha)
-    };
-    let dot = container(widget::Space::new())
-        .width(Length::Fixed(4.0))
-        .height(Length::Fixed(4.0))
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: (today || marked).then(|| color.into()),
-                border: Border {
-                    radius: 2.0.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }));
-    let number = text::body(day.day().to_string())
-        .size(if today { 20 } else { 14 })
-        .font(if today {
-            cosmic::font::bold()
-        } else {
-            cosmic::font::default()
-        })
-        .class(cosmic::theme::Text::Color(color));
-    widget::column::with_children(vec![
-        text::caption(weekday_letter(day))
-            .size(10)
-            .class(cosmic::theme::Text::Color(color))
-            .into(),
-        container(number)
-            .height(Length::Fixed(26.0))
-            .align_y(Alignment::Center)
-            .into(),
-        dot.into(),
-    ])
-    .spacing(2)
-    .width(Length::Fill)
-    .align_x(Alignment::Center)
-    .into()
-}
-
-/// Botão pequeno que troca de player: ícone e o nome do próximo.
-fn player_switch(next: String, alpha: f32) -> Element<'static, Message> {
-    let dim = Color::from_rgba(1.0, 1.0, 1.0, 0.7 * alpha);
-    button::custom(
-        widget::row::with_children(vec![
-            faded_icon("media-playlist-repeat-symbolic", 12, 0.7 * alpha).into(),
-            text::caption(next)
-                .size(11)
-                .class(cosmic::theme::Text::Color(dim))
-                .ellipsize(ONE_LINE)
-                .into(),
-        ])
-        .spacing(4)
-        .align_y(Alignment::Center),
-    )
-    .padding([3, 8])
-    .width(Length::Shrink)
-    .on_press(Message::NextPlayer)
-    .class(cosmic::theme::Button::Custom {
-        active: Box::new(move |_, _| icon_button_style(alpha, false)),
-        disabled: Box::new(move |_| icon_button_style(alpha, false)),
-        hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-        pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-    })
-    .into()
-}
-
-fn icon_button_sized(
-    icon_name: &'static str,
-    on_press: Message,
-    alpha: f32,
-    size: u16,
-) -> Element<'static, Message> {
-    button::custom(faded_icon(icon_name, size, alpha))
-        .padding(8)
-        .on_press(on_press)
-        .class(cosmic::theme::Button::Custom {
-            active: Box::new(move |_, _| icon_button_style(alpha, false)),
-            disabled: Box::new(move |_| icon_button_style(alpha, false)),
-            hovered: Box::new(move |_, _| icon_button_style(alpha, true)),
-            pressed: Box::new(move |_, _| icon_button_style(alpha, true)),
-        })
-        .into()
-}
-
-/// Abre o app de uma notificação pelo nome do `.desktop`. O nome vem de
-/// outro processo, então só aceita caracteres de id de app.
-/// Um slime de uma sessão, com várias rodando.
-struct Slime {
-    pose: Pose,
-    provider: Provider,
-    project: String,
-    /// Título da sessão, para focar o terminal dela.
-    title: Option<String>,
-    /// Quando encerrou (despedida).
-    ended: Option<SystemTime>,
-    tint: Color,
-    desktop: Option<Provider>,
-    /// Identidade do pet (`pets::key`).
-    key: String,
-    /// Turno em andamento: desde quando e tokens de saída.
-    since: Option<SystemTime>,
-    output: u64,
-}
-
-/// Pose pelo nome usado nas variáveis de debug.
-fn pose_named(name: &str) -> Option<Pose> {
-    match name {
-        "thinking" => Some(Pose::Thinking),
-        "working" => Some(Pose::Working(agents::Tool::Build)),
-        "writing" => Some(Pose::Working(agents::Tool::Write)),
-        "searching" => Some(Pose::Working(agents::Tool::Search)),
-        "web" => Some(Pose::Working(agents::Tool::Web)),
-        "team" => Some(Pose::Working(agents::Tool::Team)),
-        "waiting" => Some(Pose::Waiting),
-        "compacting" => Some(Pose::Sweeping),
-        "celebrating" => Some(Pose::Celebrating),
-        "oops" => Some(Pose::Oops),
-        "startled" => Some(Pose::Startled),
-        "petted" => Some(Pose::Petted),
-        "leaving" => Some(Pose::Leaving),
-        "cleared" => Some(Pose::Cleared),
-        "idle" => Some(Pose::Idle),
-        "bored" => Some(Pose::Bored),
-        "napping" => Some(Pose::Napping),
-        "sleeping" => Some(Pose::Sleeping),
-        _ => None,
-    }
-}
-
-/// Debug (`ILHA_DEBUG_MASCOT=tour`): todas as poses uma por vez, quanto
-/// tempo cada uma fica, começando e terminando pensando.
-const TOUR: [(&str, u64); 19] = [
-    ("thinking", 5),
-    ("working", 5),
-    ("writing", 5),
-    ("searching", 5),
-    ("web", 5),
-    ("team", 5),
-    ("waiting", 5),
-    ("compacting", 5),
-    ("celebrating", 4),
-    ("oops", 4),
-    ("startled", 4),
-    ("petted", 3),
-    ("leaving", 3),
-    ("cleared", 4),
-    ("idle", 5),
-    // Boceja uns 4 s depois de sentar.
-    ("bored", 7),
-    ("napping", 5),
-    ("sleeping", 6),
-    ("thinking", 5),
-];
-
-/// Pose do tour depois de `elapsed` e há quanto tempo ela começou; no fim,
-/// fica pensando.
-fn tour_at(elapsed: Duration) -> (Pose, Duration) {
-    let mut rest = elapsed;
-    for (name, secs) in TOUR {
-        let span = Duration::from_secs(secs);
-        if rest < span {
-            return (pose_named(name).unwrap_or(Pose::Thinking), rest);
-        }
-        rest -= span;
-    }
-    (Pose::Thinking, rest)
-}
-
-/// Tempo das animações (s), dando a volta a cada hora: em `f32`, segundos
-/// desde a partida perdem precisão com o serviço semanas no ar (depois de um
-/// mês, o passo passa de um quadro). A volta causa um soluço por hora.
-fn anim_clock(start: Instant) -> f32 {
-    (start.elapsed().as_secs_f64() % 3600.0) as f32
-}
-
-fn launch_app(desktop_entry: &str) {
-    let valid = !desktop_entry.is_empty()
-        && !desktop_entry.starts_with('-')
-        && desktop_entry
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
-    if !valid {
-        return;
-    }
-    let entry = desktop_entry
-        .strip_suffix(".desktop")
-        .unwrap_or(desktop_entry);
-    if let Err(err) = crate::spawn_detached(std::process::Command::new("gtk-launch").arg(entry)) {
-        tracing::warn!(?err, entry, "não consegui abrir o app da notificação");
-    }
-}
-
-fn icon_button_style(alpha: f32, highlighted: bool) -> button::Style {
-    button::Style {
-        icon_color: Some(Color {
-            a: alpha,
-            ..Color::WHITE
-        }),
-        background: highlighted.then(|| Color::from_rgba(1.0, 1.0, 1.0, 0.12 * alpha).into()),
-        border_radius: 16.0.into(),
-        ..Default::default()
-    }
-}
-
-/// Emite uma vez a cada virada de minuto (em vez de acordar todo segundo).
-fn minute_ticks() -> impl futures::Stream<Item = ()> {
-    cosmic::iced::stream::channel(1, |mut tx: futures::channel::mpsc::Sender<()>| async move {
-        loop {
-            let now = Local::now();
-            let into_minute =
-                Duration::new(u64::from(now.second()), now.nanosecond().min(999_999_999));
-            let wait = Duration::from_secs(60).saturating_sub(into_minute);
-            tokio::time::sleep(wait + Duration::from_millis(5)).await;
-            if tx.send(()).await.is_err() {
-                return;
-            }
-        }
-    })
-}
-
-impl Application for Ilha {
-    type Message = Message;
-    type Executor = cosmic::executor::Default;
-    type Flags = ();
-    const APP_ID: &'static str = "io.github.ruanparreira.Ilha";
-
-    fn init(mut core: Core, _flags: ()) -> (Self, Task<Message>) {
-        // Com o vidro fosco do tema, o libcosmic borraria a superfície inteira,
-        // que é bem maior que a ilha e quase toda transparente.
-        core.set_auto_blur(Default::default());
-        let surface = SurfaceId::unique();
-        let app = Ilha {
-            core,
-            surface,
-            now: Local::now(),
-            media: None,
-            battery: None,
-            volume: None,
-            seek_drag: None,
-            mixer_drag: None,
-            output_menu: false,
-            alsa: Vec::new(),
-            menu_kind: MenuKind::Output,
-            mic_drag: None,
-            wave_t: 0.0,
-            wave_start: Instant::now(),
-            hw_sync: load_hw_sync(),
-            // Debug: `ILHA_DEBUG_MENU=1` abre o menu de saídas (player ou mixer).
-            debug_menu: std::env::var_os("ILHA_DEBUG_MENU").is_some(),
-            position: None,
-            art: None,
-            // Debug: `ILHA_DEBUG_EVENT=output|charging|unplugged|full|low|agenda`
-            // fixa esse aviso (sem expirar).
-            event: match std::env::var("ILHA_DEBUG_EVENT").as_deref() {
-                Ok("output") => Some(Event::Output {
-                    name: "Fuxi-H3".to_owned(),
-                    icon: "audio-headphones-symbolic",
-                }),
-                Ok("charging") => Some(Event::Charging(72)),
-                Ok("unplugged") => Some(Event::Unplugged(72)),
-                Ok("full") => Some(Event::Full),
-                Ok("low") => Some(Event::Low(12)),
-                Ok("agenda") => Some(Event::Agenda {
-                    title: "Dentista".to_owned(),
-                    now: false,
-                }),
-                _ => None,
-            }
-            .map(|e| (e, 0)),
-            event_seq: 0,
-            // Debug: `ILHA_DEBUG_EXPANDED=calendar|claude|mixer|tray` abre já nessa página.
-            page: match std::env::var("ILHA_DEBUG_EXPANDED").as_deref() {
-                Ok("calendar") => Page::Calendar,
-                Ok("claude") => Page::Claude,
-                Ok("mixer") => Page::Mixer,
-                Ok("hardware") => Page::Hardware,
-                Ok("settings") => Page::AudioSettings,
-                Ok("tray") => Page::Tray,
-                Ok("timer") => Page::Timer,
-                _ => Page::Player,
-            },
-            month_offset: 0,
-            agenda: Agenda::load(),
-            picked_day: None,
-            draft_title: String::new(),
-            draft_time: String::new(),
-            draft_bad_time: false,
-            reminded_until: Local::now().naive_local(),
-            agents: None,
-            claude_only: None,
-            codex: None,
-            codex_limits: None,
-            selected_agent: Provider::Claude,
-            agent_chosen: false,
-            limits: None,
-            limits_at: None,
-            limits_fetching: false,
-            mascot_t: 0.0,
-            petted: None,
-            tray: Tray::load(),
-            camera: Vec::new(),
-            // Debug: `ILHA_DEBUG_TIMER=<segundos>` começa o foco de um pomodoro
-            // com essa duração (sem número, os 25 min).
-            timer: std::env::var("ILHA_DEBUG_TIMER").ok().map(|secs| {
-                let total = secs
-                    .parse()
-                    .map_or(timer::POMODORO_FOCUS, Duration::from_secs);
-                timer::Timer::start(timer::Kind::Focus, total, SystemTime::now())
-            }),
-            // Debug: `ILHA_DEBUG_PRIVACY=mic|camera|both` acende os pontinhos.
-            debug_privacy: match std::env::var("ILHA_DEBUG_PRIVACY").as_deref() {
-                Ok("mic") => Some((true, false)),
-                Ok("camera") => Some((false, true)),
-                Ok("both") => Some((true, true)),
-                _ => None,
-            },
-            drag_over: false,
-            drag_opened: false,
-            drag_seq: 0,
-            pose_changes: HashMap::new(),
-            // Debug: `ILHA_DEBUG_MASCOT=thinking|working|writing|searching|web|team|
-            // waiting|compacting|celebrating|oops|startled|petted|idle|bored|
-            // napping|sleeping` fixa a pose.
-            debug_tour: (std::env::var("ILHA_DEBUG_MASCOT").as_deref() == Ok("tour"))
-                .then(Instant::now),
-            debug_pose: std::env::var("ILHA_DEBUG_MASCOT")
-                .ok()
-                .and_then(|name| pose_named(&name)),
-            // Debug: `ILHA_DEBUG_SESSIONS=thinking,waiting,...` finge uma
-            // sessão por pose (vários slimes).
-            pets: Pets::default(),
-            debug_sessions: std::env::var("ILHA_DEBUG_SESSIONS")
-                .ok()
-                .map(|v| v.split(',').filter_map(pose_named).collect())
-                .unwrap_or_default(),
-            debug_provider: match std::env::var("ILHA_DEBUG_PROVIDER").as_deref() {
-                Ok("claude") => Some(Provider::Claude),
-                Ok("codex") => Some(Provider::Codex),
-                _ => None,
-            },
-            debug_tired: std::env::var_os("ILHA_DEBUG_TIRED").is_some(),
-            debug_night: std::env::var_os("ILHA_DEBUG_NIGHT").is_some(),
-            // Debug: `ILHA_DEBUG_EVENT=claude|codex` fixa o aviso de "terminou"
-            // com o pet (sem expirar).
-            notifications: match std::env::var("ILHA_DEBUG_EVENT").as_deref() {
-                Ok(name @ ("claude" | "codex")) => {
-                    let provider = if name == "codex" {
-                        Provider::Codex
-                    } else {
-                        Provider::Claude
-                    };
-                    VecDeque::from([Notification {
-                        summary: format!("{} terminou", provider.label()),
-                        body: "ilha".to_owned(),
-                        icon: notifications::Icon::Mascot(Pose::Celebrating, provider, 0),
-                        desktop_entry: None,
-                        session_title: None,
-                        session_desktop: None,
-                    }])
-                }
-                _ => VecDeque::new(),
-            },
-            notification_seq: 0,
-            fullscreen: false,
-            focused: None,
-            latest_media: None,
-            players: Vec::new(),
-            // Debug: `ILHA_DEBUG_PLAYER=<nome no barramento>` escolhe o player.
-            pinned_player: std::env::var("ILHA_DEBUG_PLAYER").ok(),
-            linger: None,
-            linger_seq: 0,
-            hovered: false,
-            // Debug: abre já expandida, para validar o layout por screenshot.
-            open: std::env::var_os("ILHA_DEBUG_EXPANDED").is_some(),
-            shown: Mode::Idle,
-            leaving: None,
-            anim: IslandAnim::new(Mode::Idle.size()),
-        };
-
-        let task = get_layer_surface(SctkLayerSurfaceSettings {
-            id: surface,
-            // Acima do painel, que também usa a camada Top.
-            layer: Layer::Overlay,
-            // Clicar na ilha dá o foco a ela; clicar em outra janela tira, e
-            // é assim que ela sabe que deve fechar (cliques fora da superfície
-            // não chegam até ela).
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
-            anchor: Anchor::TOP,
-            namespace: "ilha".into(),
-            // Encostada na borda de cima, sobre o painel do COSMIC.
-            margin: IcedMargin::default(),
-            size: Some((Some(SURFACE_W), Some(SURFACE_H))),
-            // Só a ilha recebe o mouse; o resto da superfície deixa passar.
-            input_zone: Some(vec![island_rect(Mode::Idle.size())]),
-            // Ignora a zona exclusiva do painel para poder ficar sobre ele.
-            exclusive_zone: -1,
-            output: IcedOutput::Active,
-            ..Default::default()
-        });
-
-        (app, task)
-    }
-
-    fn core(&self) -> &Core {
-        &self.core
-    }
-
-    fn core_mut(&mut self) -> &mut Core {
-        &mut self.core
-    }
-
-    fn update(&mut self, message: Message) -> Task<Message> {
-        let task = match message {
-            Message::MinuteTick => {
-                self.now = Local::now();
-                let reminder = self.check_agenda();
-                Task::batch([reminder, self.refresh_limits(None)])
-            }
-            Message::Frame(now) => {
-                self.anim.step(now);
-                Task::none()
-            }
-            // O cursor sobre a ilha só segura notificações; abrir é no clique.
-            Message::Hover(hovered) => {
-                self.hovered = hovered;
-                // Aberta por um arrasto: depois de soltar, fecha quando o
-                // mouse sai (sem clique, não há foco para perder).
-                if !hovered && self.drag_opened && !self.drag_over {
-                    return Task::batch([self.close(), self.retarget()]);
-                }
-                self.anim
-                    .set_target(self.target_size(self.shown), Motion::HOVER);
-                self.anim.set_hover(self.hover_grown(self.shown));
-                // A região do mouse acompanha a ilha crescida: senão passar
-                // pela borda nova contaria como sair.
-                if self.shown.is_closed() {
-                    set_input_zone(
-                        self.surface,
-                        Some(vec![island_rect(self.target_size(self.shown))]),
-                    )
-                } else {
-                    Task::none()
-                }
-            }
-            Message::Open => {
-                if self.open || self.fullscreen {
-                    return Task::none();
-                }
-                self.open = true;
-                // Abre na tela inicial, que mostra música, timer e mascote; os
-                // arquivos da bandeja não estão lá, então a ilha fechada
-                // mostrando só eles abre na bandeja.
-                let tray_only = self.shown == Mode::Compact
-                    && self.badge_pose().is_none()
-                    && self.slimes().is_empty()
-                    && !self.tray.items.is_empty();
-                self.page = if tray_only { Page::Tray } else { Page::Player };
-                // Atualiza a barra já na abertura.
-                self.fetch_position()
-            }
-            Message::Close => self.close(),
-            Message::PlayersChanged(players) => self.on_players(players),
-            Message::NextPlayer => {
-                let next = self
-                    .media
-                    .as_ref()
-                    .and_then(|m| media::next_player(&self.players, &m.bus_name));
-                self.pinned_player = next.map(|m| m.bus_name.clone());
-                self.on_media(self.picked_player())
-            }
-            Message::MediaLingerExpired(seq) => {
-                if self.linger == Some(seq) {
-                    self.linger = None;
-                    self.show_media(self.latest_media.clone())
-                } else {
-                    Task::none()
-                }
-            }
-            Message::ArtLoaded(path, handle) => {
-                // Ignora resultado atrasado de uma faixa que já mudou.
-                if self.media.as_ref().and_then(|m| m.art.as_ref()) == Some(&path) {
-                    self.art = handle.map(|art| (path, art));
-                }
-                Task::none()
-            }
-            Message::PositionTick => self.fetch_position(),
-            Message::TimerStart(kind, total) => {
-                self.timer = Some(timer::Timer::start(kind, total, SystemTime::now()));
-                Task::none()
-            }
-            Message::TimerToggle => {
-                if let Some(t) = &mut self.timer {
-                    t.toggle(SystemTime::now());
-                }
-                Task::none()
-            }
-            Message::TimerCancel => {
-                self.timer = None;
-                Task::none()
-            }
-            Message::TimerTick => self.timer_tick(),
-            Message::WaveTick => {
-                self.wave_t = anim_clock(self.wave_start);
-                Task::none()
-            }
-            Message::FocusSession(title, desktop) => {
-                fullscreen::focus(title, desktop);
-                Task::none()
-            }
-            Message::TrayEnter => {
-                self.drag_over = true;
-                if !self.open && !self.fullscreen {
-                    self.open = true;
-                    self.drag_opened = true;
-                }
-                self.page = Page::Tray;
-                Task::none()
-            }
-            Message::TrayLeave => {
-                self.drag_over = false;
-                if !self.drag_opened {
-                    return Task::none();
-                }
-                // Abrir muda a região da superfície e pode gerar um sai/entra
-                // em seguida: só fecha se não voltou logo.
-                self.drag_seq += 1;
-                let seq = self.drag_seq;
-                cosmic::task::future(async move {
-                    tokio::time::sleep(TRAY_LEAVE_GRACE).await;
-                    Message::TrayLeaveCheck(seq)
-                })
-            }
-            Message::TrayLeaveCheck(seq) => {
-                if seq == self.drag_seq && !self.drag_over && self.drag_opened {
-                    self.close()
-                } else {
-                    Task::none()
-                }
-            }
-            Message::TrayDrop(data) => {
-                self.drag_over = false;
-                if self.tray.add(tray::parse_uri_list(&data)) {
-                    self.tray.save();
-                }
-                Task::none()
-            }
-            Message::TrayRemove(path) => {
-                self.tray.items.retain(|p| *p != path);
-                self.tray.save();
-                Task::none()
-            }
-            Message::TrayClear => {
-                self.tray.items.clear();
-                self.tray.save();
-                Task::none()
-            }
-            Message::PetMascot => {
-                self.petted = Some(Instant::now());
-                Task::none()
-            }
-            Message::MascotTick => {
-                self.mascot_t = anim_clock(self.wave_start);
-                // Registra o começo da ação sem fazer o corpo saltar na troca.
-                // Por pet: trocar de lugar não recomeça a animação.
-                let slimes = self.slimes();
-                let poses: Vec<(String, Pose)> = if slimes.is_empty() {
-                    self.mascot_pose()
-                        .map(|p| (String::new(), p))
-                        .into_iter()
-                        .collect()
-                } else {
-                    slimes.into_iter().map(|s| (s.key, s.pose)).collect()
-                };
-                let now = Instant::now();
-                self.pose_changes
-                    .retain(|key, _| poses.iter().any(|(k, _)| k == key));
-                for (key, pose) in poses {
-                    if self.pose_changes.get(&key).map(|(p, _)| *p) != Some(pose) {
-                        self.pose_changes.insert(key, (pose, now));
-                    }
-                }
-                Task::none()
-            }
-            Message::LimitsFetched(limits) => {
-                self.limits_fetching = false;
-                // Falhou: mantém o último valor conhecido.
-                if limits.is_some() {
-                    self.limits = limits;
-                }
-                Task::none()
-            }
-            Message::Position(position) => {
-                self.position = position;
-                Task::none()
-            }
-            Message::MediaCommand(cmd) => match &self.media {
-                Some(media) => {
-                    let bus_name = media.bus_name.clone();
-                    cosmic::task::future(async move {
-                        media::send(bus_name, cmd).await;
-                        Message::Noop
-                    })
-                }
-                None => Task::none(),
-            },
-            Message::BatteryChanged(b) => self.on_battery(b),
-            Message::MixerVolume(target, percent) => {
-                if self.mixer_drag.as_ref() == Some(&(target.clone(), percent)) {
-                    return Task::none();
-                }
-                match &target {
-                    MixerTarget::System => volume::set(percent),
-                    MixerTarget::App(name) => {
-                        if let Some(app) = self.mixer_app(name) {
-                            volume::set_app(&app.streams, percent);
-                        }
-                    }
-                }
-                self.mixer_drag = Some((target, percent));
-                Task::none()
-            }
-            Message::MixerReleased => {
-                self.mixer_drag = None;
-                Task::none()
-            }
-            Message::ToggleMute(target) => {
-                match &target {
-                    MixerTarget::System => volume::toggle_mute(),
-                    MixerTarget::App(name) => {
-                        if let Some(app) = self.mixer_app(name) {
-                            volume::toggle_app_mute(&app.streams);
-                        }
-                    }
-                }
-                Task::none()
-            }
-            Message::SelectOutput(name) => {
-                volume::set_default(&name);
-                self.output_menu = false;
-                Task::none()
-            }
-            Message::AlsaTick => self.fetch_alsa(),
-            Message::AlsaLoaded(controls) => {
-                self.alsa = controls;
-                Task::none()
-            }
-            Message::AlsaSet(control, channel, value) => {
-                let card = self.volume.as_ref().and_then(|v| v.alsa_card);
-                if let (Some(card), Some(c)) = (card, self.alsa.get_mut(control))
-                    && let Some(slot) = c.channels.get_mut(channel)
-                    && *slot != value
-                {
-                    *slot = value;
-                    alsa::set(card, c, &c.channels);
-                }
-                Task::none()
-            }
-            Message::AlsaEqualize => {
-                let card = self.volume.as_ref().and_then(|v| v.alsa_card);
-                if let Some(card) = card {
-                    for (i, channels) in alsa::equalized(&self.alsa) {
-                        alsa::set(card, &self.alsa[i], &channels);
-                        self.alsa[i].channels = channels;
-                    }
-                }
-                Task::none()
-            }
-            Message::AlsaSynced(changed) => {
-                if changed && self.shown == Mode::Hardware {
-                    self.fetch_alsa()
-                } else {
-                    Task::none()
-                }
-            }
-            Message::ToggleHwSync => {
-                self.hw_sync = !self.hw_sync;
-                save_hw_sync(self.hw_sync);
-                self.sync_hardware()
-            }
-            Message::ToggleOutputMenu => {
-                self.output_menu = !(self.output_menu && self.menu_kind == MenuKind::Output);
-                self.menu_kind = MenuKind::Output;
-                self.update_menu_zone()
-            }
-            Message::ToggleInputMenu => {
-                self.output_menu = !(self.output_menu && self.menu_kind == MenuKind::Input);
-                self.menu_kind = MenuKind::Input;
-                self.update_menu_zone()
-            }
-            Message::SelectInput(name) => {
-                volume::set_default_source(&name);
-                self.output_menu = false;
-                self.update_menu_zone()
-            }
-            Message::SetMic(percent) => {
-                if self.mic_drag != Some(percent) {
-                    self.mic_drag = Some(percent);
-                    volume::set_mic(percent);
-                }
-                Task::none()
-            }
-            Message::MicReleased => {
-                self.mic_drag = None;
-                Task::none()
-            }
-            Message::ToggleMicMute => {
-                volume::toggle_mic_mute();
-                Task::none()
-            }
-            Message::CloseOutputMenu => {
-                self.output_menu = false;
-                self.update_menu_zone()
-            }
-            Message::Seek(frac) => {
-                self.seek_drag = Some(frac);
-                Task::none()
-            }
-            Message::SeekReleased => {
-                let Some(frac) = self.seek_drag.take() else {
-                    return Task::none();
-                };
-                let target = self.media.as_ref().and_then(|m| {
-                    Some((
-                        m.bus_name.clone(),
-                        m.seek_id.clone()?,
-                        m.length?.mul_f32(frac),
-                    ))
-                });
-                match target {
-                    Some((bus_name, track_id, position)) => {
-                        // Mostra já a nova posição; o próximo tick confirma.
-                        self.position = Some(position);
-                        cosmic::task::future(async move {
-                            media::seek(bus_name, track_id, position).await;
-                            Message::Noop
-                        })
-                    }
-                    None => Task::none(),
-                }
-            }
-            Message::ClaudeChanged(stats) => {
-                let notice = self.agent_notice(&stats);
-                self.claude_only = Some(stats);
-                self.rebuild_agents();
-                let notify = notice.map_or_else(Task::none, |n| {
-                    let n = self.pet_tinted(n);
-                    self.push_notification(n)
-                });
-                Task::batch([notify, self.refresh_limits(None)])
-            }
-            Message::CodexChanged(update) => {
-                let notice = self.agent_notice(&update.stats);
-                self.codex = Some(update.stats);
-                self.codex_limits = update.limits;
-                self.rebuild_agents();
-                notice.map_or_else(Task::none, |n| {
-                    let n = self.pet_tinted(n);
-                    self.push_notification(n)
-                })
-            }
-            Message::SelectAgent(provider) => {
-                self.selected_agent = provider;
-                self.agent_chosen = true;
-                if provider == Provider::Claude {
-                    self.refresh_limits(Some(LIMITS_PAGE))
-                } else {
-                    Task::none()
-                }
-            }
-            Message::ShowPage(page) => {
-                self.page = page;
-                self.month_offset = 0;
-                if page == Page::Hardware {
-                    self.fetch_alsa()
-                } else if page == Page::Claude {
-                    self.refresh_limits(Some(LIMITS_PAGE))
-                } else {
-                    Task::none()
-                }
-            }
-            Message::ShiftMonth(delta) => {
-                self.month_offset += delta;
-                Task::none()
-            }
-            Message::PickDay(day) => {
-                self.picked_day = Some(day);
-                self.draft_bad_time = false;
-                Task::none()
-            }
-            Message::DraftTitle(title) => {
-                self.draft_title = title;
-                Task::none()
-            }
-            Message::DraftTime(time) => {
-                self.draft_time = time;
-                self.draft_bad_time = false;
-                Task::none()
-            }
-            Message::AddEntry => {
-                let title = self.draft_title.trim();
-                if !title.is_empty() {
-                    match agenda::parse_time(&self.draft_time) {
-                        Some(time) => {
-                            self.agenda.add(agenda::Entry {
-                                date: self.picked_day.unwrap_or(self.now.date_naive()),
-                                time,
-                                title: title.to_owned(),
-                                lead: None,
-                            });
-                            self.agenda.save();
-                            self.draft_title.clear();
-                            self.draft_time.clear();
-                        }
-                        None => self.draft_bad_time = true,
-                    }
-                }
-                Task::none()
-            }
-            Message::RemoveEntry(entry) => {
-                self.agenda.remove(&entry);
-                self.agenda.save();
-                Task::none()
-            }
-            Message::NotificationClicked => {
-                if let Some(n) = self.notifications.pop_front() {
-                    if matches!(n.icon, notifications::Icon::Mascot(..)) {
-                        // Aviso do Claude: volta para o terminal da sessão.
-                        fullscreen::focus(n.session_title, n.session_desktop);
-                    } else if let Some(entry) = n.desktop_entry {
-                        launch_app(&entry);
-                    }
-                }
-                if self.notifications.is_empty() {
-                    Task::none()
-                } else {
-                    self.arm_notification(NOTIFICATION_DURATION)
-                }
-            }
-            Message::NotificationReceived(n) => self.push_notification(n),
-            Message::NotificationExpired(seq) if seq == self.notification_seq => {
-                if self.hovered {
-                    // Mouse em cima: a pessoa está lendo.
-                    self.arm_notification(NOTIFICATION_HOVER_RECHECK)
-                } else {
-                    self.notifications.pop_front();
-                    if self.notifications.is_empty() {
-                        Task::none()
-                    } else {
-                        self.arm_notification(NOTIFICATION_DURATION)
-                    }
-                }
-            }
-            Message::NotificationExpired(_) => Task::none(),
-            Message::Fullscreen(windows) => {
-                self.focused = windows.focused;
-                let fullscreen = windows.fullscreen;
-                self.fullscreen = fullscreen;
-                self.hovered &= !fullscreen;
-                if fullscreen {
-                    self.close()
-                } else {
-                    Task::none()
-                }
-            }
-            Message::VolumeChanged(v) => self.on_volume(v),
-            Message::CameraChanged(apps) => {
-                self.camera = apps;
-                Task::none()
-            }
-            Message::EventExpired(seq) => {
-                if self.event.as_ref().is_some_and(|(_, s)| *s == seq) {
-                    self.event = None;
-                }
-                Task::none()
-            }
-            Message::Noop => Task::none(),
-        };
-        Task::batch([task, self.retarget()])
-    }
-
-    fn view(&self) -> Element<'_, Message> {
-        // Sem janela principal; tudo acontece em `view_window`.
-        widget::Space::new().into()
-    }
-
-    fn view_window(&self, id: SurfaceId) -> Element<'_, Message> {
-        if id != self.surface {
-            return widget::Space::new().into();
-        }
-
-        let (w, h) = self.anim.size();
-        let background = canvas(IslandShape {
-            width: w,
-            height: h,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        let mut layers = vec![background.into()];
-        // Crossfade: o conteúdo antigo sai enquanto o novo entra.
-        if let Some(old) = self.leaving {
-            let alpha = self.anim.fade_out() * self.coverage(old);
-            if alpha > 0.0 {
-                layers.push(self.content_layer(old, alpha));
-                if old.is_panel() {
-                    layers.push(self.tab_layer(old, alpha));
-                }
-            }
-        }
-        let alpha = self.anim.fade_in() * self.coverage(self.shown);
-        layers.push(self.content_layer(self.shown, alpha));
-        if self.shown.is_panel() {
-            // Trocando de página, as abas ficam acesas e paradas: só a página
-            // faz o fade.
-            let tabs = if self.leaving.is_none() { 1.0 } else { alpha };
-            layers.push(self.tab_layer(self.shown, tabs));
-        }
-        if self.output_menu && matches!(self.shown, Mode::Mixer | Mode::AudioSettings) {
-            layers.push(self.menu_layer(alpha));
-        }
-
-        let layers = Stack::with_children(layers)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        // Fechada: um clique em qualquer parte abre. (Notificações têm o
-        // próprio clique, que abre o app.)
-        let island: Element<'_, Message> = if self.open || self.shown == Mode::Notification {
-            layers.into()
-        } else {
-            mouse_area(layers)
-                .on_press(Message::Open)
-                .interaction(mouse::Interaction::Pointer)
-                .into()
-        };
-        // Arrastar arquivos para a ilha abre a bandeja. Pede cópia: a ilha só
-        // guarda o caminho, e "mover" deixaria a origem apagar o arquivo.
-        widget::dnd_destination(island, vec![tray::URI_LIST.into()])
-            .action(DndAction::Copy)
-            .preferred_action(DndAction::Copy)
-            .on_enter(|_, _, _| Message::TrayEnter)
-            .on_leave(|| Message::TrayLeave)
-            .on_finish(|_, data, _, _, _| Message::TrayDrop(data))
-            .into()
+        Ok(())
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let mut subs = vec![
-            Subscription::run(minute_ticks).map(|()| Message::MinuteTick),
-            Subscription::run(media::watch).map(Message::PlayersChanged),
-            Subscription::run(battery::watch).map(Message::BatteryChanged),
-            Subscription::run(volume::watch).map(Message::VolumeChanged),
-            Subscription::run(camera::watch).map(Message::CameraChanged),
-            Subscription::run(fullscreen::watch).map(Message::Fullscreen),
-            Subscription::run(notifications::watch).map(Message::NotificationReceived),
-            Subscription::run(claude::watch).map(Message::ClaudeChanged),
-            Subscription::run(codex::watch).map(Message::CodexChanged),
-            // A região de input da superfície é exatamente a ilha, então
-            // entrar/sair da superfície = entrar/sair da ilha. (O `mouse_area`
-            // do iced não detecta a saída quando o cursor deixa a superfície.)
-            event::listen_with(|event, _, _| match event {
-                iced::Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
-                iced::Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
-                // Foco foi para outra janela (clique fora) ou Esc: fecha.
-                // (Superfícies layer-shell emitem o evento de layer, não o de
-                // janela.)
-                iced::Event::PlatformSpecific(event::PlatformSpecific::Wayland(
-                    event::wayland::Event::Layer(event::wayland::LayerEvent::Unfocused, ..),
-                )) => Some(Message::Close),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                    ..
-                }) => Some(Message::Close),
-                _ => None,
-            }),
+        let events = iced::event::listen_with(|event, _, _| match event {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) => Some(Message::Escape),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            }) => Some(Message::Focus(modifiers.shift())),
+            Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+            Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
+            Event::Window(window::Event::FileHovered(_)) => Some(Message::TrayEnter),
+            Event::Window(window::Event::FilesHoveredLeft) => Some(Message::TrayLeave),
+            Event::Window(window::Event::FileDropped(paths)) => Some(Message::TrayDrop(paths)),
+            Event::Window(
+                window::Event::Rescaled(_) | window::Event::Resized(_) | window::Event::Moved(_),
+            ) => Some(Message::Layout),
+            Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
+            Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
+            _ => None,
+        });
+        let mut subscriptions = vec![
+            events,
+            Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
+            Subscription::run(crate::native::blocked_events).map(Message::Blocked),
+            Subscription::run(crate::native::outside_clicks).map(|()| Message::OutsideClick),
+            Subscription::run(media::watch).map(Message::Media),
+            Subscription::run(crate::claude::watch).map(Message::Claude),
+            Subscription::run(crate::codex::watch).map(Message::Codex),
         ];
-        // Timer: um tique por segundo, só enquanto corre.
-        if self.timer.is_some_and(|t| !t.paused()) {
-            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::TimerTick));
+        // Só com a bolinha: cada movimento remonta a tela, e sem ela não há o
+        // que separar.
+        if !self.open && self.bubble_kind.is_some() {
+            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    Some(Message::Cursor(position))
+                }
+                _ => None,
+            }));
         }
-        // Ondinhas: só redesenha enquanto o modo mídia mostra algo tocando.
-        if self.shown == Mode::Media && self.media.as_ref().is_some_and(|m| m.playing) {
-            subs.push(iced::time::every(WAVE_FRAME).map(|_| Message::WaveTick));
-        }
-        // Mascote: só anima enquanto aparece.
-        let mascot_shown = match self.shown {
-            Mode::Claude => self.mascot_pose().is_some(),
-            // Círculo do canto da tela inicial.
-            Mode::Expanded => self.timer.is_none() && self.agents.is_some(),
-            Mode::Compact => self.badge_pose().is_some() || !self.slimes().is_empty(),
-            Mode::Notification => self
-                .notifications
-                .front()
-                .is_some_and(|n| matches!(n.icon, notifications::Icon::Mascot(..))),
-            _ => false,
+        let agents_shown = if self.open {
+            self.page == Page::Agents && self.agents.pose().is_some()
+        } else {
+            !self.fullscreen
+                && !self.tucked()
+                && (matches!(self.notice, Some(Notice::Agent(_)))
+                    || (self.notice.is_none()
+                        && (self.compact_agents() || self.bubble_kind == Some(Bubble::Agents))
+                        && self.agents.compact_animating()))
         };
-        if mascot_shown {
-            subs.push(iced::time::every(mascot::FRAME).map(|_| Message::MascotTick));
+        if agents_shown {
+            subscriptions
+                .push(iced::time::every(crate::mascot::FRAME).map(|_| Message::MascotTick));
         }
-        // Ajustes de hardware: relê para refletir mudanças feitas por fora
-        // (ex.: no `alsamixer`).
-        if self.shown == Mode::Hardware {
-            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::AlsaTick));
+        if self.restoring {
+            subscriptions.push(iced::time::every(RESTORE_DELAY).map(|_| Message::Restore));
         }
-        // `Position` não emite sinal: consulta só enquanto a barra está visível.
-        if self.open && self.media.as_ref().is_some_and(|m| m.length.is_some()) {
-            subs.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::PositionTick));
+        if self.warm_up {
+            subscriptions.push(iced::time::every(WARM_UP).map(|_| Message::WarmedUp));
         }
-        if self.anim.running() {
-            subs.push(iced::window::frames().map(|(_, now)| Message::Frame(now)));
+        // O Windows não avisa a ilha sem callbacks COM: relê só com a aba à vista.
+        if self.open && matches!(self.page, Page::Mixer | Page::Media) {
+            subscriptions
+                .push(iced::time::every(Duration::from_secs(1)).map(|_| Message::MixerTick));
         }
-        Subscription::batch(subs)
+        if self.tray.close_pending {
+            subscriptions
+                .push(iced::time::every(TRAY_LEAVE_DELAY).map(|_| Message::TrayLeaveExpired));
+        }
+        if self.running() {
+            subscriptions.push(window::frames().map(|_| Message::Frame));
+        }
+        if self.media_linger.pending() || self.media_selection.pending() || self.seek_sent.is_some()
+        {
+            subscriptions
+                .push(iced::time::every(Duration::from_millis(100)).map(|_| Message::MediaTick));
+        } else if !self.fullscreen && self.player().is_some_and(|player| player.playing) {
+            // Rápido só com a onda à vista (mídia na pílula).
+            let interval = if !self.open && !self.tucked() && self.pill_media() {
+                Duration::from_millis(33)
+            } else {
+                Duration::from_secs(1)
+            };
+            subscriptions.push(iced::time::every(interval).map(|_| Message::MediaTick));
+        }
+        if let Some(notice) = &self.notice {
+            subscriptions
+                .push(iced::time::every(notice.duration()).map(|_| Message::NoticeExpired));
+        }
+        // Um tique por segundo, só enquanto corre (o fim se encerra no tique).
+        if self.timer.is_some_and(|timer| !timer.paused()) {
+            subscriptions.push(iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick));
+        } else if let Some(at) = self.calendar.next_alert(Local::now().naive_local()) {
+            // Perto do próximo aviso, um tique por segundo; longe, um por minuto.
+            let close = at - Local::now().naive_local() <= chrono::TimeDelta::seconds(61);
+            let every = Duration::from_secs(if close { 1 } else { 60 });
+            subscriptions.push(iced::time::every(every).map(|_| Message::Tick));
+        } else if self.open {
+            subscriptions.push(iced::time::every(Duration::from_secs(60)).map(|_| Message::Tick));
+        }
+        Subscription::batch(subscriptions)
+    }
+
+    fn view(&self, _window: window::Id) -> cosmic::Element<'_, Message> {
+        let (width, height) = self.anim.size();
+        let background = iced::widget::canvas(Island {
+            shape: self.shape(),
+            bubble: self.bubble_rect(),
+            neck: self.bubble_neck(),
+            // Recolhida, a linha fina fica inteira; escondendo para a tela
+            // cheia, esmaece junto com a altura.
+            alpha: crate::anim::smoothstep(
+                0.0,
+                if self.blocked && !self.fullscreen {
+                    TUCKED.1
+                } else {
+                    FADE_HEIGHT
+                },
+                height,
+            ),
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
+        // Conteúdo só aparece com a ilha quase do tamanho da página.
+        let coverage = |page: Page| {
+            let (w, h) = self.page_size(page);
+            crate::anim::smoothstep(0.85, 1.0, ((width + 8.0) / w).min((height + 8.0) / h))
+        };
+        let reveal = self.reveal_alpha();
+        // Fechada, a região da janela recorta o painel; 1/255 não aparece.
+        let warm = |alpha: f32| {
+            if self.warm_up && alpha == 0.0 {
+                1.0 / 255.0
+            } else {
+                alpha
+            }
+        };
+        // Troca de página como no COSMIC: a antiga sai (fade_out) enquanto a
+        // nova entra (fade_in); as abas ficam paradas.
+        if let Some(old) = self.leaving {
+            let alpha = reveal * self.anim.fade_out() * coverage(old);
+            if alpha > 0.0 {
+                layers.push(Self::centered(
+                    crate::view::page(self, old, alpha),
+                    self.page_size(old),
+                ));
+            }
+        }
+        let alpha = warm(reveal * coverage(self.page) * self.anim.fade_in());
+        if alpha > 0.0 {
+            layers.push(Self::centered(
+                crate::view::page(self, self.page, alpha),
+                self.panel_size(),
+            ));
+        }
+        // Abas pela menor página: crescendo para o calendário, elas não somem.
+        let tabs = warm(reveal * coverage(Page::Home));
+        if tabs > 0.0 {
+            layers.push(Self::centered(
+                crate::view::tabs(self, tabs),
+                self.panel_size(),
+            ));
+        }
+        // O aviso passa na frente do contador e do player, como no COSMIC.
+        if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {
+            let opacity = (1.0 - reveal)
+                * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+                * self.pill_alpha();
+            let content = match notice {
+                Notice::Timer(text) => crate::view::timer_notice(text, opacity),
+                Notice::Agenda(alert) => crate::view::agenda_notice(alert, opacity),
+                Notice::Agent(notice) => {
+                    crate::agents_panel::notice_view(&self.agents, notice, opacity)
+                }
+            };
+            layers.push(
+                container(content)
+                    .width(Length::Fill)
+                    .height(CLOSED.1)
+                    .align_x(iced::Alignment::Center)
+                    .align_y(iced::Alignment::Center)
+                    .into(),
+            );
+        } else if reveal < 1.0 && self.timer.is_some() {
+            layers.push(
+                container(crate::view::countdown(
+                    self,
+                    (1.0 - reveal)
+                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+                        * self.pill_alpha(),
+                ))
+                .width(Length::Fill)
+                // Altura atual: no hover (38 px) continua centrado.
+                .height(height)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if reveal < 1.0 && self.notice.is_none() && self.pill_media() {
+            layers.push(
+                container(crate::view::compact_player(
+                    self,
+                    (1.0 - reveal)
+                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+                        * self.pill_alpha(),
+                ))
+                .width(Length::Fill)
+                // Faixa fixa da ilha fechada: no hover ela cresce para baixo e
+                // o conteúdo não se mexe.
+                .height(CLOSED.1)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if reveal < 1.0 && self.notice.is_none() && self.compact_agents() {
+            layers.push(
+                container(crate::agents_panel::compact(
+                    &self.agents,
+                    (1.0 - reveal)
+                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+                        * self.pill_alpha(),
+                ))
+                .width(Length::Fill)
+                .height(CLOSED.1)
+                .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if reveal < 1.0
+            && self.timer.is_none()
+            && self.notice.is_none()
+            && self.compact_media().is_none()
+            && !self.agents.compact_active()
+            && !self.tray.files.items.is_empty()
+        {
+            layers.push(
+                container(crate::view::compact_tray(
+                    self,
+                    (1.0 - reveal)
+                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+                        * self.pill_alpha(),
+                ))
+                .width(Length::Fill)
+                .height(CLOSED.1)
+                .align_x(iced::Alignment::Center)
+                .into(),
+            );
+        }
+        if let (Some(kind), Some((x0, side))) = (self.bubble_kind, self.bubble_rect()) {
+            // Pelo canto, o conteúdo vai junto e some só ao chegar.
+            let alpha = if self.bubble_travel && self.travel_open {
+                // Aparece conforme fica para fora da ilha.
+                let shape = self.shape();
+                let edge = ((SURFACE.width - shape.width) / 2.0).round() + shape.width;
+                crate::anim::smoothstep(0.3, 1.0, (x0 + side - edge) / side)
+            } else if self.travel_edge {
+                // Saindo da borda da ilha: aparece conforme sai de dentro dela.
+                crate::anim::smoothstep(0.4, 0.9, self.bubble_progress())
+            } else {
+                crate::anim::smoothstep(0.0, 0.3, self.bubble_progress())
+            };
+            let alpha = if self.art_morph.is_some() { 0.0 } else { alpha };
+            let (content, page) = match kind {
+                Bubble::Media => (crate::view::bubble_media(self, alpha), Page::Media),
+                Bubble::Agents => (
+                    crate::agents_panel::bubble(&self.agents, alpha),
+                    Page::Agents,
+                ),
+            };
+            let content = container(content).center(side);
+            // Aberta, ela só está entrando na ilha: o clique é das abas embaixo.
+            let content: cosmic::Element<'_, Message> = if self.open {
+                content.into()
+            } else {
+                mouse_area(content)
+                    .on_press(Message::OpenAt(page))
+                    .interaction(mouse::Interaction::Pointer)
+                    .into()
+            };
+            layers.push(
+                container(content)
+                    .padding(
+                        iced::Padding::ZERO
+                            .left(x0)
+                            .top(((BUBBLE.max(side) - side) / 2.0).round()),
+                    )
+                    .into(),
+            );
+        }
+        if let Some((x0, y0, side)) = self.art_morph_rect() {
+            layers.push(
+                container(crate::view::morph_art(self, side))
+                    .padding(iced::Padding::ZERO.left(x0).top(y0))
+                    .into(),
+            );
+        }
+        let surface = mouse_area(stack(layers));
+        if self.open {
+            surface.into()
+        } else {
+            surface
+                .on_press(Message::Toggle)
+                .interaction(mouse::Interaction::Pointer)
+                .into()
+        }
     }
 }

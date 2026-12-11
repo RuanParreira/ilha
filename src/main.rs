@@ -1,49 +1,95 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(windows)]
+#[allow(dead_code)]
 mod agenda;
+#[cfg(windows)]
+#[allow(dead_code)]
 mod agents;
-mod alsa;
+#[cfg(windows)]
+mod agents_panel;
+#[cfg(windows)]
+#[allow(dead_code)]
 mod anim;
+#[cfg(windows)]
 mod app;
-mod battery;
+#[cfg(windows)]
+mod audio;
+#[cfg(windows)]
+#[allow(dead_code)]
 mod calendar;
-mod camera;
+#[cfg(windows)]
+mod calendar_panel;
+#[cfg(windows)]
 mod claude;
+#[cfg(windows)]
 mod codex;
-mod fullscreen;
+#[cfg(windows)]
+mod ds;
+#[cfg(windows)]
+mod file_drag;
+#[cfg(windows)]
+mod instance;
+#[cfg(windows)]
+mod lasso;
+#[cfg(windows)]
+mod marquee;
+#[cfg(windows)]
+#[allow(dead_code)]
 mod mascot;
+#[cfg(windows)]
 mod media;
+#[cfg(windows)]
 mod meter;
-mod notifications;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+#[allow(dead_code)]
 mod pets;
+#[cfg(windows)]
 mod shape;
+#[cfg(windows)]
+mod time_hint;
+#[cfg(windows)]
 mod timer;
+#[cfg(windows)]
+mod todo;
+#[cfg(windows)]
 mod tray;
-mod volume;
+#[cfg(windows)]
+#[allow(dead_code)]
+mod tray_core;
+#[cfg(windows)]
+mod view;
+#[cfg(windows)]
 mod wave;
 
-use std::process::{Command, Stdio};
+#[cfg(windows)]
+fn main() {
+    // Sem console no release: sem isso um pânico fecha a ilha sem aviso.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        static SHOWN: std::sync::Once = std::sync::Once::new();
+        SHOWN.call_once(|| native::show_error(&format!("Erro inesperado: {info}")));
+    }));
+    if let Err(err) = run() {
+        native::show_error(&err.to_string());
+        std::process::exit(1);
+    }
+}
 
-use tracing_subscriber::EnvFilter;
-
-fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn,ilha=info")),
-        )
-        .init();
-
+#[cfg(windows)]
+fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(_instance) = instance::acquire()? else {
+        return Ok(());
+    };
     app::run()?;
     Ok(())
 }
 
-/// Roda um comando sem esperar por ele. Não depende de estar dentro do
-/// runtime do tokio (pode ser chamado do `update`) e espera o filho numa
-/// thread para não deixar processo zumbi.
-pub fn spawn_detached(cmd: &mut Command) -> std::io::Result<()> {
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || child.wait());
-    Ok(())
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("Este aplicativo requer Windows. Para COSMIC, use o pacote ilha.");
+    std::process::exit(1);
 }

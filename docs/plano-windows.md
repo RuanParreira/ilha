@@ -1,5 +1,9 @@
 # Portabilidade da Ilha para Windows
 
+> Registro histórico do port. A versão COSMIC citada aqui foi removida do
+> repositório e fica guardada na tag `cosmic-final`; os módulos que eram
+> compartilhados agora estão em `src`.
+
 ## Andamento
 
 Primeiro incremento: workspace com pacote Windows separado, mesma revisão de

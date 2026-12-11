@@ -347,12 +347,12 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .class(cosmic::theme::Button::Transparent)
         .into(),
         chevron(
-            include_bytes!("../../../data/icons/ilha-chevron-left-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-chevron-left-symbolic.svg"),
             Message::CalendarMonth(-1),
             alpha,
         ),
         chevron(
-            include_bytes!("../../../data/icons/ilha-chevron-right-symbolic.svg"),
+            include_bytes!("../assets/icons/ilha-chevron-right-symbolic.svg"),
             Message::CalendarMonth(1),
             alpha,
         ),
@@ -498,7 +498,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 column::with_children(vec![
                     {
                         let mut handle = icon::from_svg_bytes(include_bytes!(
-                            "../../../data/icons/ilha-calendar-symbolic.svg"
+                            "../assets/icons/ilha-calendar-symbolic.svg"
                         ));
                         handle.symbolic = true;
                         handle
@@ -653,12 +653,10 @@ fn event_card(entry: &agenda::Entry, alpha: f32) -> Element<'_, Message> {
 fn composer(state: &State, alpha: f32) -> Element<'_, Message> {
     let timed = !state.draft_time.is_empty();
     let clock = button::custom(
-        icon::from_svg_bytes(include_bytes!(
-            "../../../data/icons/ilha-timer-symbolic.svg"
-        ))
-        .icon()
-        .size(14)
-        .opacity(if timed { 0.95 } else { 0.45 } * alpha),
+        icon::from_svg_bytes(include_bytes!("../assets/icons/ilha-timer-symbolic.svg"))
+            .icon()
+            .size(14)
+            .opacity(if timed { 0.95 } else { 0.45 } * alpha),
     )
     .padding(5)
     .on_press(Message::CalendarTimeToggle)

@@ -453,7 +453,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
             plan.push(
                 column::with_children(vec![
                     crate::view::tinted_icon(
-                        include_bytes!("../../../data/icons/ilha-gauge-symbolic.svg"),
+                        include_bytes!("../assets/icons/ilha-gauge-symbolic.svg"),
                         24,
                         white(crate::ds::INK_FAINT),
                         alpha,
