@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.93"
 description = "Uma ilha dinâmica para o COSMIC desktop"
+license = "GPL-3.0-only"
 
 [workspace]
 members = ["apps/ilha-windows"]

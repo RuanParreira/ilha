@@ -43,8 +43,9 @@ barra fina quando há mais itens do que cabem. Falhas de leitura ou gravação
 aparecem na tela e preservam os dados.
 A aba **Tarefas** guarda uma lista simples: Enter no campo adiciona no topo,
 o marcador conclui e o **×** remove. O resumo mostra pendentes e progresso;
-**Limpar feitas** tira as concluídas e **Limpar tudo** pede um segundo
-clique para confirmar. A lista fica em `%LOCALAPPDATA%\Ilha\tarefas.json`.
+**Limpar feitas** aparece com duas ou mais concluídas e as tira; sem elas,
+**Limpar tudo** aparece com cinco ou mais tarefas e pede um segundo clique
+para confirmar. A lista fica em `%LOCALAPPDATA%\Ilha\tarefas.json`.
 O timer local permite pausar, retomar, cancelar e usar pomodoro; ao recolher,
 a contagem permanece visível. O término usa o som de lembrete do Windows.
 O player usa as sessões de mídia do Windows: faixa, artista, álbum, capa,
@@ -73,15 +74,16 @@ item sai da lista, e cancelar o arrasto o mantém. Um clique marca o item; arras
 de um espaço vazio da bandeja desenha um retângulo e marca os cartões que ele
 cobre, como na área de trabalho (clique no vazio desmarca); arrastar um item marcado leva todos os
 marcados juntos. Depois de soltar, a ilha continua aberta enquanto sobrar
-item e fecha com um clique fora dela. **×** e **Limpar** retiram somente
+item e fecha com um clique fora dela. **×** e **Limpar** (que aparece com
+cinco ou mais itens) retiram somente
 referências, sem apagar os arquivos. Itens cujo
 arquivo foi apagado ou movido fora da ilha saem da lista ao abri-la. Anexos
 virtuais sem caminho de arquivo local ainda não são aceitos.
 A aba **Mixer** mostra o volume geral, o nome da saída padrão e uma linha
 por app tocando som agora, com slider e mudo. Sessões do mesmo app viram uma
 linha só; os sons do sistema ficam de fora. A ilha relê o estado a cada
-segundo, só com a aba aberta. Trocar a saída padrão ainda não é possível
-pela ilha.
+segundo, só com a aba aberta. Os chips de saída trocam o dispositivo de som
+padrão do Windows.
 A aba **Agents** aparece quando há logs do Claude Code ou do Codex neste
 computador (`%USERPROFILE%\.claude` e `%USERPROFILE%\.codex`). Ela mostra o
 mascote com o que o agente está fazendo, um pet por sessão quando há várias, os tokens de
@@ -277,3 +279,13 @@ precisando dos hooks. O clique foca o aplicativo, sem selecionar a conversa.
 fornece histórico local de tokens nem eventos de hooks equivalentes aos do
 Claude Code. Manter o aplicativo aberto não conta como atividade. Sessões
 Code remotas/cloud também não são cobertas por esses arquivos locais.
+
+## Licença
+
+Código sob a [GPL-3.0](LICENSE): você pode usar, estudar, modificar e
+redistribuir, inclusive versões alteradas, desde que elas sigam sob a GPL-3.0
+com o código-fonte disponível. A fonte Poppins segue a própria licença, a
+[OFL](data/fonts/poppins/OFL.txt).
+
+O nome **Ilha** e o ícone do projeto não fazem parte da licença: versões
+modificadas distribuídas por terceiros devem usar outro nome e outro ícone.

@@ -2,8 +2,7 @@
 
 Os valores e as peças ficam em `apps/ilha-windows/src/ds.rs`. As páginas usam
 esses nomes em vez de números soltos, para todas terem o mesmo respiro, os
-mesmos cantos e os mesmos tons. Prints das telas anteriores ao redesign ficam
-em `docs/legacy/`.
+mesmos cantos e os mesmos tons.
 
 ## Estrutura de uma página
 
