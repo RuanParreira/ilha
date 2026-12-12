@@ -40,6 +40,9 @@ const LIMITS_TAIL: chrono::TimeDelta = chrono::TimeDelta::minutes(15);
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 /// Mascote da ilha fechada (40×26 px).
 const MASCOT_SMALL: f32 = 2.0;
+/// Recuo do mascote na pílula: o corpo começa uma coluna (2 px) depois, então
+/// fica a 8 px da ponta, como o aro do timer.
+pub(crate) const PILL_PET_INSET: f32 = 6.0;
 /// Pet da bolinha: só o corpo (colunas 0..12 do desenho; o balão de ação
 /// fica de fora). Escala inteira: fracionária borra ou deforma o pixel art.
 const BUBBLE_SCALE: f32 = MASCOT_SMALL;
@@ -62,6 +65,8 @@ pub struct State {
     chosen: bool,
     limits_fetching: bool,
     limits_at: Option<Instant>,
+    /// Por que a última consulta não trouxe os limites.
+    unavailable: Option<claude::Unavailable>,
     petted: Option<Instant>,
     /// Relógio das animações do mascote (dá a volta a cada hora).
     mascot_t: f32,
@@ -97,6 +102,7 @@ impl Default for State {
             chosen: false,
             limits_fetching: false,
             limits_at: None,
+            unavailable: None,
             petted: None,
             mascot_t: 0.0,
             start: Instant::now(),
@@ -167,11 +173,15 @@ impl State {
         self.petted = Some(Instant::now());
     }
 
-    pub fn limits_fetched(&mut self, limits: Option<Limits>) {
+    pub fn limits_fetched(&mut self, limits: Result<Limits, claude::Unavailable>) {
         self.limits_fetching = false;
-        // Falhou: mantém o último valor conhecido.
-        if limits.is_some() {
-            self.limits = limits;
+        self.unavailable = limits.as_ref().err().copied();
+        match limits {
+            Ok(limits) => self.limits = Some(limits),
+            // Sem login, o último valor conhecido só esconderia o motivo.
+            Err(claude::Unavailable::Login) => self.limits = None,
+            // Outra falha: mantém o último valor conhecido.
+            Err(_) => {}
         }
     }
 
@@ -280,6 +290,23 @@ impl State {
     /// Algum agente tem algo para mostrar na ilha fechada.
     pub fn compact_active(&self) -> bool {
         self.compact_pose().is_some() || self.has_slimes()
+    }
+
+    /// Traço da linha recolhida: âmbar pedindo aprovação, senão a cor do
+    /// agente; pulsa enquanto o mascote anima.
+    pub fn tucked_mark(&self) -> Option<(Color, bool, bool)> {
+        let stats = self.combined.as_ref().filter(|_| self.compact_active())?;
+        let color = if stats.waiting {
+            crate::ds::AMBER
+        } else {
+            mascot::body_color(stats.provider)
+        };
+        Some((color, stats.waiting, self.compact_animating()))
+    }
+
+    /// Relógio do mascote (s, dá a volta a cada hora).
+    pub fn clock(&self) -> f32 {
+        self.mascot_t
     }
 
     /// A ilha fechada precisa animar: dormindo (limite esgotado, por horas)
@@ -447,6 +474,17 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 && (state.limits_fetching || state.limits_at.is_none())
             {
                 "consultando…"
+            } else if state.selected == Provider::Claude
+                && state.unavailable == Some(claude::Unavailable::NoCli)
+            {
+                "requer o Claude Code CLI"
+            } else if state.selected == Provider::Claude
+                && state.unavailable == Some(claude::Unavailable::Login)
+            {
+                "faça login: claude auth login"
+            } else if state.selected == Provider::Codex {
+                // Vêm dos logs do Codex; depois do reset, o último valor já não vale.
+                "aparecem ao usar o Codex"
             } else {
                 "indisponíveis no momento"
             };
@@ -504,6 +542,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
             accent
         };
         text::heading(label)
+            .size(crate::ds::TEXT_BODY)
             .class(cosmic::theme::Text::Color(color))
             .ellipsize(ONE_LINE)
     } else if let Some(limits) = exhausted {
@@ -518,6 +557,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 |r| format!("dormindo até {}", claude::fmt_when(r, now)),
             );
         text::heading(until)
+            .size(crate::ds::TEXT_BODY)
             .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
             .ellipsize(ONE_LINE)
     } else {
@@ -526,6 +566,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
             Pose::Napping => "cochilando",
             _ => "parado",
         })
+        .size(crate::ds::TEXT_BODY)
         .class(cosmic::theme::Text::Color(white(0.95 * alpha)))
     };
     let project = stats.session.as_ref().map_or_else(
@@ -960,7 +1001,7 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
         items.push(
             container(
                 text::caption(turn.project.clone())
-                    .size(12)
+                    .size(crate::ds::TEXT_LABEL)
                     .ellipsize(ONE_LINE)
                     .class(cosmic::theme::Text::Color(Color {
                         a: 0.55 * alpha,
@@ -971,20 +1012,18 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
             .into(),
         );
         items.push(
-            container(
-                text::caption("·")
-                    .size(12)
-                    .class(cosmic::theme::Text::Color(Color {
-                        a: 0.5 * alpha,
-                        ..Color::WHITE
-                    })),
-            )
+            container(text::caption("·").size(crate::ds::TEXT_LABEL).class(
+                cosmic::theme::Text::Color(Color {
+                    a: 0.3 * alpha,
+                    ..Color::WHITE
+                }),
+            ))
             .padding([0, 4])
             .into(),
         );
         items.push(
             text::caption(elapsed)
-                .size(12)
+                .size(crate::ds::TEXT_LABEL)
                 .font(cosmic::font::mono())
                 .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
                 .into(),
@@ -993,7 +1032,10 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
     row::with_children(items)
         .spacing(4)
         .width(320)
-        .padding([0, 16])
+        .padding(cosmic::iced::Padding {
+            left: PILL_PET_INSET,
+            ..crate::ds::pill_padding(0.0)
+        })
         .align_y(Alignment::Center)
         .into()
 }
@@ -1140,13 +1182,13 @@ pub fn notice_view<'a>(state: &State, notice: &'a Notice, alpha: f32) -> Element
             &notice.key,
         ),
         text::body(notice.summary.as_str())
-            .size(13)
+            .size(crate::ds::TEXT_BODY)
             .ellipsize(ONE_LINE)
             .class(cosmic::theme::Text::Color(white(alpha)))
             .width(Length::Fill)
             .into(),
         text::caption(notice.project.as_str())
-            .size(11)
+            .size(crate::ds::TEXT_SMALL)
             .ellipsize(ONE_LINE)
             .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
             .into(),

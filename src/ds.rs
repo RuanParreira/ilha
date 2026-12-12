@@ -45,10 +45,40 @@ pub const GAP: f32 = 10.0;
 pub const RADIUS_CARD: f32 = 14.0;
 pub const RADIUS_TILE: f32 = 12.0;
 
-// Tamanhos de texto.
+// Tamanhos de texto, do maior ao menor.
+/// Número grande do dia na agenda.
+pub const TEXT_DISPLAY: u16 = 28;
+/// Números dos atalhos de tempo.
+pub const TEXT_NUMBER: u16 = 16;
 pub const TEXT_TITLE: u16 = 15;
+/// Números em destaque dentro de cartões (dias da semana, contagem).
+pub const TEXT_EMPHASIS: u16 = 14;
 pub const TEXT_BODY: u16 = 13;
+/// Rótulos e linhas de apoio.
+pub const TEXT_LABEL: u16 = 12;
 pub const TEXT_SMALL: u16 = 11;
+/// Unidades e notas mínimas ("min", inicial do app, erro da mídia).
+pub const TEXT_TINY: u16 = 10;
+
+/// Altura da pílula fechada e recuo do conteúdo à direita dela.
+pub const PILL_HEIGHT: f32 = 32.0;
+pub const PILL_RIGHT: f32 = 16.0;
+
+/// Recuo à esquerda de um ícone de `lead` px na pílula: o mesmo de cima e de
+/// baixo, para a capa ou o aro ficarem concêntricos com a ponta da pílula.
+pub const fn pill_inset(lead: f32) -> f32 {
+    (PILL_HEIGHT - lead) / 2.0
+}
+
+/// Padding da faixa de conteúdo da pílula, com o ícone da esquerda em `lead`.
+pub fn pill_padding(lead: f32) -> cosmic::iced::Padding {
+    cosmic::iced::Padding {
+        top: 0.0,
+        right: PILL_RIGHT,
+        bottom: 0.0,
+        left: pill_inset(lead),
+    }
+}
 
 pub fn white(alpha: f32) -> Color {
     Color::from_rgba(1.0, 1.0, 1.0, alpha)

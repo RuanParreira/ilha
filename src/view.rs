@@ -25,6 +25,10 @@ fn tray_content(count: usize) -> f32 {
 fn tray_view(count: usize) -> f32 {
     tray_content(count.min(TRAY_SHOWN))
 }
+/// Capa da música na pílula fechada.
+pub(crate) const PILL_ART: f32 = 20.0;
+/// Capa na bolinha: um pouco menor que a da pílula, que ali parecia cheia.
+pub(crate) const BUBBLE_ART: f32 = 18.0;
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 
 fn label(value: impl Into<String>, size: u16, color: Color) -> Element<'static, Message> {
@@ -187,7 +191,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             )
         } else {
             text::body(format!("{done}/{total}"))
-                .size(14)
+                .size(crate::ds::TEXT_EMPHASIS)
                 .font(cosmic::font::semibold())
                 .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
                 .into()
@@ -314,7 +318,7 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     if let Some(error) = &todo.error {
         right.push(
             text::caption(error)
-                .size(11)
+                .size(crate::ds::TEXT_SMALL)
                 .class(cosmic::theme::Text::Color(Color::from_rgba(
                     1.0, 0.4, 0.4, alpha,
                 )))
@@ -384,7 +388,7 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                         .class(cosmic::theme::Text::Color(white(alpha)))
                         .into(),
                     text::caption("Geral")
-                        .size(11)
+                        .size(crate::ds::TEXT_SMALL)
                         .class(cosmic::theme::Text::Color(dim))
                         .width(Length::Fill)
                         .into(),
@@ -398,7 +402,7 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .spacing(4)
             .into(),
             text::caption("Saída")
-                .size(11)
+                .size(crate::ds::TEXT_SMALL)
                 .class(cosmic::theme::Text::Color(dim))
                 .into(),
             // Até duas linhas de chips; com mais saídas, o resto rola.
@@ -431,14 +435,14 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             row::with_children(vec![
                 app_icon(icon, &app.name, alpha),
                 text::body(&app.name)
-                    .size(13)
+                    .size(crate::ds::TEXT_BODY)
                     .class(cosmic::theme::Text::Color(white(alpha)))
                     .ellipsize(ONE_LINE)
                     .width(104)
                     .into(),
                 volume_slider(target.clone(), percent, 4.0, alpha),
                 text::caption(format!("{percent}%"))
-                    .size(11)
+                    .size(crate::ds::TEXT_SMALL)
                     .class(cosmic::theme::Text::Color(white(0.5 * alpha)))
                     .width(32)
                     .align_x(Alignment::End)
@@ -498,7 +502,7 @@ fn output_chip(output: &crate::audio::Output, alpha: f32) -> Element<'_, Message
     let ink = if current { Color::BLACK } else { white(0.7) };
     let glyph = tinted_icon(svg, 12, ink, alpha);
     let name = text::caption(&output.short)
-        .size(11)
+        .size(crate::ds::TEXT_SMALL)
         .class(cosmic::theme::Text::Color(Color {
             a: ink.a * alpha,
             ..ink
@@ -578,7 +582,7 @@ fn app_icon(
                     .to_uppercase()
                     .to_string(),
             )
-            .size(10)
+            .size(crate::ds::TEXT_TINY)
             .class(cosmic::theme::Text::Color(white(0.8 * alpha))),
         )
         .center_x(Length::Fixed(18.0))
@@ -863,7 +867,7 @@ fn task_title(title: &str, done: bool, alpha: f32) -> Element<'_, Message> {
     let ink = white(if done { 0.35 } else { 0.95 } * alpha);
     if !done {
         return text::body(title)
-            .size(13)
+            .size(crate::ds::TEXT_BODY)
             .class(cosmic::theme::Text::Color(ink))
             .ellipsize(ONE_LINE)
             .width(Length::Fill)
@@ -884,9 +888,11 @@ fn task_title(title: &str, done: bool, alpha: f32) -> Element<'_, Message> {
     .padding(cosmic::iced::padding::top(1))
     .center_y(Length::Fill);
     container(cosmic::iced::widget::stack(vec![
+        // Uma linha só, como a pendente: quebrando, o risco ficava embaixo da primeira.
         text::body(title)
-            .size(13)
+            .size(crate::ds::TEXT_BODY)
             .class(cosmic::theme::Text::Color(ink))
+            .ellipsize(ONE_LINE)
             .into(),
         strike.into(),
     ]))
@@ -1064,7 +1070,7 @@ fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     if let Some(error) = &ilha.tray.error {
         content.push(
             text::caption(error)
-                .size(11)
+                .size(crate::ds::TEXT_SMALL)
                 .class(cosmic::theme::Text::Color(white(0.65 * alpha)))
                 .ellipsize(ONE_LINE)
                 .into(),
@@ -1213,7 +1219,7 @@ pub fn compact_tray(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
     ])
     .spacing(4)
     .width(320)
-    .padding([0, 16])
+    .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
 }
@@ -1240,7 +1246,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             };
             let number = container(
                 text::body(day.day().to_string())
-                    .size(14)
+                    .size(crate::ds::TEXT_EMPHASIS)
                     .font(if is_today {
                         cosmic::font::semibold()
                     } else {
@@ -1440,7 +1446,7 @@ fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static
 /// Capa voando da bolinha/pílula até a da Música: o raio passa aos poucos do
 /// das capas pequenas para o da grande, sem o degrau de `art` nos 40 px.
 pub fn morph_art(ilha: &Ilha, size: f32) -> Element<'static, Message> {
-    let t = ((size - 16.0) / (MEDIA_ART - 16.0)).clamp(0.0, 1.0);
+    let t = ((size - BUBBLE_ART) / (MEDIA_ART - BUBBLE_ART)).clamp(0.0, 1.0);
     let radius = size * (0.3 + (22.0 / 112.0 - 0.3) * t);
     rounded_art(ilha.player(), size, radius, 1.0)
 }
@@ -1594,7 +1600,7 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                     .cloned()
                     .unwrap_or_default(),
             )
-            .size(11)
+            .size(crate::ds::TEXT_SMALL)
             .class(cosmic::theme::Text::Color(white(0.55 * alpha)))
             .ellipsize(ONE_LINE)
             .width(Length::Fill)
@@ -1678,7 +1684,7 @@ fn home_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     if let Some(error) = ilha.media.as_ref().and_then(|update| update.error.as_ref()) {
         details.push(
             text::caption(error)
-                .size(10)
+                .size(crate::ds::TEXT_TINY)
                 .class(cosmic::theme::Text::Color(white(0.6 * alpha)))
                 .ellipsize(ONE_LINE)
                 .into(),
@@ -1723,7 +1729,7 @@ fn media_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         column::with_children(vec![
             crate::marquee::title(player.display_title(), 17, alpha),
             text::body(subtitle)
-                .size(12)
+                .size(crate::ds::TEXT_LABEL)
                 .line_height(1.2)
                 .class(cosmic::theme::Text::Color(white(ds::INK_DIM * alpha)))
                 .ellipsize(ONE_LINE)
@@ -1868,7 +1874,7 @@ fn player_selector<'a>(
             row::with_children(vec![
                 switch.into(),
                 text::caption(&player.app_name)
-                    .size(11)
+                    .size(crate::ds::TEXT_SMALL)
                     .class(cosmic::theme::Text::Color(white(0.6 * alpha)))
                     .ellipsize(ONE_LINE)
                     .width(Length::Fill)
@@ -2005,12 +2011,20 @@ fn media_progress(fraction: f32, alpha: f32) -> Element<'static, Message> {
 }
 
 /// Capa na bolinha ao lado da ilha fechada (a pílula está com o timer).
-/// Lado múltiplo de 4: o iced reduz a imagem para o múltiplo de 4 acima e
-/// trunca a posição nessa escala; com 18 px a capa subia ~0,7 px.
+/// Com lado fora do múltiplo de 4, o iced reduz a imagem para o múltiplo de 4
+/// acima e trunca a posição nessa escala: a capa de 18 subia 1 px. Numa caixa
+/// 2 px mais alta, encostada embaixo, ela desce esse 1 px e fica centrada.
 pub fn bubble_media(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
     // Pausada, a mídia sai da bolinha; enquanto ela some, mostra a capa do
     // player pausado, não o ícone genérico.
-    art(ilha.compact_media().or_else(|| ilha.player()), 16.0, alpha)
+    container(art(
+        ilha.compact_media().or_else(|| ilha.player()),
+        BUBBLE_ART,
+        alpha,
+    ))
+    .height(BUBBLE_ART + 2.0)
+    .align_y(Alignment::End)
+    .into()
 }
 
 pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
@@ -2027,7 +2041,7 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         // Voando para a capa grande da Música, a cópia que voa toma o lugar.
         art(
             Some(player),
-            20.0,
+            PILL_ART,
             if ilha.art_morphing() { 0.0 } else { alpha },
         ),
         widget::Space::new().width(Length::Fill).into(),
@@ -2041,13 +2055,13 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .into(),
     ])
     .width(320)
-    .padding([0, 16])
+    .padding(ds::pill_padding(PILL_ART))
     .align_y(Alignment::Center)
     .into()
 }
 
 /// Azul no timer e no foco; verde na pausa do pomodoro.
-fn timer_color(kind: timer::Kind) -> Color {
+pub(crate) fn timer_color(kind: timer::Kind) -> Color {
     if kind == timer::Kind::Break {
         GREEN
     } else {
@@ -2180,13 +2194,13 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             ds::tile(
                 column::with_children(vec![
                     text::body(minutes.to_string())
-                        .size(16)
+                        .size(crate::ds::TEXT_NUMBER)
                         .line_height(1.2)
                         .font(cosmic::font::semibold())
                         .class(cosmic::theme::Text::Color(white(ds::INK * alpha)))
                         .into(),
                     text::body("min")
-                        .size(10)
+                        .size(crate::ds::TEXT_TINY)
                         .line_height(1.2)
                         .class(cosmic::theme::Text::Color(dim))
                         .into(),
@@ -2296,10 +2310,14 @@ pub fn countdown(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
         .height(16)
         .into(),
         widget::Space::new().width(Length::Fill).into(),
-        label(timer::fmt(timer.left(now)), 14, Color { a: alpha, ..color }),
+        label(
+            timer::fmt(timer.left(now)),
+            ds::TEXT_EMPHASIS,
+            Color { a: alpha, ..color },
+        ),
     ])
     .width(320)
-    .padding([0, 16])
+    .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
 }
@@ -2314,10 +2332,10 @@ pub fn timer_notice(text: &str, alpha: f32) -> Element<'static, Message> {
             alpha,
         ),
         widget::Space::new().width(Length::Fill).into(),
-        label(text, 14, white(alpha)),
+        label(text, ds::TEXT_EMPHASIS, white(alpha)),
     ])
     .width(320)
-    .padding([0, 16])
+    .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
 }
@@ -2339,16 +2357,16 @@ pub fn agenda_notice(
             alpha,
         ),
         text::body(title.to_owned())
-            .size(13)
+            .size(crate::ds::TEXT_BODY)
             .ellipsize(ONE_LINE)
             .class(cosmic::theme::Text::Color(white(alpha)))
             .width(Length::Fill)
             .into(),
-        label(when, 11, Color { a: alpha, ..BLUE }),
+        label(when, ds::TEXT_SMALL, Color { a: alpha, ..BLUE }),
     ])
     .spacing(10)
     .width(320)
-    .padding([0, 16])
+    .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
 }
@@ -2463,7 +2481,7 @@ pub(crate) fn field<'a>(
     };
     widget::text_input(placeholder, value)
         .on_input(on_input)
-        .size(13)
+        .size(crate::ds::TEXT_BODY)
         .padding([7, 4])
         .style(cosmic::theme::TextInput::Custom {
             active: Box::new(move |_| look(false)),

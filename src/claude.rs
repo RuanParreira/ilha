@@ -353,8 +353,15 @@ impl Tracker {
     }
 
     fn read_new(&mut self, path: &Path) {
-        let Ok(mut file) = File::open(path) else {
-            return;
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            // Log apagado (o Claude Code limpa os antigos): esquece o arquivo,
+            // senão a lista só cresceria com a ilha semanas no ar.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.files.remove(path);
+                return;
+            }
+            Err(_) => return,
         };
         let len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let state = self.files.entry(path.to_owned()).or_default();
@@ -1042,8 +1049,8 @@ impl Limits {
 /// consulta a conta com o login dele; a ilha não toca na credencial nem na
 /// rede. `/usage` é um comando local, não manda mensagem ao modelo, e
 /// `--no-session-persistence` evita um log novo (que pareceria atividade).
-pub async fn fetch_limits() -> Option<Limits> {
-    let home = std::env::home_dir()?;
+pub async fn fetch_limits() -> Result<Limits, Unavailable> {
+    let home = std::env::home_dir().ok_or(Unavailable::Other)?;
     // O instalador nativo põe o `claude` em `~/.local/bin`, que nem sempre
     // está no PATH da ilha.
     let local = home.join(".local/bin/claude.exe");
@@ -1059,7 +1066,7 @@ pub async fn fetch_limits() -> Option<Limits> {
     } else {
         "claude".into()
     };
-    let mut cmd = tokio::process::Command::new(program);
+    let mut cmd = tokio::process::Command::new(&program);
     // Sem hooks: senão o `SessionEnd` do usuário marcava esta consulta como
     // uma sessão encerrada (e aparecia um slime se despedindo).
     cmd.args([
@@ -1078,22 +1085,60 @@ pub async fn fetch_limits() -> Option<Limits> {
         Ok(Ok(out)) if out.status.success() => out,
         Ok(Ok(out)) => {
             tracing::warn!(status = ?out.status, "`claude /usage` falhou");
-            return None;
+            return Err(why_unavailable(&program).await);
+        }
+        // Só o Claude Desktop (sem o CLI): o `claude.exe` dele muda de pasta a
+        // cada versão e tem outro login, então não serve para a consulta.
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::info!("Claude Code CLI não instalado");
+            return Err(Unavailable::NoCli);
         }
         Ok(Err(err)) => {
             tracing::warn!(?err, "não consegui rodar `claude`");
-            return None;
+            return Err(Unavailable::Other);
         }
         Err(_) => {
             tracing::warn!("`claude /usage` demorou demais");
-            return None;
+            return Err(Unavailable::Other);
         }
     };
-    let limits = parse_limits(&String::from_utf8_lossy(&output.stdout), Local::now());
-    if limits.is_none() {
-        tracing::info!("`claude /usage` sem limites (conta sem plano ou endpoint limitado)");
+    match parse_limits(&String::from_utf8_lossy(&output.stdout), Local::now()) {
+        Some(limits) => Ok(limits),
+        None => {
+            tracing::info!("`claude /usage` sem limites (conta sem plano ou endpoint limitado)");
+            Err(why_unavailable(&program).await)
+        }
     }
-    limits
+}
+
+/// Sem login, o `/usage` não acusa erro: mostra só o custo da sessão. O
+/// `claude auth status` diz se o login do CLI ainda vale.
+async fn why_unavailable(program: &std::ffi::OsStr) -> Unavailable {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    match tokio::time::timeout(Duration::from_secs(20), cmd.output()).await {
+        Ok(Ok(out)) if logged_out(&String::from_utf8_lossy(&out.stdout)) => Unavailable::Login,
+        _ => Unavailable::Other,
+    }
+}
+
+/// `"loggedIn": false` na saída JSON do `claude auth status`.
+fn logged_out(status: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(status)
+        .is_ok_and(|value| value["loggedIn"] == serde_json::Value::Bool(false))
+}
+
+/// Por que os limites não vieram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unavailable {
+    /// Sem o Claude Code CLI, que é quem consulta os limites.
+    NoCli,
+    /// O login do CLI expirou ou foi desfeito: `claude auth login` resolve.
+    Login,
+    Other,
 }
 
 /// Lê as linhas `Current session: 68% used · resets Oct 28, 6:19pm (...)` e
@@ -1300,6 +1345,30 @@ mod tests {
             Some(Local.with_ymd_and_hms(2027, 1, 2, 13, 0, 0).unwrap())
         );
         assert!(parse_limits("Last 24h · 3 requests", now).is_none());
+    }
+
+    #[test]
+    fn auth_status_reports_logout() {
+        assert!(logged_out(r#"{ "loggedIn": false, "authMethod": "none" }"#));
+        assert!(!logged_out(
+            r#"{ "loggedIn": true, "authMethod": "claude.ai" }"#
+        ));
+        assert!(!logged_out("não é JSON"));
+    }
+
+    #[test]
+    fn deleted_log_is_forgotten() {
+        let dir = std::env::temp_dir().join(format!("ilha-forget-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        let mut tracker = Tracker::default();
+        tracker.read_new(&path);
+        assert!(tracker.files.contains_key(&path));
+        std::fs::remove_file(&path).unwrap();
+        tracker.read_new(&path);
+        assert!(!tracker.files.contains_key(&path));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

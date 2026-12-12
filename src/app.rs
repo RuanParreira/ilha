@@ -16,7 +16,7 @@ use crate::timer::{Kind, Timer};
 pub const SURFACE: Size = Size::new(720.0, 340.0);
 const CLOSED: (f32, f32) = (160.0, 32.0);
 /// Com o mouse em cima, a ilha fechada cresce este tanto.
-const HOVER_GROW: (f32, f32) = (40.0, 6.0);
+const HOVER_GROW: (f32, f32) = (12.0, 4.0);
 /// Escondida em tela cheia: encolhe para o centro do topo. (Alargando, a ilha
 /// passava os últimos quadros como uma faixa fina.)
 const HIDDEN: (f32, f32) = (120.0, 0.0);
@@ -26,12 +26,16 @@ const FADE_HEIGHT: f32 = 24.0;
 /// Com um app maximizado ocupando o topo (barra de tarefas embaixo), a ilha
 /// fechada vira uma linha fina que não cobre as abas; o mouse nela a traz de
 /// volta.
-const TUCKED: (f32, f32) = (140.0, 8.0);
+const TUCKED: (f32, f32) = (140.0, 10.0);
 /// Mola da ponta: firme e sem passar do lugar (a `SOFT` levava ~0,6 s).
 const TUCK_MOTION: Motion = Motion {
     stiffness: 220.0,
     damping: 29.5,
 };
+/// Sobre um app maximizado, quanto o mouse pode ficar fora antes de a ilha
+/// recolher: atravessando o vão até a bolinha, ele sai da janela por um
+/// instante, e recolher na hora fazia a bolinha grudar e desgrudar.
+const TUCK_DELAY: Duration = Duration::from_millis(300);
 /// Espera ao sair da tela cheia antes de a ilha voltar.
 const RESTORE_DELAY: Duration = Duration::from_millis(250);
 /// Quanto o aviso de timer concluído fica na ilha fechada.
@@ -55,7 +59,36 @@ struct Island {
     /// Ponte líquida entre a ilha e a bolinha, enquanto ela viaja.
     neck: Option<iced::widget::canvas::Path>,
     alpha: f32,
+    /// Traços da linha recolhida (o da pílula e, menor, o da bolinha), com a
+    /// opacidade de cada um.
+    marks: [Marked; 2],
 }
+
+/// O que a linha recolhida mostra: um traço curto no meio ou, no timer, uma
+/// barra que esvazia. Sem ele, quem não sabe do hover acha que a ilha parou.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Mark {
+    color: Color,
+    /// Parte que ainda falta do timer; `None` é o traço curto.
+    fraction: Option<f32>,
+}
+
+/// Traço com a opacidade dele agora (o pulso do agente).
+type Marked = Option<(Mark, f32)>;
+
+/// Traço da linha recolhida: 2 px a 4 px do topo da linha de 10 (centrado).
+const MARK_TOP: f32 = 4.0;
+const MARK_HEIGHT: f32 = 2.0;
+const MARK_SHORT: f32 = 28.0;
+/// Traço da segunda atividade, na ponta direita (onde fica a bolinha), e o
+/// vão entre ele e a barra do timer.
+const MARK_SMALL: f32 = 8.0;
+const MARK_GAP: f32 = 6.0;
+/// Recuo da barra do timer nas pontas da linha.
+const MARK_INSET: f32 = 8.0;
+/// Pulso do traço: devagar trabalhando, mais rápido pedindo aprovação.
+const MARK_PULSE: f32 = 1.6;
+const MARK_PULSE_WAITING: f32 = 0.9;
 
 /// Segunda atividade da ilha fechada, numa bolinha ao lado (como no HyperOS).
 /// A pílula fica com timer, depois agents, depois mídia (a música, longa,
@@ -114,7 +147,7 @@ const BUBBLE_GAP: f32 = 8.0;
 /// Folga da região clicável da bolinha, para o antialias da borda.
 pub(crate) const BUBBLE_MARGIN: f32 = 2.0;
 /// Com o cursor em cima, a bolinha cresce como a ilha no hover.
-const BUBBLE_GROW: f32 = 6.0;
+const BUBBLE_GROW: f32 = 4.0;
 const BUBBLE_HOVER_SECS: f32 = 0.15;
 
 impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Island {
@@ -139,6 +172,48 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         }
         if let Some(neck) = &self.neck {
             frame.fill(neck, color);
+        }
+        let center = bounds.width / 2.0;
+        let right = center + self.shape.width / 2.0 - MARK_INSET;
+        let [first, second] = self.marks.map(|m| m.filter(|(_, alpha)| *alpha > 0.0));
+        let bar = |frame: &mut iced::widget::canvas::Frame, mark: Mark, x: f32, w: f32, a: f32| {
+            frame.fill(
+                &iced::widget::canvas::Path::rounded_rectangle(
+                    iced::Point::new(x, MARK_TOP),
+                    iced::Size::new(w, MARK_HEIGHT),
+                    (MARK_HEIGHT / 2.0).into(),
+                ),
+                Color {
+                    a: mark.color.a * a,
+                    ..mark.color
+                },
+            );
+        };
+        if let Some((mark, alpha)) = second {
+            bar(&mut frame, mark, right - MARK_SMALL, MARK_SMALL, alpha);
+        }
+        if let Some((mark, alpha)) = first {
+            match mark.fraction {
+                Some(fraction) => {
+                    // Com o segundo traço, a barra termina antes dele.
+                    let end = if second.is_some() {
+                        right - MARK_SMALL - MARK_GAP
+                    } else {
+                        right
+                    };
+                    let x0 = center - self.shape.width / 2.0 + MARK_INSET;
+                    let full = end - x0;
+                    bar(&mut frame, mark, x0, full, 0.22 * alpha);
+                    bar(&mut frame, mark, x0, (full * fraction).round(), alpha);
+                }
+                None => bar(
+                    &mut frame,
+                    mark,
+                    center - MARK_SHORT / 2.0,
+                    MARK_SHORT,
+                    alpha,
+                ),
+            }
         }
         vec![frame.into_geometry()]
     }
@@ -517,6 +592,32 @@ mod tests {
     }
 
     #[test]
+    fn the_tucked_line_shows_what_the_pill_would() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        assert_eq!(
+            ilha.tucked_marks(),
+            [None, None],
+            "fora da linha, sem traço"
+        );
+        let _ = ilha.update(Message::Blocked(true));
+        let [first, second] = ilha.tucked_marks();
+        let (mark, alpha) = first.expect("música tocando");
+        assert_eq!((mark.fraction, alpha, second), (None, 1.0, None));
+        ilha.timer = Some(crate::timer::Timer::start(
+            crate::timer::Kind::Plain,
+            Duration::from_secs(60),
+            SystemTime::now(),
+        ));
+        let [first, second] = ilha.tucked_marks();
+        let (mark, _) = first.expect("timer na frente");
+        assert!(mark.fraction.is_some_and(|f| f > 0.9 && f <= 1.0));
+        let (mark, _) = second.expect("a música vai para o traço menor");
+        assert_eq!(mark.fraction, None);
+    }
+
+    #[test]
     fn a_maximized_app_tucks_the_island_until_the_mouse_or_a_notice() {
         use crate::media::tests::{player, update};
         let (mut ilha, _) = Ilha::new();
@@ -525,8 +626,16 @@ mod tests {
         assert_eq!(ilha.target_size(), TUCKED);
         assert_eq!(ilha.bubble_wanted(), None, "a bolinha entra junto");
         let _ = ilha.update(Message::Hover(true));
-        assert_eq!(ilha.target_size().1, ilha.closed_size().1 + HOVER_GROW.1);
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "volta sem inchar");
+        // Saindo, espera um instante: voltando logo (o vão até a bolinha),
+        // nem começa a recolher.
         let _ = ilha.update(Message::Hover(false));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "ainda não recolhe");
+        let _ = ilha.update(Message::Hover(true));
+        let _ = ilha.update(Message::Leave);
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "voltou a tempo");
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Leave);
         assert_eq!(ilha.target_size(), TUCKED);
         ilha.notice = Some(Notice::Timer("Fim"));
         assert_eq!(ilha.target_size(), ilha.closed_size(), "o aviso aparece");
@@ -843,6 +952,9 @@ pub(crate) struct Ilha {
     blocked: bool,
     /// Saiu da tela cheia; a ilha volta no próximo `Restore`.
     restoring: bool,
+    /// O mouse saiu de cima da ilha sobre um app maximizado; ela recolhe
+    /// depois de `TUCK_DELAY`, se ele não voltar.
+    hover_leaving: bool,
     /// Logo após iniciar, o painel é desenhado invisível uma vez: o primeiro
     /// desenho (fontes, glifos, ícones) levava ~45 ms e engasgava a 1ª abertura.
     warm_up: bool,
@@ -993,6 +1105,8 @@ pub(crate) enum Message {
     Fullscreen(bool),
     Blocked(bool),
     Restore,
+    /// Passou o `TUCK_DELAY` com o mouse fora da ilha.
+    Leave,
     Media(media::Update),
     MediaCommand(Action),
     NextPlayer,
@@ -1010,7 +1124,7 @@ pub(crate) enum Message {
     MixerOutput(String),
     Claude(crate::agents::AgentStats),
     Codex(crate::codex::Update),
-    LimitsFetched(Option<crate::claude::Limits>),
+    LimitsFetched(Result<crate::claude::Limits, crate::claude::Unavailable>),
     SelectAgent(crate::agents::Provider),
     /// Cursor entrou (`true`) ou saiu da barra desse dia na tendência de uso.
     TrendHover(chrono::NaiveDate, bool),
@@ -1046,6 +1160,7 @@ impl Ilha {
                 fullscreen: false,
                 blocked: false,
                 restoring: false,
+                hover_leaving: false,
                 warm_up: true,
                 leaving: None,
                 reveal: 0.0,
@@ -1743,7 +1858,21 @@ impl Ilha {
                 }
                 Ok(())
             }
+            // Já esperando (`Leave`), segue para o recolher de verdade.
+            Message::Hover(false)
+                if self.blocked && !self.open && !self.fullscreen && !self.hover_leaving =>
+            {
+                self.hover_leaving = true;
+                Ok(())
+            }
+            Message::Leave => {
+                if !self.hover_leaving {
+                    return Task::none();
+                }
+                return self.update(Message::Hover(false));
+            }
             Message::Hover(on) => {
+                self.hover_leaving = false;
                 // Encolhendo para esconder, o cursor pode cruzar a ilha.
                 self.hovered = on && !self.fullscreen;
                 if !on {
@@ -1892,6 +2021,11 @@ impl Ilha {
             return self.panel_size();
         }
         let (w, h) = self.closed_size();
+        // Sobre um app maximizado, o mouse só traz a pílula de volta: inchar
+        // cobriria ainda mais as abas e a barra de título.
+        if self.blocked {
+            return (w, h);
+        }
         // Na bolinha, só ela cresce. Com a bolinha na tela, a pílula cresce só
         // para baixo: crescendo para os lados, empurraria a bolinha.
         if self.hovered && !(self.on_bubble && self.bubble_kind.is_some()) {
@@ -1917,6 +2051,64 @@ impl Ilha {
     /// pendurada embaixo dela. Só segura o nascimento, não uma bolinha à vista.
     fn rising(&self) -> bool {
         self.bubble_kind.is_none() && !self.open && self.anim.size().1 < CLOSED.1 - 4.0
+    }
+
+    /// Traços da linha recolhida, com a opacidade de cada um: o da atividade
+    /// que a pílula mostraria e, menor, o da que iria para a bolinha.
+    fn tucked_marks(&self) -> [Marked; 2] {
+        if !self.blocked || self.fullscreen || self.open {
+            return [None, None];
+        }
+        let second = match self.bubble_for_now() {
+            Some(Bubble::Agents) => self.agent_mark(),
+            Some(Bubble::Media) => self.media_mark(),
+            None => None,
+        };
+        let first = if let Some(timer) = self.timer {
+            let mark = Mark {
+                color: crate::view::timer_color(timer.kind),
+                fraction: Some(timer.fraction_left(SystemTime::now()).clamp(0.0, 1.0)),
+            };
+            Some((mark, if timer.paused() { 0.5 } else { 1.0 }))
+        } else {
+            self.agent_mark().or_else(|| self.media_mark())
+        };
+        [first, second]
+    }
+
+    /// Traço do agente: pulsa enquanto o mascote anima.
+    fn agent_mark(&self) -> Option<(Mark, f32)> {
+        let (color, waiting, pulse) = self.agents.tucked_mark()?;
+        let period = if waiting {
+            MARK_PULSE_WAITING
+        } else {
+            MARK_PULSE
+        };
+        let wave = (self.agents.clock() / period * std::f32::consts::TAU).cos();
+        let alpha = if pulse {
+            0.35 + 0.65 * (0.5 - 0.5 * wave)
+        } else {
+            1.0
+        };
+        let mark = Mark {
+            color,
+            fraction: None,
+        };
+        Some((mark, alpha))
+    }
+
+    /// Traço da música, na cor da capa; pausada, nenhum.
+    fn media_mark(&self) -> Option<(Mark, f32)> {
+        let player = self.compact_media().filter(|player| player.playing)?;
+        let color = player
+            .art
+            .as_ref()
+            .map_or(crate::wave::DEFAULT_COLOR, |art| art.accent);
+        let mark = Mark {
+            color,
+            fraction: None,
+        };
+        Some((mark, 1.0))
     }
 
     /// A pílula mostra os agents (só o timer passa na frente; a mídia vai
@@ -2131,6 +2323,11 @@ impl Ilha {
                 Bubble::Agents => self.agents.compact_active(),
             });
         }
+        self.bubble_for_now()
+    }
+
+    /// A segunda atividade agora, esteja a bolinha na tela ou não.
+    fn bubble_for_now(&self) -> Option<Bubble> {
         bubble_for(
             self.timer.is_some(),
             self.agents.compact_active(),
@@ -2158,16 +2355,22 @@ impl Ilha {
             return;
         }
         self.art_morph = if self.bubble_kind == Some(Bubble::Media) {
-            // Capa de 16 px no centro da bolinha (`view::bubble_media`).
-            self.bubble_rect()
-                .map(|(x0, side)| (x0 + side / 2.0, BUBBLE.max(side) / 2.0, 16.0))
+            // Capa no centro da bolinha (`view::bubble_media`).
+            self.bubble_rect().map(|(x0, side)| {
+                (
+                    x0 + side / 2.0,
+                    BUBBLE.max(side) / 2.0,
+                    crate::view::BUBBLE_ART,
+                )
+            })
         } else if self.pill_shown == Some(Slot::Media) && self.anim.size().1 >= CLOSED.1 - 4.0 {
             // O que a pílula mostrava (não um aviso por cima da música).
-            // Capa de 20 px na pílula: faixa de 320 px centrada, recuo de 16.
+            // Capa na pílula: faixa de 320 px centrada, recuo concêntrico.
+            let art = crate::view::PILL_ART;
             Some((
-                SURFACE.width / 2.0 - 160.0 + 16.0 + 10.0,
+                SURFACE.width / 2.0 - 160.0 + crate::ds::pill_inset(art) + art / 2.0,
                 CLOSED.1 / 2.0,
-                20.0,
+                art,
             ))
         } else {
             None
@@ -2214,7 +2417,12 @@ impl Ilha {
     fn bubble_rect(&self) -> Option<(f32, f32)> {
         let kind = self.bubble_kind?;
         let p = self.bubble_progress();
-        let grow = BUBBLE_GROW * crate::anim::smoothstep(0.0, 1.0, self.bubble_hover);
+        // Sobre um app maximizado, nem a pílula nem a bolinha incham.
+        let grow = if self.blocked {
+            0.0
+        } else {
+            BUBBLE_GROW * crate::anim::smoothstep(0.0, 1.0, self.bubble_hover)
+        };
         // Fica inteira quase todo o caminho e só some já dentro da ilha.
         let scale = if self.bubble_travel {
             crate::anim::smoothstep(0.0, 0.35, p)
@@ -2235,13 +2443,15 @@ impl Ilha {
             width
         };
         let home = SURFACE.width / 2.0 + rest / 2.0 + BUBBLE_GAP + BUBBLE / 2.0;
-        // Sai de onde o conteúdo fica na pílula (`padding` 16 + metade do
-        // ícone) ou, pela borda, do mesmo recuo a partir da borda direita.
-        let inset = 16.0
-            + match kind {
-                Bubble::Media => 10.0,
-                Bubble::Agents => 20.0,
-            };
+        // Sai de onde o conteúdo fica na pílula (recuo + metade do ícone) ou,
+        // pela borda, do mesmo recuo a partir da borda direita.
+        let inset = match kind {
+            Bubble::Media => {
+                let art = crate::view::PILL_ART;
+                crate::ds::pill_inset(art) + art / 2.0
+            }
+            Bubble::Agents => crate::agents_panel::PILL_PET_INSET + 20.0,
+        };
         // Abrindo/fechando, sai da borda da pílula fechada (fixa), não da borda
         // animada: seguindo-a, ia e vinha em zigue-zague.
         let spot = if self.travel_edge {
@@ -2366,10 +2576,28 @@ impl Ilha {
         (std::f32::consts::PI * self.bubble_progress().clamp(0.0, 1.0)).sin()
     }
 
+    /// Sobre um app maximizado, o vão entre a pílula e a bolinha entra na
+    /// região da janela (invisível): com o mouse parado nele, a ilha recolhia,
+    /// a ponte passava debaixo do cursor e a bolinha grudava e desgrudava.
+    fn gap_bridge(&self) -> Option<iced::widget::canvas::Path> {
+        if !self.blocked || self.open || self.bubble_travel {
+            return None;
+        }
+        let (x0, _) = self.bubble_rect()?;
+        let (width, height) = self.anim.size();
+        let edge = SURFACE.width / 2.0 + width / 2.0;
+        (x0 > edge).then(|| {
+            iced::widget::canvas::Path::rectangle(
+                iced::Point::new(edge - 1.0, 0.0),
+                iced::Size::new(x0 - edge + 2.0, height),
+            )
+        })
+    }
+
     fn layout(&mut self) -> Result<(), String> {
         let shape = self.shape();
         let bubble = self.bubble_rect();
-        let neck = self.bubble_neck();
+        let neck = self.bubble_neck().or_else(|| self.gap_bridge());
         let hide = self.fullscreen && shape.height < 1.0;
         if let Some(native) = &mut self.native {
             native.layout(shape, bubble, neck, hide)?;
@@ -2419,19 +2647,26 @@ impl Ilha {
                 _ => None,
             }));
         }
-        let agents_shown = if self.open {
-            self.page == Page::Agents && self.agents.pose().is_some()
-        } else {
-            !self.fullscreen
-                && !self.tucked()
-                && (matches!(self.notice, Some(Notice::Agent(_)))
-                    || (self.notice.is_none()
-                        && (self.compact_agents() || self.bubble_kind == Some(Bubble::Agents))
-                        && self.agents.compact_animating()))
-        };
+        // Recolhida, o pulso do traço do agente.
+        let mark_pulse =
+            self.tucked() && self.agents.tucked_mark().is_some_and(|(_, _, pulse)| pulse);
+        let agents_shown = mark_pulse
+            || if self.open {
+                self.page == Page::Agents && self.agents.pose().is_some()
+            } else {
+                !self.fullscreen
+                    && !self.tucked()
+                    && (matches!(self.notice, Some(Notice::Agent(_)))
+                        || (self.notice.is_none()
+                            && (self.compact_agents() || self.bubble_kind == Some(Bubble::Agents))
+                            && self.agents.compact_animating()))
+            };
         if agents_shown {
             subscriptions
                 .push(iced::time::every(crate::mascot::FRAME).map(|_| Message::MascotTick));
+        }
+        if self.hover_leaving {
+            subscriptions.push(iced::time::every(TUCK_DELAY).map(|_| Message::Leave));
         }
         if self.restoring {
             subscriptions.push(iced::time::every(RESTORE_DELAY).map(|_| Message::Restore));
@@ -2499,6 +2734,12 @@ impl Ilha {
                 },
                 height,
             ),
+            // Só na linha: somem enquanto ela cresce de volta à pílula.
+            marks: {
+                let fade = 1.0 - crate::anim::smoothstep(TUCKED.1, TUCKED.1 + 4.0, height);
+                self.tucked_marks()
+                    .map(|m| m.map(|(mark, alpha)| (mark, alpha * fade)))
+            },
         })
         .width(Length::Fill)
         .height(Length::Fill);

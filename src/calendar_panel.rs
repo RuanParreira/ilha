@@ -304,7 +304,7 @@ fn white(alpha: f32) -> Color {
 fn navigation(title: &'static str, message: Message, alpha: f32) -> Element<'static, Message> {
     button::custom(
         text::body(title)
-            .size(13)
+            .size(crate::ds::TEXT_BODY)
             .class(cosmic::theme::Text::Color(white(0.7 * alpha))),
     )
     .padding([4, 8])
@@ -366,7 +366,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .map(|day| {
                 container(
                     text::caption(*day)
-                        .size(11)
+                        .size(crate::ds::TEXT_SMALL)
                         .class(cosmic::theme::Text::Color(white(0.45 * alpha))),
                 )
                 .width(Length::Fill)
@@ -395,7 +395,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     };
     let head = row::with_children(vec![
         text::title1(state.picked.day().to_string())
-            .size(28)
+            .size(crate::ds::TEXT_DISPLAY)
             .font(cosmic::font::semibold())
             .class(cosmic::theme::Text::Color(number))
             .into(),
@@ -439,7 +439,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         button::custom(
             container(
                 text::body("+ Novo")
-                    .size(12)
+                    .size(crate::ds::TEXT_LABEL)
                     .class(cosmic::theme::Text::Color(Color { a: alpha, ..BLUE })),
             )
             .center_y(Length::Fill),
@@ -508,7 +508,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                     .opacity(0.35 * alpha)
                     .into(),
                     text::body("Nenhum compromisso")
-                        .size(12)
+                        .size(crate::ds::TEXT_LABEL)
                         .class(cosmic::theme::Text::Color(white(0.5 * alpha)))
                         .into(),
                 ])
@@ -529,20 +529,16 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     if state.bad_time {
         side = side.push(
             text::caption("Preencha a hora e os minutos para definir o horário.")
-                .size(11)
+                .size(crate::ds::TEXT_SMALL)
                 .class(cosmic::theme::Text::Color(Color::from_rgba(
                     1.0, 0.4, 0.4, alpha,
                 ))),
         );
     }
     if let Some(error) = &state.storage_error {
-        side = side.push(
-            text::caption(error)
-                .size(11)
-                .class(cosmic::theme::Text::Color(Color::from_rgba(
-                    1.0, 0.4, 0.4, alpha,
-                ))),
-        );
+        side = side.push(text::caption(error).size(crate::ds::TEXT_SMALL).class(
+            cosmic::theme::Text::Color(Color::from_rgba(1.0, 0.4, 0.4, alpha)),
+        ));
     }
     row::with_children(vec![
         ds::card(grid, alpha).into(),
@@ -670,7 +666,7 @@ fn composer(state: &State, alpha: f32) -> Element<'_, Message> {
                 .width(24)
                 .into(),
             text::body(":")
-                .size(13)
+                .size(crate::ds::TEXT_BODY)
                 .class(cosmic::theme::Text::Color(white(0.45 * alpha)))
                 .into(),
             field("MM", minute, Message::CalendarMinute, state.bad_time, alpha)
@@ -717,7 +713,7 @@ fn lead_chip(lead: u16, alpha: f32) -> Element<'static, Message> {
     };
     button::custom(
         text::caption(label)
-            .size(11)
+            .size(crate::ds::TEXT_SMALL)
             .class(cosmic::theme::Text::Color(white(0.7 * alpha))),
     )
     .padding([3, 8])
@@ -784,7 +780,7 @@ fn day_cell(
     let number = container(cosmic::iced::widget::stack(vec![
         container(
             text::caption(day.day().to_string())
-                .size(13)
+                .size(crate::ds::TEXT_BODY)
                 .class(cosmic::theme::Text::Color(foreground)),
         )
         .width(28)

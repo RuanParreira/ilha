@@ -114,6 +114,10 @@ medidas e peças da interface estão em
   funciona).
 - Pedidos de aprovação do Claude Code ainda não aparecem na ilha: dependem
   dos hooks do Claude no Windows, que estão no [roadmap](docs/roadmap.md).
+- Os limites do plano do Claude precisam do
+  [Claude Code CLI](https://code.claude.com/docs/en/setup)
+  instalado. Só com o Claude Desktop, a aba Agents mostra o pet, as sessões e
+  os tokens, mas não os limites.
 - O instalador não é assinado, por isso o aviso do Windows ao abrir.
 
 ## Contribuir

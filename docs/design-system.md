@@ -45,11 +45,16 @@ Texto e superfícies são branco com transparência:
 - `PAD` 14: respiro dentro do cartão, nos quatro lados.
 - `GAP` 10: espaço entre cartões.
 - Cantos: `RADIUS_CARD` 14, `RADIUS_TILE` 12; chips e pílulas usam metade da altura.
-- Texto: `TEXT_TITLE` 15, `TEXT_BODY` 13, `TEXT_SMALL` 11.
+- Texto: `TEXT_DISPLAY` 28, `TEXT_NUMBER` 16, `TEXT_TITLE` 15,
+  `TEXT_EMPHASIS` 14, `TEXT_BODY` 13, `TEXT_LABEL` 12, `TEXT_SMALL` 11,
+  `TEXT_TINY` 10. Não usar tamanho de texto solto fora dessa escala.
 - Título com detalhe embaixo (dois textos empilhados): `line_height(1.2)` nos
   dois e título em semibold. A altura de linha padrão abre um vão entre eles.
 - Atalho baixo (`shortcut`): conteúdo centrado na altura, `PAD_SHORT` (12) nas
   laterais.
+- Ilha fechada (`PILL_HEIGHT` 32): conteúdo a `PILL_RIGHT` (16) da direita; o
+  ícone da esquerda fica concêntrico com a ponta (`pill_padding(lado)`: o
+  mesmo recuo de cima e de baixo).
 
 ## Peças
 
