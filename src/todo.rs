@@ -1,6 +1,5 @@
 //! Lista de tarefas da ilha, salva em `%LOCALAPPDATA%\Ilha\tarefas.json`.
 
-use std::io::Write;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -56,27 +55,14 @@ impl State {
         }
     }
 
-    /// Grava num temporário e renomeia: uma falha no meio não corrompe a lista.
     fn save(&mut self, items: Vec<Task>) -> bool {
         if self.blocked {
             return false;
         }
-        let result = (|| -> std::io::Result<()> {
-            let path = self
-                .path
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("pasta indisponível"))?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let bytes = serde_json::to_vec_pretty(&items).map_err(std::io::Error::other)?;
-            let tmp = path.with_extension("json.tmp");
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(tmp, path)
-        })();
+        let result = match &self.path {
+            Some(path) => crate::store::save_json(path, &items),
+            None => Err(std::io::Error::other("pasta indisponível")),
+        };
         match result {
             Ok(()) => {
                 self.items = items;

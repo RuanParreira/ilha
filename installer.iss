@@ -6,7 +6,7 @@
 ; Versão única no Cargo.toml; vem do executável compilado.
 #define Version GetStringFileInfo(SourcePath + "/target/release/" + Exe, "ProductVersion")
 #if Version == ""
-  #error Compile antes: cargo build --release -p ilha-windows --locked
+  #error Compile antes: cargo build --release --locked
 #endif
 #define AppId "{6F4B2C1E-8A3D-4E7B-9C51-2D0A7E3F9B14}"
 
@@ -50,6 +50,11 @@ Name: "{userstartup}\Ilha"; Filename: "{app}\{#Exe}"; WorkingDir: "{app}"; Tasks
 
 [Run]
 Filename: "{app}\{#Exe}"; Description: "Abrir a ilha agora"; Flags: postinstall nowait skipifsilent
+
+[InstallDelete]
+; O Inno não apaga atalhos de tarefas desmarcadas: reinstalar sem "Iniciar
+; junto com o Windows" tira o atalho que uma instalação anterior criou.
+Type: files; Name: "{userstartup}\Ilha.lnk"; Tasks: not startup
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#Exe}"; Flags: runhidden; RunOnceId: "FecharIlha"

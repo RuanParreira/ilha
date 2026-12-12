@@ -53,7 +53,7 @@ pub fn is_working(pose: Pose) -> bool {
 pub fn pose_label(pose: Pose) -> Option<&'static str> {
     Some(match pose {
         Pose::Thinking => "pensando",
-        Pose::Working(Tool::Build) => "rodando comandos",
+        Pose::Working(Tool::Build) => "no terminal",
         Pose::Working(Tool::Write) => "editando",
         Pose::Working(Tool::Search) => "lendo o código",
         Pose::Working(Tool::Web) => "na internet",

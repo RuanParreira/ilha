@@ -268,7 +268,7 @@ fn sessions(
 /// sem ela, o nome do `.exe`.
 fn process_name(pid: u32) -> Option<String> {
     let path = image_path(pid)?;
-    file_description(&path).or_else(|| {
+    cached_description(&path).or_else(|| {
         let path = String::from_utf16_lossy(&path);
         let stem = std::path::Path::new(&path)
             .file_stem()?
@@ -295,6 +295,23 @@ pub(crate) fn image_path(pid: u32) -> Option<Vec<u16>> {
         read.ok()?;
     }
     Some(path[..len as usize].to_vec())
+}
+
+/// A descrição lê o recurso de versão do `.exe` no disco; o mixer relê as
+/// sessões a cada segundo e a cada passo do slider, então guarda por executável
+/// (são poucos, e tudo roda na thread da interface).
+fn cached_description(path: &[u16]) -> Option<String> {
+    thread_local! {
+        static DESCRIPTIONS: std::cell::RefCell<std::collections::HashMap<Vec<u16>, Option<String>>> =
+            Default::default();
+    }
+    DESCRIPTIONS.with(|cache| {
+        cache
+            .borrow_mut()
+            .entry(path.to_vec())
+            .or_insert_with(|| file_description(path))
+            .clone()
+    })
 }
 
 fn file_description(path: &[u16]) -> Option<String> {

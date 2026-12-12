@@ -255,10 +255,35 @@ fn parse_limits(raw: &Value) -> Option<Limits> {
     (limits.session.is_some() || limits.week.is_some()).then_some(limits)
 }
 
+/// Tipos de linha que interessam, entre aspas (o `task_complete` não casa
+/// dentro de `task_completed`). Prontos aqui: montados por linha, eram 13
+/// alocações em cada uma de dezenas de MB de log.
+const KINDS: [&str; 13] = [
+    "\"session_meta\"",
+    "\"turn_context\"",
+    "\"token_usage_record\"",
+    "\"ilha_hook\"",
+    "\"task_started\"",
+    "\"task_complete\"",
+    "\"task_completed\"",
+    "\"turn_aborted\"",
+    "\"token_count\"",
+    "\"function_call\"",
+    "\"custom_tool_call\"",
+    "\"function_call_output\"",
+    "\"custom_tool_call_output\"",
+];
+
 impl Tracker {
     fn read_new(&mut self, path: &Path) {
-        let Ok(mut file) = File::open(path) else {
-            return;
+        let mut file = match File::open(path) {
+            Ok(file) => file,
+            // Log apagado: esquece o arquivo, como no Claude.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.files.remove(path);
+                return;
+            }
+            Err(_) => return,
         };
         let Ok(metadata) = file.metadata() else {
             return;
@@ -299,24 +324,7 @@ impl Tracker {
                 let Ok(text) = std::str::from_utf8(line) else {
                     continue;
                 };
-                if ![
-                    "session_meta",
-                    "turn_context",
-                    "token_usage_record",
-                    "ilha_hook",
-                    "task_started",
-                    "task_complete",
-                    "task_completed",
-                    "turn_aborted",
-                    "token_count",
-                    "function_call",
-                    "custom_tool_call",
-                    "function_call_output",
-                    "custom_tool_call_output",
-                ]
-                .iter()
-                .any(|kind| text.contains(&format!("\"{kind}\"")))
-                {
+                if !KINDS.iter().any(|kind| text.contains(kind)) {
                     continue;
                 }
                 if let Ok(value) = serde_json::from_slice::<Value>(line) {
@@ -716,6 +724,21 @@ fn project(cwd: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn deleted_log_is_forgotten() {
+        let dir = std::env::temp_dir().join(format!("ilha-codex-forget-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        let mut tracker = Tracker::default();
+        tracker.read_new(&path);
+        assert!(tracker.files.contains_key(&path));
+        std::fs::remove_file(&path).unwrap();
+        tracker.read_new(&path);
+        assert!(!tracker.files.contains_key(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn event(
         tracker: &mut Tracker,

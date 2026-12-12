@@ -59,17 +59,7 @@ impl Agenda {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        use std::io::Write;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let text = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&text)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(tmp, path)
+        crate::store::save_json(path, &self.entries)
     }
 
     fn sort(&mut self) {

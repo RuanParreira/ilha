@@ -1,7 +1,6 @@
 //! Referências de arquivos da bandeja Windows; os originais nunca são alterados aqui.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::tray_core::Tray;
@@ -59,22 +58,10 @@ impl State {
         if self.blocked {
             return;
         }
-        let result = (|| -> std::io::Result<()> {
-            let path = self
-                .path
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("pasta indisponível"))?;
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let bytes = serde_json::to_vec_pretty(&files.items).map_err(std::io::Error::other)?;
-            let tmp = path.with_extension("json.tmp");
-            let mut file = std::fs::File::create(&tmp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(tmp, path)
-        })();
+        let result = match &self.path {
+            Some(path) => crate::store::save_json(path, &files.items),
+            None => Err(std::io::Error::other("pasta indisponível")),
+        };
         match result {
             Ok(()) => {
                 self.files = files;

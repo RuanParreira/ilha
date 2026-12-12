@@ -24,6 +24,7 @@ mod meter;
 mod native;
 mod pets;
 mod shape;
+mod store;
 mod time_hint;
 mod timer;
 mod todo;
