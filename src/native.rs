@@ -32,17 +32,18 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT,
-    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_TOPMOST, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
-    LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MessageBoxW, OBJID_WINDOW, PostMessageW,
-    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
+    GWLP_HINSTANCE, GWLP_HWNDPARENT, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IMAGE_ICON, IsIconic,
+    IsWindow, IsWindowVisible, LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MessageBoxW,
+    OBJID_WINDOW, PostMessageW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetClassLongPtrW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_WTSSESSION_CHANGE,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK,
+    WTS_SESSION_UNLOCK,
 };
 
 use crate::app::SURFACE;
@@ -300,6 +301,20 @@ impl NativeWindow {
                 0,
                 0,
                 WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        // SAFETY: igual ao hook acima. Apps UWP (Configurações) abertos do zero
+        // viram primeiro plano ainda encobertos (cloaked), sem o aviso de troca:
+        // a ilha só fica sabendo quando eles aparecem.
+        unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_UNCLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                std::ptr::null_mut(),
+                Some(window_uncloaked),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
         };
         // SAFETY: igual ao hook acima.
@@ -869,6 +884,24 @@ pub fn blocked_events() -> UnboundedReceiver<bool> {
 /// usada; com ela no alto da tela (e transparente) a ilha continua visível,
 /// mas os cliques vão para a barra. Volta a ilha ao topo a cada troca de
 /// janela em primeiro plano.
+/// Uma janela encoberta apareceu: se é a do primeiro plano, vale como troca.
+unsafe extern "system" fn window_uncloaked(
+    hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    thread: u32,
+    time: u32,
+) {
+    // SAFETY: só consulta o primeiro plano; repassa os mesmos argumentos.
+    unsafe {
+        if object == OBJID_WINDOW && hwnd == GetForegroundWindow() {
+            raise_island(hook, event, hwnd, object, child, thread, time);
+        }
+    }
+}
+
 unsafe extern "system" fn raise_island(
     _hook: HWINEVENTHOOK,
     _event: u32,
