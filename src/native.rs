@@ -569,10 +569,27 @@ enum Cover {
     Window(HWND, RECT, RECT, bool),
 }
 
-/// Maximizada com o topo sob a ilha: com a barra de tarefas embaixo, a ilha
-/// ficava por cima das abas e da barra de título do app.
-fn blocks_top(rect: RECT, m: RECT, maximized: bool) -> bool {
-    maximized && rect.top <= m.top
+/// Metade da faixa central do topo que a ilha fechada ocupa (pílula larga e
+/// bolinha), em pixels lógicos.
+const ISLAND_REACH: f32 = 200.0;
+
+/// Topo da janela sob a ilha, maximizada ou não (encaixada com Win+←/→, nos
+/// layouts do Snap ou só arrastada ao alto): sem recolher, a ilha cobria as
+/// abas e os botões de fechar e maximizar. Com a barra de tarefas no alto, a
+/// maximizada começa abaixo dela e não conta.
+fn blocks_top(rect: RECT, m: RECT, scale: f32) -> bool {
+    let center = (m.left + m.right) / 2;
+    let reach = (ISLAND_REACH * scale) as i32;
+    rect.top < m.top + (crate::ds::PILL_HEIGHT * scale) as i32
+        && rect.left < center + reach
+        && rect.right > center - reach
+}
+
+/// Escala do monitor da ilha (1,0 a 96 dpi).
+fn island_scale(island: HWND) -> f32 {
+    // SAFETY: só consulta; 0 (janela inválida) cai em 1,0.
+    let dpi = unsafe { GetDpiForWindow(island) };
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
 }
 
 /// A janela cobre o monitor inteiro e não é só uma janela maximizada: com a
@@ -684,10 +701,13 @@ fn check_fullscreen() {
         let _ = tx.unbounded_send(full);
     }
     let blocked = match cover {
-        Cover::Window(window, rect, m, max) if blocks_top(rect, m, max) => {
+        Cover::Window(window, rect, m, _) if blocks_top(rect, m, island_scale(island as HWND)) => {
             BLOCKER.store(window as isize, Ordering::Relaxed);
             true
         }
+        // Diálogo ou janela do próprio app que recolheu a ilha (Salvar como,
+        // configurações): ela continua no topo, embaixo dele.
+        Cover::Window(window, ..) if owned_by_blocker(window) => blocker_holds(island as HWND),
         // Outra janela à frente no monitor da ilha: quem decide é ela.
         Cover::Window(..) => {
             BLOCKER.store(0, Ordering::Relaxed);
@@ -705,10 +725,33 @@ fn check_fullscreen() {
     }
 }
 
-/// Janela maximizada que fez a ilha recolher.
+/// Janela com o topo sob a ilha que a fez recolher.
 static BLOCKER: AtomicIsize = AtomicIsize::new(0);
 
-/// A janela que fez a ilha recolher ainda está maximizada, à vista e com o
+/// A janela pertence à que recolheu a ilha (está na cadeia de donos dela).
+/// `GetAncestor(GA_ROOTOWNER)` devolvia o próprio diálogo em teste.
+fn owned_by_blocker(window: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_OWNER, GetWindow};
+    let blocker = BLOCKER.load(Ordering::Relaxed) as HWND;
+    if blocker.is_null() {
+        return false;
+    }
+    let mut owner = window;
+    // Poucos níveis bastam (diálogo de um diálogo); evita laço infinito.
+    for _ in 0..8 {
+        // SAFETY: só consulta; handle inválido devolve nulo.
+        owner = unsafe { GetWindow(owner, GW_OWNER) };
+        if owner.is_null() {
+            return false;
+        }
+        if owner == blocker {
+            return true;
+        }
+    }
+    false
+}
+
+/// A janela que fez a ilha recolher ainda está à vista e com o
 /// topo sob a ilha.
 fn blocker_holds(island: HWND) -> bool {
     let window = BLOCKER.load(Ordering::Relaxed) as HWND;
@@ -731,7 +774,7 @@ fn blocker_holds(island: HWND) -> bool {
                 || cloaked == 0)
     };
     shown
-        && matches!(window_cover(window, island), Cover::Window(_, rect, m, max) if blocks_top(rect, m, max))
+        && matches!(window_cover(window, island), Cover::Window(_, rect, m, _) if blocks_top(rect, m, island_scale(island)))
 }
 
 /// Minimizar ou restaurar uma janela fora de primeiro plano (pela barra de
@@ -1258,11 +1301,17 @@ mod tests {
             monitor,
             false
         ));
-        // Atrapalha só maximizada com o topo sob a ilha: com a barra de
-        // tarefas no alto, a maximizada começa abaixo dela.
-        assert!(blocks_top(rect(-8, -8, 1928, 1040), monitor, true));
-        assert!(!blocks_top(rect(-8, 40, 1928, 1088), monitor, true));
-        assert!(!blocks_top(rect(0, 0, 900, 700), monitor, false));
+        // Atrapalha a janela com o topo sob a ilha: com a barra de tarefas no
+        // alto, a maximizada começa abaixo dela.
+        assert!(blocks_top(rect(-8, -8, 1928, 1040), monitor, 1.0));
+        assert!(!blocks_top(rect(-8, 40, 1928, 1088), monitor, 1.0));
+        // Encaixada à esquerda: fechar e maximizar ficavam sob a pílula.
+        assert!(blocks_top(rect(-7, 0, 967, 1047), monitor, 1.0));
+        // No canto, longe da pílula, ou mais abaixo: não atrapalha.
+        assert!(!blocks_top(rect(-7, 0, 700, 540), monitor, 1.0));
+        assert!(!blocks_top(rect(600, 100, 1300, 700), monitor, 1.0));
+        // A 150%, a pílula desce até 48 px.
+        assert!(blocks_top(rect(600, 40, 1300, 700), monitor, 1.5));
     }
 
     #[test]
