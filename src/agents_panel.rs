@@ -14,7 +14,7 @@ use cosmic::widget::{self, button, column, container, mouse_area, row, text};
 use crate::agents::{AgentStats, Provider};
 use crate::app::Message;
 use crate::claude::{self, Limits};
-use crate::ds::card;
+use crate::ds::{card, white};
 use crate::mascot::{self, Mascot, Pose};
 use crate::meter::{self, Meter};
 use crate::pets::{self, Pets};
@@ -422,10 +422,6 @@ impl State {
             night: pets::is_night(Local::now()),
         }
     }
-}
-
-fn white(alpha: f32) -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, alpha)
 }
 
 fn caption(value: String, color: Color) -> widget::Text<'static, cosmic::Theme> {

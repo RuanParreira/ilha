@@ -7,6 +7,7 @@ use cosmic::widget::{self, button, column, container, icon, row, text};
 
 use crate::agenda::{self, Agenda};
 use crate::app::{Ilha, Message};
+use crate::ds::white;
 use crate::view::{field, hidden_scrollbar, pill};
 use crate::{calendar, ds};
 
@@ -67,16 +68,12 @@ impl State {
 
     pub fn load(&mut self) {
         self.reminded_until = Local::now().naive_local();
-        let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+        let Some(path) = crate::store::data_path("agenda.json") else {
             self.load_failed = true;
             self.storage_error = Some("A pasta de dados do usuário está indisponível.".into());
             return;
         };
-        self.open_path(
-            std::path::PathBuf::from(root)
-                .join("Ilha")
-                .join("agenda.json"),
-        );
+        self.open_path(path);
     }
 
     fn open_path(&mut self, path: std::path::PathBuf) {
@@ -295,10 +292,6 @@ impl State {
             }
         }
     }
-}
-
-fn white(alpha: f32) -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, alpha)
 }
 
 fn navigation(title: &'static str, message: Message, alpha: f32) -> Element<'static, Message> {

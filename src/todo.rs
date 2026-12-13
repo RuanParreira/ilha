@@ -26,20 +26,16 @@ pub struct State {
 
 impl State {
     pub fn load(&mut self) {
-        let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+        let Some(path) = crate::store::data_path("tarefas.json") else {
             self.blocked = true;
             self.error = Some("A pasta de dados do usuário está indisponível.".into());
             return;
         };
-        self.open_path(PathBuf::from(root).join("Ilha").join("tarefas.json"));
+        self.open_path(path);
     }
 
     fn open_path(&mut self, path: PathBuf) {
-        let result = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<Vec<Task>>(&bytes).map_err(|_| ()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(_) => Err(()),
-        };
+        let result = crate::store::load_json::<Vec<Task>>(&path).map_err(|_| ());
         self.path = Some(path);
         match result {
             Ok(items) => {

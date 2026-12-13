@@ -46,14 +46,9 @@ pub struct Agenda {
 
 impl Agenda {
     pub fn load_from(path: &Path) -> std::io::Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(err) => return Err(err),
+        let mut agenda = Self {
+            entries: crate::store::load_json(path)?,
         };
-        let entries = serde_json::from_str(&text)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        let mut agenda = Self { entries };
         agenda.sort();
         Ok(agenda)
     }

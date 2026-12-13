@@ -35,7 +35,7 @@ pub fn home() -> Option<PathBuf> {
 pub fn watch() -> impl futures::Stream<Item = Update> {
     cosmic::iced::stream::channel(4, |mut tx: Sender<Update>| async move {
         let Some(home) = home() else { return };
-        let cache = crate::agents::windows_dir("codex");
+        let cache = crate::store::data_path("codex");
         let Some(cache) = cache else { return };
         if let Err(error) = std::fs::create_dir_all(&cache) {
             tracing::warn!(?error, "não consegui criar a pasta dos eventos do Codex");

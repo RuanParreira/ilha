@@ -5,11 +5,12 @@ use std::path::Path;
 /// O arquivo pode permanecer no disco: o Windows libera o lock ao encerrar
 /// o processo, inclusive após falha ou interrupção.
 pub fn acquire() -> io::Result<Option<File>> {
-    let root = std::env::var_os("LOCALAPPDATA")
+    let path = crate::store::data_path("instance.lock")
         .ok_or_else(|| io::Error::other("LOCALAPPDATA indisponível"))?;
-    let directory = Path::new(&root).join("Ilha");
-    std::fs::create_dir_all(&directory)?;
-    lock(&directory.join("instance.lock"))
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+    lock(&path)
 }
 
 fn lock(path: &Path) -> io::Result<Option<File>> {

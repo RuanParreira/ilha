@@ -131,7 +131,7 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
             return;
         }
         // Pasta dos hooks: criada já para o `notify` poder observá-la.
-        let waiting_dir = crate::agents::windows_dir("claude")
+        let waiting_dir = crate::store::data_path("claude")
             .unwrap_or_else(|| root.join("../../").join(WAITING_DIR));
         forget_old_ends(&waiting_dir);
         if std::fs::create_dir_all(&waiting_dir).is_ok()
