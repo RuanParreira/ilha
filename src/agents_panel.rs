@@ -273,7 +273,10 @@ impl State {
         }
         self.limits_fetching = true;
         self.limits_at = Some(Instant::now());
-        cosmic::task::future(async { Message::LimitsFetched(claude::fetch_limits().await) })
+        let logged_out = self.unavailable == Some(claude::Unavailable::Login);
+        cosmic::task::future(async move {
+            Message::LimitsFetched(claude::fetch_limits(logged_out).await)
+        })
     }
 
     /// Pose do mascote do agente escolhido; `None` sem logs dele.

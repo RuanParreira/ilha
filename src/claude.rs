@@ -54,6 +54,8 @@ const ENDING_GRACE: Duration = Duration::from_secs(5);
 /// A sessão nova que o `/clear` abre começa até este tempo depois dele.
 const CLEAR_LINK: Duration = Duration::from_secs(10);
 const ENDED_KEEP: Duration = Duration::from_secs(24 * 3600);
+/// De quanto em quanto tempo apagar as marcas de fim vencidas.
+const CLEAN_ENDS: Duration = Duration::from_secs(3600);
 /// Onde os hooks do Claude Code marcam pedidos de aprovação abertos
 /// (`<sessão>.waiting`), compactações em curso (`<sessão>.compacting`) e
 /// sessões encerradas (`<sessão>.ended`): `%LOCALAPPDATA%\Ilha\claude`. Sem
@@ -147,6 +149,7 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
         };
 
         let mut last = None;
+        let mut cleaned = Instant::now();
         loop {
             let stats = tracker.stats();
             if last.as_ref() != Some(&stats) {
@@ -176,7 +179,16 @@ pub fn watch() -> impl futures::Stream<Item = ClaudeStats> {
                     }
                     changed.sort();
                     changed.dedup();
+                    // Com a ilha semanas no ar, a limpeza da partida não basta:
+                    // cada sessão encerrada deixa uma marca, e `marks` lê todas.
+                    let clean = cleaned.elapsed() >= CLEAN_ENDS;
+                    if clean {
+                        cleaned = Instant::now();
+                    }
                     tracker = tokio::task::spawn_blocking(move || {
+                        if clean && let Some(dir) = &tracker.waiting_dir {
+                            forget_old_ends(dir);
+                        }
                         for path in changed.iter().filter(|p| p.extension().is_some_and(|e| e == "jsonl")) {
                             tracker.read_new(path);
                         }
@@ -1049,7 +1061,10 @@ impl Limits {
 /// consulta a conta com o login dele; a ilha não toca na credencial nem na
 /// rede. `/usage` é um comando local, não manda mensagem ao modelo, e
 /// `--no-session-persistence` evita um log novo (que pareceria atividade).
-pub async fn fetch_limits() -> Result<Limits, Unavailable> {
+///
+/// Com `logged_out` (a última consulta achou o login vencido), roda antes só o
+/// `claude auth status`, bem mais leve, e para aí enquanto o login não voltar.
+pub async fn fetch_limits(logged_out: bool) -> Result<Limits, Unavailable> {
     let home = std::env::home_dir().ok_or(Unavailable::Other)?;
     // O instalador nativo põe o `claude` em `~/.local/bin`, que nem sempre
     // está no PATH da ilha.
@@ -1063,9 +1078,16 @@ pub async fn fetch_limits() -> Result<Limits, Unavailable> {
         local.into_os_string()
     } else if let Some(npm) = npm {
         npm.into_os_string()
+    } else if let Some(found) =
+        std::env::var_os("PATH").and_then(|paths| find_claude(std::env::split_paths(&paths)))
+    {
+        found.into_os_string()
     } else {
         "claude".into()
     };
+    if logged_out && why_unavailable(&program).await == Unavailable::Login {
+        return Err(Unavailable::Login);
+    }
     let mut cmd = tokio::process::Command::new(&program);
     // Sem hooks: senão o `SessionEnd` do usuário marcava esta consulta como
     // uma sessão encerrada (e aparecia um slime se despedindo).
@@ -1123,6 +1145,13 @@ async fn why_unavailable(program: &std::ffi::OsStr) -> Unavailable {
         Ok(Ok(out)) if logged_out(&String::from_utf8_lossy(&out.stdout)) => Unavailable::Login,
         _ => Unavailable::Other,
     }
+}
+
+/// O `claude` no PATH. Só pelo nome, o `Command` procura apenas `.exe`, e o
+/// pnpm, o nvm ou outro prefixo do npm instalam um `claude.cmd`.
+fn find_claude(dirs: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+    dirs.flat_map(|dir| [dir.join("claude.exe"), dir.join("claude.cmd")])
+        .find(|path| path.is_file())
 }
 
 /// `"loggedIn": false` na saída JSON do `claude auth status`.
@@ -1354,6 +1383,39 @@ mod tests {
             r#"{ "loggedIn": true, "authMethod": "claude.ai" }"#
         ));
         assert!(!logged_out("não é JSON"));
+    }
+
+    #[test]
+    fn only_expired_end_marks_are_deleted() {
+        let dir = std::env::temp_dir().join(format!("ilha-ends-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = SystemTime::now() - ENDED_KEEP - Duration::from_secs(60);
+        let mark = |name: &str, at: Option<SystemTime>| {
+            let path = dir.join(name);
+            let file = File::create(&path).unwrap();
+            if let Some(at) = at {
+                file.set_modified(at).unwrap();
+            }
+            path
+        };
+        let expired = mark("a.ended", Some(old));
+        let recent = mark("b.ended", None);
+        let waiting = mark("c.waiting", Some(old));
+        forget_old_ends(&dir);
+        assert!(!expired.exists());
+        assert!(recent.exists() && waiting.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn finds_a_claude_cmd_on_the_path() {
+        let dir = std::env::temp_dir().join(format!("ilha-path-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cmd = dir.join("claude.cmd");
+        std::fs::write(&cmd, "@echo off").unwrap();
+        let empty = std::env::temp_dir().join("ilha-path-test-vazia");
+        assert_eq!(find_claude([empty, dir.clone()].into_iter()), Some(cmd));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
