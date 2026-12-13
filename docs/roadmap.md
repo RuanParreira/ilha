@@ -32,13 +32,15 @@ aparece e nada roda.
 ## 2. Janela de configurações
 
 Janela separada, normal (com borda e na barra de tarefas), aberta pela
-engrenagem na ilha e por um atalho "Configurações da Ilha" no menu Iniciar.
+engrenagem na ilha, pelo item "Configurações" no menu do ícone da bandeja
+(clique direito, ao lado de "Encerrar a ilha") e por um atalho
+"Configurações da Ilha" no menu Iniciar.
 Como só roda uma ilha por vez, o atalho avisa a ilha aberta para mostrar a
 janela. Preferências em `%LOCALAPPDATA%\Ilha\config.json`, aplicadas ao vivo.
 
-- [ ] Engrenagem na ilha que abre a janela.
+- [ ] Engrenagem na ilha e item "Configurações" no menu da bandeja.
 - [ ] **Ocultação:** "sempre visível", "ocultar quando atrapalha" (padrão) e
-      "ocultar sempre". Quando atrapalha = app maximizado ocupando o topo do
+      "ocultar sempre". Quando atrapalha = janela com o topo sob a ilha no
       monitor da ilha (com a barra de tarefas embaixo, ela cobre as abas do
       Chrome). Oculta, vira só a ponta da ilha no topo (140×8, sem orelhas),
       que não cobre as abas; o mouse nela traz a pílula de volta, e avisos

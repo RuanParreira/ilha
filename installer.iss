@@ -65,6 +65,20 @@ Type: dirifempty; Name: "{app}"
 ; Os dados em %LOCALAPPDATA%\Ilha (tarefas, bandeja, preferências) ficam.
 
 [Code]
+// Pede para a ilha encerrar sozinha (ela tira o ícone da bandeja) antes do
+// taskkill /F, que fica de reserva.
+procedure CloseIsland();
+begin
+  PostBroadcastMessage(RegisterWindowMessage('IlhaEncerrar'), 0, 0);
+  Sleep(1000);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+    CloseIsland();
+end;
+
 // Já instalada: avisa que é uma atualização (ou reinstalação) e deixa desistir.
 function InitializeSetup(): Boolean;
 var
@@ -89,6 +103,7 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
+  CloseIsland();
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#Exe}', '', SW_HIDE, ewWaitUntilTerminated, Code);
   Sleep(500);
   Result := '';

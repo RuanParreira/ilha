@@ -25,16 +25,24 @@ use windows_sys::Win32::System::RemoteDesktop::{
 };
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{
+    DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION,
+    NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, SetWindowSubclass,
+    Shell_NotifyIconW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
-    GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, MB_ICONERROR, MB_OK, MessageBoxW,
-    OBJID_WINDOW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_NCACTIVATE, WM_NCPAINT,
-    WM_WTSSESSION_CHANGE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, EVENT_OBJECT_LOCATIONCHANGE,
+    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT,
+    GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible,
+    LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MessageBoxW, OBJID_WINDOW, PostMessageW,
+    RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use crate::app::SURFACE;
@@ -209,11 +217,62 @@ impl NativeWindow {
                 size_of::<u32>() as u32,
             );
         }
+        // Janela de ferramenta: fica fora do Alt+Tab. A ilha é um acessório,
+        // não um app. O winit põe WS_EX_APPWINDOW, que anularia isso.
+        // SAFETY: handle vivo; só troca bits do estilo estendido.
+        unsafe {
+            let style = GetWindowLongPtrW(native.hwnd as HWND, GWL_EXSTYLE);
+            SetWindowLongPtrW(
+                native.hwnd as HWND,
+                GWL_EXSTYLE,
+                (style | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize),
+            );
+        }
+        // O seletor do Chrome (WebRTC) lista janela de ferramenta, mas pula as
+        // que têm dono: a ilha ganha uma dona invisível que nunca aparece.
+        // SAFETY: classe do sistema; a dona vive o programa todo, nesta thread.
+        unsafe {
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let owner = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                GetWindowLongPtrW(native.hwnd as HWND, GWLP_HINSTANCE) as _,
+                std::ptr::null(),
+            );
+            if !owner.is_null() {
+                SetWindowLongPtrW(native.hwnd as HWND, GWLP_HWNDPARENT, owner as isize);
+                // Mensagens para todas as janelas (HWND_BROADCAST) só chegam às
+                // sem dono: o pedido de encerrar e o TaskbarCreated passam pela dona.
+                SetWindowSubclass(owner, Some(owner_proc), 1, 0);
+            }
+        }
         // SAFETY: mesma thread da janela; a função vive o programa todo.
         if unsafe { SetWindowSubclass(native.hwnd as HWND, Some(no_frame), 1, 0) } == 0 {
             return Err(error("SetWindowSubclass"));
         }
         ISLAND.store(native.hwnd, Ordering::Relaxed);
+        // SAFETY: string terminada em zero, válida durante a chamada.
+        let created: Vec<u16> = "TaskbarCreated\0".encode_utf16().collect();
+        TASKBAR_CREATED.store(
+            unsafe { RegisterWindowMessageW(created.as_ptr()) },
+            Ordering::Relaxed,
+        );
+        let quit: Vec<u16> = "IlhaEncerrar\0".encode_utf16().collect();
+        // SAFETY: igual ao de cima.
+        QUIT_MESSAGE.store(
+            unsafe { RegisterWindowMessageW(quit.as_ptr()) },
+            Ordering::Relaxed,
+        );
+        // Sem ícone (Explorer fora do ar), a ilha funciona; ele volta com o TaskbarCreated.
+        tray_icon(native.hwnd as HWND, NIM_ADD);
         // SAFETY: callback fora de contexto, entregue no loop desta thread.
         let hook = unsafe {
             SetWinEventHook(
@@ -1052,6 +1111,134 @@ fn raise() {
     }
 }
 
+/// Mensagem que a bandeja do sistema manda à ilha (clique no ícone).
+const TRAY_MESSAGE: u32 = WM_APP + 1;
+const MENU_QUIT: usize = 1;
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Pedido de encerrar vindo de fora (instalador, `windows.ps1`), antes do
+/// `taskkill /F`: assim a ilha tira o ícone da bandeja em vez de deixá-lo lá.
+static QUIT_MESSAGE: AtomicU32 = AtomicU32::new(0);
+/// Enter ou espaço no ícone escolhido pelo teclado (falta no windows-sys).
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+static TRAY_CLICKS: Mutex<Option<UnboundedSender<()>>> = Mutex::new(None);
+
+/// Cliques (ou Enter) no ícone da bandeja.
+pub fn tray_clicks() -> UnboundedReceiver<()> {
+    let (tx, rx) = unbounded();
+    *TRAY_CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// Janela-dona invisível da ilha: recebe o que vai a todas as janelas
+/// (HWND_BROADCAST chega só às sem dono): pedido de encerrar e TaskbarCreated.
+unsafe extern "system" fn owner_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let island = ISLAND.load(Ordering::Relaxed) as HWND;
+    if msg != 0 && msg == QUIT_MESSAGE.load(Ordering::Relaxed) {
+        request_quit(island);
+        return 0;
+    }
+    // Explorer reiniciado: a bandeja nova não conhece o ícone.
+    if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
+        tray_icon(island, NIM_ADD);
+        return 0;
+    }
+    // SAFETY: repassa a mensagem recebida para a mesma janela.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Encerra de verdade: o WM_CLOSE comum (Alt+F4) só fecha o painel.
+fn request_quit(hwnd: HWND) {
+    QUIT.store(true, Ordering::Relaxed);
+    // SAFETY: só posta uma mensagem para a própria janela.
+    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+}
+/// "Encerrar" escolhido no menu: o WM_CLOSE que segue é para encerrar de verdade.
+static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// Põe (`NIM_ADD`) ou tira (`NIM_DELETE`) o ícone da ilha da bandeja do sistema.
+fn tray_icon(hwnd: HWND, action: u32) {
+    // SAFETY: estrutura zerada e preenchida aqui, válida durante as chamadas;
+    // o ícone vem do recurso 1 do .exe (build.rs) e vive o programa todo.
+    unsafe {
+        let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = hwnd;
+        data.uID = 1;
+        if action == NIM_ADD {
+            let instance = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+            data.hIcon = LoadImageW(
+                instance as _,
+                1 as _,
+                IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON),
+                GetSystemMetrics(SM_CYSMICON),
+                0,
+            ) as _;
+            data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+            data.uCallbackMessage = TRAY_MESSAGE;
+            for (slot, unit) in data.szTip.iter_mut().zip("Ilha".encode_utf16()) {
+                *slot = unit;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+                tracing::warn!("ícone da bandeja recusado");
+                return;
+            }
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            Shell_NotifyIconW(NIM_SETVERSION, &data);
+        } else {
+            Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+}
+
+/// Tira o ícone ao encerrar; senão ele fica na bandeja até o mouse passar.
+pub fn remove_tray_icon() {
+    let island = ISLAND.load(Ordering::Relaxed) as HWND;
+    if !island.is_null() {
+        tray_icon(island, NIM_DELETE);
+    }
+}
+
+/// O pedido de fechar a janela veio do "Encerrar" da bandeja (e não do Alt+F4).
+pub fn quit_requested() -> bool {
+    QUIT.load(Ordering::Relaxed)
+}
+
+fn tray_menu(hwnd: HWND, x: i32, y: i32) {
+    // SAFETY: menu criado e destruído aqui; a ilha vira primeiro plano só
+    // para o menu fechar ao clicar fora (exigência do Windows).
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        let quit: Vec<u16> = "Encerrar a ilha\0".encode_utf16().collect();
+        AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
+        SetForegroundWindow(hwnd);
+        let chosen = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            x,
+            y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(menu);
+        if chosen as usize == MENU_QUIT {
+            request_quit(hwnd);
+        }
+    }
+}
+
 /// O Windows ativa a ilha quando o app à frente é minimizado e pinta a
 /// moldura nativa (azul-clara) sobre a área sem decoração. O renderer só
 /// redesenha o que mudou, então a moldura ficava até o próximo clique.
@@ -1074,6 +1261,20 @@ unsafe extern "system" fn no_frame(
             {
                 LOCKED.store(wparam as u32 == WTS_SESSION_LOCK, Ordering::Relaxed);
                 check_fullscreen();
+                0
+            }
+            TRAY_MESSAGE => {
+                // NOTIFYICON_VERSION_4: evento na palavra baixa de lParam,
+                // posição da âncora em wParam.
+                if lparam as u32 & 0xFFFF == WM_CONTEXTMENU {
+                    let x = (wparam & 0xFFFF) as i16 as i32;
+                    let y = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+                    tray_menu(hwnd, x, y);
+                } else if matches!(lparam as u32 & 0xFFFF, NIN_SELECT | NIN_KEYSELECT)
+                    && let Some(tx) = &*TRAY_CLICKS.lock().unwrap_or_else(|e| e.into_inner())
+                {
+                    let _ = tx.unbounded_send(());
+                }
                 0
             }
             _ => DefSubclassProc(hwnd, msg, wparam, lparam),

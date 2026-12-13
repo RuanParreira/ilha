@@ -26,7 +26,9 @@ Windows 10 ou 11, 64 bits.
 3. Escolha se a ilha inicia junto com o Windows e conclua.
 
 A ilha aparece no topo da tela; clique nela para abrir. Esc ou um clique
-fora a recolhem, e Alt+F4 com ela aberta encerra.
+fora a recolhem. Ela também tem um ícone na bandeja do sistema (ao lado do
+relógio, talvez dentro da seta ^): o clique abre a ilha, e o botão direito
+mostra "Encerrar a ilha".
 
 Para atualizar, rode o instalador da versão nova: agenda, tarefas e bandeja
 são mantidas. Para remover, use **Configurações > Aplicativos > Aplicativos
@@ -36,8 +38,9 @@ instalados > Ilha**.
 
 **Fechada**, a ilha é uma pílula discreta que mostra o que está acontecendo:
 a capa e as ondas da música tocando, o timer correndo, o pet do agente
-trabalhando, um lembrete da agenda. Com um app maximizado ocupando o topo, ela
-se recolhe a um traço para não cobrir as abas; em tela cheia, some.
+trabalhando, um lembrete da agenda. Com um app ocupando o topo (maximizado ou
+encaixado), ela se recolhe a um traço para não cobrir as abas; em tela cheia,
+some.
 
 **Aberta**, tem uma aba para cada coisa:
 

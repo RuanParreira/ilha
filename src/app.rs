@@ -825,6 +825,23 @@ mod tests {
     }
 
     #[test]
+    fn tray_icon_opens_and_closes_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        // Fechada com o foco (outro app fechou): o clique no ícone abre.
+        let _ = ilha.update(Message::Unfocused);
+        let _ = ilha.update(Message::TrayIcon);
+        assert!(ilha.open);
+        // Aberta: clicar na barra tira o foco e fecha; o clique não reabre.
+        let _ = ilha.update(Message::Unfocused);
+        let _ = ilha.update(Message::TrayIcon);
+        assert!(!ilha.open);
+        // Alt+F4 fecha o painel sem encerrar.
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Quit);
+        assert!(!ilha.open);
+    }
+
+    #[test]
     fn quick_toggles_never_jump_content_opacity() {
         let (mut ilha, _) = Ilha::new();
         let start = Instant::now();
@@ -998,6 +1015,9 @@ pub(crate) struct Ilha {
     keep_open: bool,
     /// Fim do último arrasto de itens da bandeja (ver `OWN_DRAG_ECHO`).
     drag_out_end: Option<Instant>,
+    /// Quando a ilha perdeu o foco: o clique no ícone da bandeja tira o foco
+    /// antes de chegar, e sem isso fechar pelo ícone a reabria.
+    unfocused_at: Option<Instant>,
     pub todo: crate::todo::State,
     /// Último estado lido do mixer; `None` antes da primeira leitura.
     pub mixer: Option<Result<crate::audio::Mixer, String>>,
@@ -1097,6 +1117,8 @@ pub(crate) enum Message {
     TrayLasso(f32, f32),
     /// Clique fora da ilha visto pelo gancho de mouse (ver `keep_open`).
     OutsideClick,
+    /// Clique (ou Enter) no ícone da bandeja do sistema.
+    TrayIcon,
     Start(Kind, Duration),
     Pause,
     Cancel,
@@ -1181,6 +1203,7 @@ impl Ilha {
                 calendar: crate::calendar_panel::State::new(Local::now().date_naive()),
                 tray: crate::tray::State::default(),
                 keep_open: false,
+                unfocused_at: None,
                 drag_out_end: None,
                 todo: crate::todo::State::default(),
                 mixer: None,
@@ -1249,7 +1272,13 @@ impl Ilha {
                 self.layout()
             }
             Message::Ready(Err(err)) => Err(err),
-            Message::Quit => return iced::exit(),
+            // Alt+F4 só fecha o painel: a ilha fechada pode estar com o foco
+            // depois de outro app fechar, e encerrá-la ali era um acidente.
+            Message::Quit if !crate::native::quit_requested() => self.set_open(false),
+            Message::Quit => {
+                crate::native::remove_tray_icon();
+                return iced::exit();
+            }
             Message::Media(update) => {
                 let old_size = self.target_size();
                 if let (Some(pinned), Some(old)) = (&self.pinned, &self.media)
@@ -1757,7 +1786,25 @@ impl Ilha {
                 self.start_art_morph();
             }),
             Message::Unfocused if self.keep_open => Ok(()),
-            Message::Unfocused => return self.update(Message::Close),
+            Message::Unfocused => {
+                // Só aberta: fechada, ela também pode ter o foco (outro app
+                // fechou), e o clique no ícone logo depois seria ignorado.
+                if self.open {
+                    self.unfocused_at = Some(Instant::now());
+                }
+                return self.update(Message::Close);
+            }
+            Message::TrayIcon if self.fullscreen || self.open => Ok(()),
+            // O clique veio logo depois de a ilha perder o foco para a barra:
+            // ela estava aberta e o usuário quis fechar.
+            Message::TrayIcon
+                if self
+                    .unfocused_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(500)) =>
+            {
+                Ok(())
+            }
+            Message::TrayIcon => self.set_open(true),
             Message::OutsideClick if self.keep_open => return self.update(Message::Close),
             Message::OutsideClick => Ok(()),
             Message::TraySelect(path) => {
@@ -2633,6 +2680,7 @@ impl Ilha {
             Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
             Subscription::run(crate::native::blocked_events).map(Message::Blocked),
             Subscription::run(crate::native::outside_clicks).map(|()| Message::OutsideClick),
+            Subscription::run(crate::native::tray_clicks).map(|()| Message::TrayIcon),
             Subscription::run(media::watch).map(Message::Media),
             Subscription::run(crate::claude::watch).map(Message::Claude),
             Subscription::run(crate::codex::watch).map(Message::Codex),
