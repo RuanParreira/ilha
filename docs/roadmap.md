@@ -26,7 +26,7 @@ aparece e nada roda.
       opcionais: sem eles, só esses três estados não aparecem.
 - [ ] **Fase 4: focar a sessão.** Clicar no aviso ou num slime traz o terminal
       ou o app da sessão para a frente (`SetForegroundWindow` tem restrições).
-- [ ] Aba Agents aparecer sem reiniciar a ilha quando o Claude Code/Codex for
+- [x] Aba Agents aparecer sem reiniciar a ilha quando o Claude Code/Codex for
       instalado depois.
 
 ## 2. Janela de configurações

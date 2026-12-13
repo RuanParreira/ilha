@@ -61,8 +61,10 @@ const CLEAN_ENDS: Duration = Duration::from_secs(3600);
 /// sessões encerradas (`<sessão>.ended`): `%LOCALAPPDATA%\Ilha\claude`. Sem
 /// `LOCALAPPDATA`, o mesmo caminho a partir da pasta do usuário.
 const WAITING_DIR: &str = r"AppData\Local\Ilha\claude";
-/// Sem `~/.claude/projects`, de quanto em quanto tempo ver se apareceu.
-const INSTALL_CHECK: Duration = Duration::from_secs(5 * 60);
+/// Sem `~/.claude/projects`, de quanto em quanto tempo ver se apareceu (a
+/// primeira sessão a cria): a aba Agents surge logo, sem reiniciar a ilha. Um
+/// `is_dir` só, barato mesmo para quem nunca instala o Claude Code.
+const INSTALL_CHECK: Duration = Duration::from_secs(5);
 /// Junta rajadas de escrita (o Claude grava várias linhas seguidas).
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
