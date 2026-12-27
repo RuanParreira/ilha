@@ -98,6 +98,27 @@ begin
   Result := MsgBox(Question, mbConfirmation, MB_YESNO) = IDYES;
 end;
 
+// Atualizando, "Iniciar com o Windows" segue o atalho que existe agora: as
+// configurações da ilha também o criam e apagam, e o Inno marcaria de novo a
+// escolha da instalação anterior.
+var
+  StartupChecked: Boolean;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or StartupChecked then
+    Exit;
+  StartupChecked := True;
+  if not RegValueExists(HKCU,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#AppId}_is1',
+    'DisplayVersion') then
+    Exit;
+  if FileExists(ExpandConstant('{userstartup}\Ilha.lnk')) then
+    WizardSelectTasks('startup')
+  else
+    WizardSelectTasks('!startup');
+end;
+
 // A ilha roda o tempo todo; precisa fechar antes de trocar o executável.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var

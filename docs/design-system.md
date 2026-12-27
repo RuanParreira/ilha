@@ -25,7 +25,7 @@ lado precisam de folga.
 
 | Nome | Uso |
 |------|-----|
-| `BLUE` | destaque geral: aba ativa, dia de hoje, foco de campo, timer |
+| `accent()` | destaque geral, à escolha do usuário (`Accent`, azul por padrão): aba ativa, dia de hoje, foco de campo, timer |
 | `GREEN` | pausa do pomodoro, concluído |
 | `AMBER` | esperando o usuário (agents) |
 
@@ -55,6 +55,9 @@ Texto e superfícies são branco com transparência:
 - Ilha fechada (`PILL_HEIGHT` 32): conteúdo a `PILL_RIGHT` (16) da direita; o
   ícone da esquerda fica concêntrico com a ponta (`pill_padding(lado)`: o
   mesmo recuo de cima e de baixo).
+- Ilha flutuante (opção): 6 px abaixo do topo (`FLOAT_TOP`), pontas redondas e
+  os quatro cantos do painel iguais. Fechada sem nada a mostrar, 150 × 32;
+  recolhida, 72 × 10 e a 2 px do topo. O vão de cima é invisível, mas recebe o mouse.
 
 ## Peças
 

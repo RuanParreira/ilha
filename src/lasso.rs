@@ -12,8 +12,6 @@ use cosmic::{Element, Renderer, Theme};
 
 use crate::app::Message;
 
-const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
-
 /// `content` com a seleção por área; publica `TrayLasso(de, até)` com o
 /// trecho horizontal coberto, em coordenadas locais (0 = borda esquerda).
 pub fn lasso<'a>(content: Element<'a, Message>, alpha: f32) -> Element<'a, Message> {
@@ -102,14 +100,14 @@ impl Widget<Message, Theme, Renderer> for Lasso<'_> {
                         width: 1.0,
                         color: Color {
                             a: 0.7 * self.alpha,
-                            ..BLUE
+                            ..crate::ds::accent()
                         },
                     },
                     ..Default::default()
                 },
                 Color {
                     a: 0.15 * self.alpha,
-                    ..BLUE
+                    ..crate::ds::accent()
                 },
             );
         }

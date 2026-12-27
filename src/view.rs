@@ -10,7 +10,7 @@ use cosmic::widget::{self, button, column, container, icon, row, text};
 use crate::app::{Ilha, Message, MixerTarget, Page};
 use crate::{calendar, media, timer, wave};
 
-use crate::ds::{self, BLUE, GREEN, card, white};
+use crate::ds::{self, GREEN, card, white};
 const TRAY_GAP: f32 = 10.0;
 const TRAY_TILE: f32 = 92.0;
 /// Cartões à vista na bandeja; o resto da largura é a área de soltar.
@@ -43,7 +43,7 @@ fn symbol(svg: &'static [u8], size: u16, alpha: f32) -> Element<'static, Message
     tinted_icon(svg, size, white(1.0), alpha)
 }
 
-/// Aba do painel: só o texto, com um tracinho azul embaixo da ativa.
+/// Aba do painel: só o texto, com um tracinho no destaque embaixo da ativa.
 fn control(
     title: &'static str,
     action: Message,
@@ -52,7 +52,13 @@ fn control(
 ) -> Element<'static, Message> {
     let mark = container(widget::Space::new()).width(16).height(2).class(
         cosmic::theme::Container::custom(move |_| container::Style {
-            background: active.then(|| Color { a: alpha, ..BLUE }.into()),
+            background: active.then(|| {
+                Color {
+                    a: alpha,
+                    ..ds::accent()
+                }
+                .into()
+            }),
             border: Border {
                 radius: 1.0.into(),
                 ..Default::default()
@@ -130,6 +136,18 @@ pub fn tabs(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     if ilha.page == Page::Tray && ilha.tray.files.items.len() >= CLEAR_ALL_FROM {
         tabs.push(chip_action("Limpar", Message::TrayClear, false, alpha));
     }
+    tabs.push(
+        button::custom(tinted_icon(
+            include_bytes!("../assets/icons/ilha-settings-symbolic.svg"),
+            16,
+            white(1.0),
+            0.55 * alpha,
+        ))
+        .padding(4)
+        .on_press(Message::Settings(crate::settings::Action::Open))
+        .class(cosmic::theme::Button::Transparent)
+        .into(),
+    );
     let tabs = row::with_children(tabs)
         .spacing(22)
         .align_y(Alignment::Center);
@@ -348,6 +366,8 @@ const TODO_LEFT: f32 = 170.0;
 pub const MIXER_HEIGHT: f32 = 174.0;
 const MIXER_ROW: f32 = 28.0;
 const MIXER_VISIBLE: usize = 4;
+/// Duas linhas de chips (22) com 6 de vão.
+const OUTPUTS_HEIGHT: f32 = 50.0;
 
 /// Mixer: à esquerda o volume geral e as saídas, à direita uma linha por app,
 /// cada lado num cartão.
@@ -377,6 +397,29 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .spacing(6)
     .wrap()
     .vertical_spacing(6);
+    // Os chips quebram conforme o nome: só o layout sabe a altura de todos.
+    let outputs = cosmic::iced::widget::sensor(outputs)
+        .on_resize(|size| Message::OutputsResized(size.height));
+    let mut outputs: Vec<Element<'_, Message>> = vec![
+        widget::scrollable(outputs)
+            .direction(hidden_scrollbar())
+            .on_scroll(|viewport| {
+                let y = viewport.relative_offset().y;
+                Message::OutputsScrolled(if y.is_finite() { y } else { 0.0 })
+            })
+            .height(Length::Fixed(OUTPUTS_HEIGHT))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if ilha.outputs_height > OUTPUTS_HEIGHT {
+        outputs.push(scroll_bar(
+            OUTPUTS_HEIGHT / ilha.outputs_height,
+            ilha.outputs_scroll,
+            true,
+            Length::Fixed(OUTPUTS_HEIGHT),
+            alpha,
+        ));
+    }
     let dim = white(0.45 * alpha);
     let general = card(
         column::with_children(vec![
@@ -406,11 +449,7 @@ fn mixer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 .class(cosmic::theme::Text::Color(dim))
                 .into(),
             // Até duas linhas de chips; com mais saídas, o resto rola.
-            widget::scrollable(outputs)
-                .direction(hidden_scrollbar())
-                .height(Length::Fixed(50.0))
-                .width(Length::Fill)
-                .into(),
+            row::with_children(outputs).spacing(6).into(),
         ])
         .spacing(8),
         alpha,
@@ -903,7 +942,7 @@ fn task_title(title: &str, done: bool, alpha: f32) -> Element<'_, Message> {
 
 fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, Message> {
     let done = task.done;
-    // Marcador redondo: vazado pendente; azul com ✓ quando feita.
+    // Marcador redondo: vazado pendente; no destaque com ✓ quando feita.
     let mark = container(if done {
         tinted_icon(
             include_bytes!("../assets/icons/ilha-check-symbolic.svg"),
@@ -963,11 +1002,14 @@ fn todo_row(index: usize, task: &crate::todo::Task, alpha: f32) -> Element<'_, M
 fn tray_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     let count = ilha.tray.files.items.len();
     // Área de soltar tracejada: o cartão inteiro vazio, ao lado dos arquivos
-    // quando há algum. Azul enquanto um arquivo passa por cima.
+    // quando há algum. No destaque enquanto um arquivo passa por cima.
     let drop = cosmic::iced::widget::stack(vec![
         cosmic::iced::widget::canvas(crate::tray_core::DropZone {
             color: if ilha.tray.hovered {
-                Color { a: alpha, ..BLUE }
+                Color {
+                    a: alpha,
+                    ..ds::accent()
+                }
             } else {
                 white(0.15 * alpha)
             },
@@ -1258,7 +1300,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             .center_y(28)
             .class(cosmic::theme::Container::custom(move |_| {
                 container::Style {
-                    background: is_today.then(|| ds::tint(BLUE, alpha).into()),
+                    background: is_today.then(|| ds::tint(ds::accent(), alpha).into()),
                     border: Border {
                         radius: 14.0.into(),
                         ..Default::default()
@@ -1270,7 +1312,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             let marked = !is_today && ilha.calendar.agenda.has(day);
             let dot = container(widget::Space::new()).width(4).height(4).class(
                 cosmic::theme::Container::custom(move |_| container::Style {
-                    background: marked.then(|| ds::tint(BLUE, alpha).into()),
+                    background: marked.then(|| ds::tint(ds::accent(), alpha).into()),
                     border: Border {
                         radius: 2.0.into(),
                         ..Default::default()
@@ -1295,7 +1337,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                     calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize],
                     ds::TEXT_SMALL,
                     if is_today {
-                        ds::tint(BLUE, alpha)
+                        ds::tint(ds::accent(), alpha)
                     } else {
                         white(ds::INK_FAINT * alpha)
                     },
@@ -2060,12 +2102,12 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     .into()
 }
 
-/// Azul no timer e no foco; verde na pausa do pomodoro.
+/// Destaque no timer e no foco; verde na pausa do pomodoro.
 pub(crate) fn timer_color(kind: timer::Kind) -> Color {
     if kind == timer::Kind::Break {
         GREEN
     } else {
-        BLUE
+        ds::accent()
     }
 }
 
@@ -2094,7 +2136,9 @@ fn timer_ring(ilha: &Ilha, size: f32, with_name: bool, alpha: f32) -> Element<'s
             alpha,
         ),
     };
-    let color = ilha.timer.map_or(BLUE, |timer| timer_color(timer.kind));
+    let color = ilha
+        .timer
+        .map_or(ds::accent(), |timer| timer_color(timer.kind));
     cosmic::iced::widget::stack(vec![
         cosmic::iced::widget::canvas(timer::Ring {
             fraction: ilha.timer.map_or(0.0, |timer| timer.fraction_left(now)),
@@ -2207,29 +2251,27 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                 ])
                 .align_x(Alignment::Center),
                 Message::Start(timer::Kind::Plain, total),
-                running(timer::Kind::Plain, total).then_some(BLUE),
+                running(timer::Kind::Plain, total).then_some(ds::accent()),
                 alpha,
             )
             .height(Length::Fill)
             .into()
         })
         .collect::<Vec<_>>();
-    // Faixa do Pomodoro, da altura dos tempos: cérebro e nome em azul claro.
-    let light_blue = Color::from_rgba(0.56, 0.71, 1.0, alpha);
+    // Faixa do Pomodoro, da altura dos tempos: cérebro e nome no destaque
+    // clareado, para se lerem sobre o fundo da mesma cor.
+    let light = ds::lighten(ds::accent());
     let pomodoro = ds::tile(
         row::with_children(vec![
             tinted_icon(
                 include_bytes!("../assets/icons/ilha-brain-symbolic.svg"),
                 16,
-                Color {
-                    a: 1.0,
-                    ..light_blue
-                },
+                light,
                 alpha,
             ),
             text::body("Pomodoro")
                 .size(ds::TEXT_BODY)
-                .class(cosmic::theme::Text::Color(light_blue))
+                .class(cosmic::theme::Text::Color(Color { a: alpha, ..light }))
                 .width(Length::Fill)
                 .into(),
             label("25 + 5 min", ds::TEXT_SMALL, dim),
@@ -2238,7 +2280,7 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .padding([0, 14])
         .align_y(Alignment::Center),
         Message::Start(timer::Kind::Focus, timer::POMODORO_FOCUS),
-        Some(BLUE),
+        Some(ds::accent()),
         alpha,
     )
     .height(Length::Fill)
@@ -2362,7 +2404,14 @@ pub fn agenda_notice(
             .class(cosmic::theme::Text::Color(white(alpha)))
             .width(Length::Fill)
             .into(),
-        label(when, ds::TEXT_SMALL, Color { a: alpha, ..BLUE }),
+        label(
+            when,
+            ds::TEXT_SMALL,
+            Color {
+                a: alpha,
+                ..ds::accent()
+            },
+        ),
     ])
     .spacing(10)
     .width(320)
@@ -2464,7 +2513,7 @@ pub(crate) fn field<'a>(
         } else if focused {
             Color {
                 a: 0.55 * alpha,
-                ..BLUE
+                ..ds::accent()
             }
         } else {
             white(0.09 * alpha)
@@ -2476,7 +2525,7 @@ pub(crate) fn field<'a>(
         text_color: Some(white(alpha)),
         selected_fill: Color {
             a: 0.5 * alpha,
-            ..BLUE
+            ..ds::accent()
         },
     };
     widget::text_input(placeholder, value)

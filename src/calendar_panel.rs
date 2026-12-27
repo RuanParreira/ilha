@@ -11,7 +11,6 @@ use crate::ds::white;
 use crate::view::{field, hidden_scrollbar, pill};
 use crate::{calendar, ds};
 
-const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
 /// Hora do aviso dos compromissos de dia todo.
 const MORNING: NaiveTime = NaiveTime::from_hms_opt(9, 0, 0).unwrap();
 const DEFAULT_LEAD: u16 = 10;
@@ -382,7 +381,10 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     }
     let grid = column::with_children(rows).spacing(3).width(GRID_W);
     let number = if state.picked == today {
-        Color { a: alpha, ..BLUE }
+        Color {
+            a: alpha,
+            ..crate::ds::accent()
+        }
     } else {
         white(alpha)
     };
@@ -422,7 +424,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             background: Some(
                 Color {
                     a: opacity * alpha,
-                    ..BLUE
+                    ..crate::ds::accent()
                 }
                 .into(),
             ),
@@ -430,11 +432,12 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             ..Default::default()
         };
         button::custom(
-            container(
-                text::body("+ Novo")
-                    .size(crate::ds::TEXT_LABEL)
-                    .class(cosmic::theme::Text::Color(Color { a: alpha, ..BLUE })),
-            )
+            container(text::body("+ Novo").size(crate::ds::TEXT_LABEL).class(
+                cosmic::theme::Text::Color(Color {
+                    a: alpha,
+                    ..crate::ds::accent()
+                }),
+            ))
             .center_y(Length::Fill),
         )
         .height(26)
@@ -578,11 +581,17 @@ fn events_height(count: usize, max: usize) -> f32 {
     (shown * (EVENT_HEIGHT + EVENT_GAP) - EVENT_GAP).max(0.0)
 }
 
-/// Compromisso como cartão: faixa azul, título com o horário embaixo e ×.
+/// Compromisso como cartão: faixa no destaque, título com o horário embaixo e ×.
 fn event_card(entry: &agenda::Entry, alpha: f32) -> Element<'_, Message> {
     let accent = container(widget::Space::new()).width(3).height(24).class(
         cosmic::theme::Container::custom(move |_| container::Style {
-            background: Some(Color { a: alpha, ..BLUE }.into()),
+            background: Some(
+                Color {
+                    a: alpha,
+                    ..crate::ds::accent()
+                }
+                .into(),
+            ),
             border: Border {
                 radius: 1.5.into(),
                 ..Default::default()
@@ -739,7 +748,13 @@ fn day_cell(
     });
     let look = move |hovered: bool| button::Style {
         background: if current {
-            Some(Color { a: alpha, ..BLUE }.into())
+            Some(
+                Color {
+                    a: alpha,
+                    ..crate::ds::accent()
+                }
+                .into(),
+            )
         } else {
             hovered.then(|| white(0.08 * alpha).into())
         },
@@ -759,7 +774,10 @@ fn day_cell(
                         if current {
                             white(alpha)
                         } else {
-                            Color { a: alpha, ..BLUE }
+                            Color {
+                                a: alpha,
+                                ..crate::ds::accent()
+                            }
                         }
                         .into()
                     }),

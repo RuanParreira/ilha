@@ -67,10 +67,10 @@ pub struct App {
 }
 
 /// Inicia o COM na thread, se preciso, e o encerra no fim do escopo.
-struct Com(bool);
+pub(crate) struct Com(bool);
 
 impl Com {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // S_FALSE (já iniciado) também precisa do CoUninitialize; outro modo já
         // ativo (RPC_E_CHANGED_MODE) não, e o COM continua utilizável.
         Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())

@@ -13,10 +13,13 @@ use crate::native::NativeWindow;
 use crate::shape::IslandShape;
 use crate::timer::{Kind, Timer};
 
-pub const SURFACE: Size = Size::new(720.0, 340.0);
+pub const SURFACE: Size = Size::new(720.0, 348.0);
 const CLOSED: (f32, f32) = (160.0, 32.0);
 /// Com o mouse em cima, a ilha fechada cresce este tanto.
 const HOVER_GROW: (f32, f32) = (12.0, 4.0);
+/// Altura em que a flutuante, abrindo, já desceu o que o hover a levantou.
+const LIFT_END: f32 = 64.0;
+const LIFT_SECS: f32 = 0.15;
 /// Escondida em tela cheia: encolhe para o centro do topo. (Alargando, a ilha
 /// passava os últimos quadros como uma faixa fina.)
 const HIDDEN: (f32, f32) = (120.0, 0.0);
@@ -27,6 +30,14 @@ const FADE_HEIGHT: f32 = 24.0;
 /// fechada vira uma linha fina que não cobre as abas; o mouse nela a traz de
 /// volta.
 const TUCKED: (f32, f32) = (140.0, 10.0);
+/// As mesmas medidas na ilha flutuante: recolhida, uma pílula pequena, e
+/// fechada sem nada a mostrar.
+const FLOAT_LINE: (f32, f32) = (72.0, 10.0);
+const FLOAT_EMPTY: (f32, f32) = (150.0, 32.0);
+/// Quanto a flutuante sobe ao recolher, para cobrir menos das abas (fica a 2 px
+/// da beira), e a altura em que começa: abaixo do balanço da mola ao fechar.
+const FLOAT_RISE: f32 = 4.0;
+const FLOAT_RISE_FROM: f32 = 28.0;
 /// Mola da ponta: firme e sem passar do lugar (a `SOFT` levava ~0,6 s).
 const TUCK_MOTION: Motion = Motion {
     stiffness: 220.0,
@@ -51,6 +62,11 @@ const OWN_DRAG_ECHO: Duration = Duration::from_millis(250);
 const SEEK_CONFIRM: Duration = Duration::from_secs(2);
 const SEEK_MATCH: Duration = Duration::from_millis(1500);
 
+/// Contorno opcional: opaco, para o tom não depender do papel de parede, e um
+/// nada frio (o cinza neutro parecia marrom sobre o azul).
+const BORDER: Color = Color::from_rgb(0.25, 0.27, 0.3);
+const BORDER_WIDTH: f32 = 1.0;
+
 /// Silhueta com opacidade: some esmaecendo em vez de virar uma linha.
 struct Island {
     shape: IslandShape,
@@ -58,6 +74,11 @@ struct Island {
     bubble: Option<(f32, f32)>,
     /// Ponte líquida entre a ilha e a bolinha, enquanto ela viaja.
     neck: Option<iced::widget::canvas::Path>,
+    /// A mesma ponte sem a borda (só com ela ligada).
+    neck_inner: Option<iced::widget::canvas::Path>,
+    border: bool,
+    /// Quanto o desenho fica abaixo do alto da janela.
+    top: f32,
     alpha: f32,
     /// Traços da linha recolhida (o da pílula e, menor, o da bolinha), com a
     /// opacidade de cada um.
@@ -150,6 +171,26 @@ pub(crate) const BUBBLE_MARGIN: f32 = 2.0;
 const BUBBLE_GROW: f32 = 4.0;
 const BUBBLE_HOVER_SECS: f32 = 0.15;
 
+impl Island {
+    /// Retângulo invisível, em pixels inteiros e com folga, em volta de tudo. O
+    /// renderer só repinta os limites do que é desenhado: com o contorno em
+    /// frações de pixel, a linha parcial da borda antiga ficava para trás.
+    fn repaint(&self, surface_width: f32) -> iced::widget::canvas::Path {
+        // Folga para as orelhas e o antialias.
+        let left = (surface_width - self.shape.width) / 2.0 - 8.0;
+        let right = self
+            .bubble
+            .map_or(0.0, |(x0, side)| x0 + side + 2.0)
+            .max(surface_width - left);
+        let (x, y) = (left.floor(), (-self.shape.lift - 2.0).floor());
+        let bottom = (self.shape.height - self.shape.lift).max(BUBBLE + BUBBLE_GROW) + 2.0;
+        iced::widget::canvas::Path::rectangle(
+            iced::Point::new(x, y),
+            iced::Size::new(right.ceil() - x, bottom.ceil() - y),
+        )
+    }
+}
+
 impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Renderer> for Island {
     type State = ();
 
@@ -165,13 +206,32 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
             return vec![];
         }
         let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
+        frame.translate(iced::Vector::new(0.0, self.top));
+        frame.fill(&self.repaint(bounds.width), Color::TRANSPARENT);
         let color = Color::from_rgba(0.0, 0.0, 0.0, self.alpha);
-        frame.fill(&self.shape.path(bounds.width), color);
-        if let Some((x0, side)) = self.bubble {
-            frame.fill(&crate::native::bubble_path(x0, side, 0.0), color);
-        }
-        if let Some(neck) = &self.neck {
-            frame.fill(neck, color);
+        let mut fill = |inset: f32, neck: &Option<iced::widget::canvas::Path>, color: Color| {
+            frame.fill(&self.shape.inset_path(bounds.width, inset), color);
+            if let Some((x0, side)) = self.bubble {
+                let y = crate::native::bubble_center(side, self.shape.floating);
+                frame.fill(&crate::native::bubble_path(x0, side, y, -inset), color);
+            }
+            if let Some(neck) = neck {
+                frame.fill(neck, color);
+            }
+        };
+        if self.border {
+            // Tudo na cor da borda e, por cima, tudo em preto 1 px para dentro:
+            // sobra só o contorno do conjunto, sem linha onde as peças se
+            // juntam. Sem `stroke`: o renderer não conta a espessura dele na
+            // área que repinta.
+            let line = Color {
+                a: self.alpha,
+                ..BORDER
+            };
+            fill(0.0, &self.neck, line);
+            fill(BORDER_WIDTH, &self.neck_inner, color);
+        } else {
+            fill(0.0, &self.neck, color);
         }
         let center = bounds.width / 2.0;
         let right = center + self.shape.width / 2.0 - MARK_INSET;
@@ -179,7 +239,7 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         let bar = |frame: &mut iced::widget::canvas::Frame, mark: Mark, x: f32, w: f32, a: f32| {
             frame.fill(
                 &iced::widget::canvas::Path::rounded_rectangle(
-                    iced::Point::new(x, MARK_TOP),
+                    iced::Point::new(x, MARK_TOP - self.shape.lift),
                     iced::Size::new(w, MARK_HEIGHT),
                     (MARK_HEIGHT / 2.0).into(),
                 ),
@@ -270,7 +330,13 @@ pub fn run() -> iced::Result {
     crate::ds::FONTS
         .iter()
         .fold(app, |app, font| app.font(*font))
-        .title("Ilha")
+        .title(|ilha: &Ilha, id| {
+            if ilha.settings.window == Some(id) {
+                "Configurações da Ilha".to_owned()
+            } else {
+                "Ilha".to_owned()
+            }
+        })
         .theme(|_: &Ilha, _| cosmic::Theme::dark())
         .style(|_, _| iced::theme::Style {
             background_color: Color::TRANSPARENT,
@@ -299,6 +365,238 @@ mod tests {
         ilha.set_open(false).unwrap();
         ilha.set_open(true).unwrap();
         assert_ne!(ilha.page, Page::Calendar, "sem aviso, abre como sempre");
+    }
+
+    #[test]
+    fn events_of_the_settings_window_do_not_reach_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        let settings = window::Id::unique();
+        ilha.settings.window = Some(settings);
+        ilha.set_open(true).unwrap();
+        let send = |ilha: &mut Ilha, id, message| {
+            let _ = ilha.update(Message::Window(id, Box::new(message)));
+        };
+        send(&mut ilha, settings, Message::Unfocused);
+        send(&mut ilha, settings, Message::Hover(true));
+        send(&mut ilha, settings, Message::TrayEnter);
+        assert!(ilha.open && !ilha.hovered && !ilha.tray.hovered);
+        send(&mut ilha, settings, Message::Escape);
+        assert!(ilha.open && ilha.settings.window.is_none());
+        send(&mut ilha, settings, Message::Unfocused);
+        assert!(ilha.open, "eco da janela já fechada");
+        let id = ilha.id;
+        send(&mut ilha, id, Message::Unfocused);
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn the_hiding_choice_applies_at_once() {
+        use crate::config::Hide;
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let mut size = |message| {
+            let _ = ilha.update(message);
+            ilha.target_size()
+        };
+        assert_eq!(size(Message::Blocked(true)), TUCKED);
+        assert_eq!(size(Message::Settings(Action::Hide(Hide::Never))), CLOSED);
+        assert_eq!(size(Message::Settings(Action::Hide(Hide::Covered))), TUCKED);
+        assert_eq!(size(Message::Blocked(false)), CLOSED);
+        assert_eq!(size(Message::Settings(Action::Hide(Hide::Always))), TUCKED);
+        assert_eq!(size(Message::Hover(true)), CLOSED);
+    }
+
+    /// O topo sobe com o mouse e nem a base nem o conteúdo voltam no caminho;
+    /// fechando o painel sem o mouse, o topo não se mexe.
+    #[test]
+    fn hovering_a_floating_island_grows_it_from_the_center() {
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        let mut now = Instant::now();
+        let mut run = |ilha: &mut Ilha| {
+            (0..240)
+                .map(|_| {
+                    now += Duration::from_millis(16);
+                    ilha.step(now);
+                    let shape = ilha.shape();
+                    (shape.lift, shape.height - shape.lift)
+                })
+                .collect::<Vec<_>>()
+        };
+        run(&mut ilha);
+        let _ = ilha.update(Message::Hover(true));
+        let grown = run(&mut ilha);
+        assert_eq!(grown.last(), Some(&(2.0, 34.0)));
+        assert!(
+            grown.windows(2).all(|w| w[1].1 >= w[0].1 - 0.1),
+            "{grown:?}"
+        );
+        let _ = ilha.update(Message::Hover(false));
+        assert_eq!(run(&mut ilha).last(), Some(&(0.0, 32.0)));
+        ilha.set_open(true).unwrap();
+        run(&mut ilha);
+        ilha.set_open(false).unwrap();
+        assert!(run(&mut ilha).iter().all(|(lift, _)| *lift == 0.0));
+        // Recolhendo, sobe até 2 px da beira, sem a base voltar no caminho.
+        let _ = ilha.update(Message::Blocked(true));
+        let tucked = run(&mut ilha);
+        assert_eq!(
+            tucked.last(),
+            Some(&(FLOAT_RISE, FLOAT_LINE.1 - FLOAT_RISE))
+        );
+        assert!(
+            tucked.windows(2).all(|w| w[1].1 <= w[0].1 + 0.1),
+            "{tucked:?}"
+        );
+    }
+
+    #[test]
+    fn a_floating_island_shrinks_only_when_it_hides() {
+        use crate::media::tests::{player, update};
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        assert_eq!(ilha.target_size(), FLOAT_EMPTY);
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), FLOAT_LINE);
+        let _ = ilha.update(Message::Hover(true));
+        assert_eq!(ilha.target_size(), FLOAT_EMPTY);
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Leave);
+        let _ = ilha.update(Message::Blocked(false));
+        assert_eq!(ilha.target_size(), FLOAT_EMPTY);
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        assert_eq!(ilha.target_size(), (320.0, 32.0));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), FLOAT_LINE);
+        let _ = ilha.update(Message::Fullscreen(true));
+        assert_eq!(ilha.target_size(), (FLOAT_LINE.0, 0.0));
+        let _ = ilha.update(Message::Settings(Action::Floating(false)));
+        assert_eq!(ilha.target_size(), HIDDEN);
+    }
+
+    /// O mouse chegando com o painel ainda fechando levanta a ilha sem salto, e
+    /// a bolinha cresce no lugar, sem o centro nem o conteúdo andarem.
+    #[test]
+    fn a_floating_island_never_jumps() {
+        use crate::media::tests::{player, update};
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        let mut now = Instant::now();
+        let mut step = |ilha: &mut Ilha| {
+            now += Duration::from_millis(7);
+            let before = ilha.shape().lift;
+            ilha.step(now);
+            assert!((ilha.shape().lift - before).abs() < 0.2);
+        };
+        ilha.set_open(true).unwrap();
+        (0..300).for_each(|_| step(&mut ilha));
+        ilha.set_open(false).unwrap();
+        while ilha.anim.size().1 > 50.0 {
+            step(&mut ilha);
+        }
+        let _ = ilha.update(Message::Hover(true));
+        (0..300).for_each(|_| step(&mut ilha));
+        assert_eq!(ilha.shape().lift, 2.0);
+        let _ = ilha.update(Message::Hover(false));
+        (0..300).for_each(|_| step(&mut ilha));
+        assert_eq!(ilha.shape().lift, 0.0);
+
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.timer = Some(Timer::start(
+            Kind::Plain,
+            Duration::from_secs(900),
+            SystemTime::now(),
+        ));
+        (0..600).for_each(|_| step(&mut ilha));
+        let (x0, side) = ilha.bubble_rect().unwrap();
+        let center = x0 + side / 2.0;
+        // No vão acima dela, junto da beira da tela, o mouse também é dela.
+        let _ = ilha.update(Message::Cursor(iced::Point::new(center, 0.0)));
+        assert!(ilha.on_bubble);
+        for _ in 0..60 {
+            step(&mut ilha);
+            let (x0, side) = ilha.bubble_rect().unwrap();
+            assert!((x0 + side / 2.0 - center).abs() < 0.001);
+        }
+        assert_eq!(ilha.bubble_rect().unwrap().1, BUBBLE + BUBBLE_GROW);
+        let _ = ilha.update(Message::Cursor(iced::Point::new(SURFACE.width / 2.0, 0.0)));
+        assert!(!ilha.on_bubble);
+    }
+
+    /// A página que sai, mais baixa, não espreme a que entra.
+    #[test]
+    fn the_incoming_page_has_its_full_height_from_the_first_frame() {
+        use iced::advanced::{layout, renderer::Headless, widget::Tree};
+        let renderer = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("tiny-skia");
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Timer));
+        let start = Instant::now();
+        (0..200).for_each(|i| ilha.step(start + Duration::from_millis(i * 16)));
+        let _ = ilha.update(Message::Page(Page::Agents));
+        assert_eq!(ilha.leaving, Some(Page::Timer));
+        // Já quase do tamanho novo, com a antiga ainda sumindo.
+        ilha.anim.h = crate::anim::Spring::new(ilha.page_size(Page::Agents).1);
+        let mut view = ilha.view(ilha.id);
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, SURFACE),
+        );
+        fn heights(node: &layout::Node, width: f32, found: &mut Vec<f32>) {
+            if node.size().width == width {
+                found.push(node.size().height);
+            }
+            node.children()
+                .iter()
+                .for_each(|child| heights(child, width, found));
+        }
+        let mut found = Vec::new();
+        heights(&node, PAGE_W, &mut found);
+        for page in [Page::Timer, Page::Agents] {
+            assert!(
+                found.contains(&ilha.page_size(page).1),
+                "{page:?}: {found:?}"
+            );
+        }
+    }
+
+    /// Seis semanas é a página mais alta: descida, ainda cabe na janela.
+    #[test]
+    fn the_tallest_page_fits_the_window_when_floating() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.calendar =
+            crate::calendar_panel::State::new(NaiveDate::from_ymd_opt(2026, 8, 1).unwrap());
+        for page in [Page::Calendar, Page::Agents, Page::Todo, Page::Mixer] {
+            let height = ilha.page_size(page).1;
+            assert!(
+                height + crate::shape::FLOAT_TOP + 4.0 <= SURFACE.height,
+                "{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn turning_agents_off_clears_them_and_ignores_late_updates() {
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        ilha.agents.set_claude(Default::default());
+        ilha.page = Page::Agents;
+        assert!(ilha.agents.available());
+        let _ = ilha.update(Message::Settings(Action::Agents(false)));
+        assert!(!ilha.agents.available());
+        assert_eq!(ilha.page, Page::Home);
+        let _ = ilha.update(Message::Claude(Default::default()));
+        assert!(!ilha.agents.available());
     }
 
     #[test]
@@ -488,7 +786,7 @@ mod tests {
         let start = Instant::now();
         for frame in 0..120 {
             ilha.step(start + Duration::from_millis(frame * 16));
-            assert!(!ilha.bubble_travel && ilha.bubble_neck().is_none());
+            assert!(!ilha.bubble_travel && ilha.bubble_neck(0.0).is_none());
             assert_eq!(ilha.swell(), 0.0, "sem pulso");
             if let Some((x0, side)) = ilha.bubble_rect() {
                 assert!((x0 + side / 2.0 - home).abs() <= 1.0, "no lugar");
@@ -544,7 +842,8 @@ mod tests {
         for frame in 0..90 {
             ilha.step(start + Duration::from_millis(frame * 16));
             assert_eq!(ilha.swell(), 0.0, "fechar não incha a pílula");
-            xs.extend(ilha.bubble_rect().map(|(x0, _)| x0));
+            // O centro: a borda esquerda recua enquanto a bolinha cresce.
+            xs.extend(ilha.bubble_rect().map(|(x0, side)| x0 + side / 2.0));
         }
         // Sai da pílula para a direita e assenta com no máximo uma volta da
         // mola (antes ia e vinha, tremendo).
@@ -959,13 +1258,47 @@ mod tests {
     }
 }
 
+/// O que um evento da janela pede (a ilha e as configurações usam o mesmo).
+fn window_event(event: Event) -> Option<Message> {
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            ..
+        }) => Some(Message::Escape),
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Tab),
+            modifiers,
+            ..
+        }) => Some(Message::Focus(modifiers.shift())),
+        Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
+        Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
+        Event::Window(window::Event::FileHovered(_)) => Some(Message::TrayEnter),
+        Event::Window(window::Event::FilesHoveredLeft) => Some(Message::TrayLeave),
+        Event::Window(window::Event::FileDropped(paths)) => Some(Message::TrayDrop(paths)),
+        Event::Window(
+            window::Event::Rescaled(_) | window::Event::Resized(_) | window::Event::Moved(_),
+        ) => Some(Message::Layout),
+        Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
+        Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
+        _ => None,
+    }
+}
+
 pub(crate) struct Ilha {
+    /// Janela da ilha (a outra possível é a de configurações).
+    id: window::Id,
+    pub settings: crate::settings::State,
+    /// Uma janela ocupa o topo sob a ilha, recolha ela ou não (ver `Hide`).
+    covered: bool,
     native: Option<NativeWindow>,
     anim: IslandAnim,
     open: bool,
     hovered: bool,
+    /// Quanto do crescer com o mouse já levanta o topo, de 0 a 1 (ver `lift`).
+    lifted: f32,
     fullscreen: bool,
-    /// Um app maximizado ocupa o topo sob a ilha (ver `TUCKED`).
+    /// Recolhe: um app ocupa o topo sob a ilha ou o usuário quer sempre
+    /// (ver `TUCKED` e `config::Hide`).
     blocked: bool,
     /// Saiu da tela cheia; a ilha volta no próximo `Restore`.
     restoring: bool,
@@ -1024,6 +1357,9 @@ pub(crate) struct Ilha {
     /// Slider do mixer sendo arrastado e seu valor.
     pub mixer_drag: Option<(MixerTarget, u8)>,
     pub mixer_scroll: f32,
+    /// Altura de todos os chips de saída e a rolagem deles (0..1).
+    pub outputs_height: f32,
+    pub outputs_scroll: f32,
     /// Ícones dos apps do mixer por executável (`None`: sem ícone), lidos uma vez.
     pub mixer_icons: std::collections::HashMap<String, Option<cosmic::iced::widget::image::Handle>>,
     pub timer: Option<Timer>,
@@ -1067,6 +1403,11 @@ pub enum MixerTarget {
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Ready(Result<NativeWindow, String>),
+    /// Evento de uma das janelas: o mesmo aviso vale diferente em cada uma.
+    Window(window::Id, Box<Message>),
+    Settings(crate::settings::Action),
+    /// Monitor ligado, desligado ou com outra resolução.
+    Displays,
     Toggle,
     /// Clique na bolinha: abre direto na página dela.
     OpenAt(Page),
@@ -1142,6 +1483,8 @@ pub(crate) enum Message {
     MixerReleased,
     MixerMute(MixerTarget),
     MixerScrolled(f32),
+    OutputsResized(f32),
+    OutputsScrolled(f32),
     /// Torna padrão a saída com esse id.
     MixerOutput(String),
     Claude(crate::agents::AgentStats),
@@ -1156,7 +1499,7 @@ pub(crate) enum Message {
 
 impl Ilha {
     fn new() -> (Self, Task<Message>) {
-        let (_, task) = window::open(window::Settings {
+        let (id, task) = window::open(window::Settings {
             size: SURFACE,
             visible: false,
             decorations: false,
@@ -1175,10 +1518,14 @@ impl Ilha {
         });
         (
             Self {
+                id,
+                settings: Default::default(),
+                covered: false,
                 native: None,
                 anim: IslandAnim::new(CLOSED),
                 open: false,
                 hovered: false,
+                lifted: 0.0,
                 fullscreen: false,
                 blocked: false,
                 restoring: false,
@@ -1209,6 +1556,8 @@ impl Ilha {
                 mixer: None,
                 mixer_drag: None,
                 mixer_scroll: 0.0,
+                outputs_height: 0.0,
+                outputs_scroll: 0.0,
                 mixer_icons: Default::default(),
                 timer: None,
                 notice: None,
@@ -1228,6 +1577,15 @@ impl Ilha {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if let Message::Window(id, message) = message {
+            return if id == self.id {
+                self.update(*message)
+            } else if self.settings.window == Some(id) {
+                self.settings_event(id, *message)
+            } else {
+                Task::none()
+            };
+        }
         // Qualquer outra ação na ilha desfaz o "confirmar limpeza" pendente.
         if matches!(
             message,
@@ -1252,14 +1610,28 @@ impl Ilha {
             Task::none()
         };
         let result = match message {
+            Message::Window(..) => Ok(()),
+            Message::Settings(action) => return self.settings_action(action),
+            Message::Displays => {
+                if self.settings.window.is_some() {
+                    self.settings.refresh();
+                }
+                return self.reposition();
+            }
             Message::Ready(Ok(native)) => {
+                self.settings.load();
+                crate::ds::set_accent(self.settings.config.accent);
+                crate::native::set_monitor(self.settings.config.monitor.clone());
+                crate::native::set_floating(self.settings.config.floating);
                 if let Err(err) = native.position() {
                     crate::native::show_error(&format!(
                         "Não foi possível posicionar a ilha: {err}"
                     ));
                     return iced::exit();
                 }
+                crate::native::refresh_cover();
                 self.native = Some(native);
+                self.apply_hide();
                 self.calendar.load();
                 self.tray.load();
                 self.todo.load();
@@ -1407,6 +1779,14 @@ impl Ilha {
                 self.mixer_scroll = offset;
                 Ok(())
             }
+            Message::OutputsResized(height) => {
+                self.outputs_height = height;
+                Ok(())
+            }
+            Message::OutputsScrolled(offset) => {
+                self.outputs_scroll = offset;
+                Ok(())
+            }
             Message::MixerReleased => {
                 self.mixer_drag = None;
                 Ok(())
@@ -1478,10 +1858,8 @@ impl Ilha {
                 self.layout()
             }
             Message::Blocked(on) => {
-                self.blocked = on;
-                if !self.open {
-                    self.anim.set_target(self.target_size(), TUCK_MOTION);
-                }
+                self.covered = on;
+                self.apply_hide();
                 Ok(())
             }
             Message::Toggle if self.fullscreen => Ok(()),
@@ -1842,6 +2220,8 @@ impl Ilha {
                 }
                 self.layout()
             }
+            // Já na fila quando os agents foram desligados.
+            Message::Claude(_) | Message::Codex(_) if !self.settings.config.agents => Ok(()),
             Message::Claude(stats) => {
                 let notice = self.agents.set_claude(stats);
                 self.agent_changed(notice);
@@ -1896,7 +2276,14 @@ impl Ilha {
                         // a janela só tem pílula e bolinha, então fora deste raio
                         // o cursor está na pílula.
                         let r = side / 2.0 + BUBBLE_MARGIN;
-                        let (dx, dy) = (at.x - (x0 + side / 2.0), at.y - BUBBLE.max(side) / 2.0);
+                        let (dx, dy) = (
+                            at.x - (x0 + side / 2.0),
+                            // Flutuante, o vão acima da bolinha também é dela.
+                            match at.y - self.top() - self.bubble_y(side) {
+                                dy if self.settings.config.floating => dy.max(0.0),
+                                dy => dy,
+                            },
+                        );
                         dx * dx + dy * dy <= r * r
                     });
                 // Também decide o hover da entrada (ver `Hover`).
@@ -1936,7 +2323,7 @@ impl Ilha {
                     // (na bolinha, a pílula não cresce); senão a pílula começava
                     // a crescer antes de saber onde o cursor está.
                     if !on || self.bubble_kind.is_none() {
-                        let motion = if self.tucked() {
+                        let motion = if self.target_size() == self.line_size() {
                             TUCK_MOTION
                         } else {
                             Motion::HOVER
@@ -1954,6 +2341,116 @@ impl Ilha {
             return iced::exit();
         }
         task
+    }
+
+    fn apply_hide(&mut self) {
+        self.blocked = self.settings.config.hide.tucks(self.covered);
+        if !self.open {
+            self.anim.set_target(self.target_size(), TUCK_MOTION);
+        }
+    }
+
+    /// Põe a ilha no monitor escolhido e reavalia o que está embaixo dela lá.
+    fn reposition(&mut self) -> Task<Message> {
+        let task = self.update(Message::Layout);
+        crate::native::refresh_cover();
+        task
+    }
+
+    fn settings_action(&mut self, action: crate::settings::Action) -> Task<Message> {
+        use crate::settings::Action;
+        match action {
+            Action::Open => return self.open_settings(),
+            Action::Hide(hide) => {
+                self.settings.config.hide = hide;
+                self.apply_hide();
+            }
+            Action::Monitor(id) => {
+                crate::native::set_monitor(id.clone());
+                self.settings.config.monitor = id;
+                self.settings.save();
+                return self.reposition();
+            }
+            Action::Accent(accent) => {
+                crate::ds::set_accent(accent);
+                self.settings.config.accent = accent;
+            }
+            Action::Border(on) => self.settings.config.border = on,
+            Action::Floating(on) => {
+                self.settings.config.floating = on;
+                crate::native::set_floating(on);
+                if !self.open {
+                    self.anim.set_target(self.target_size(), TUCK_MOTION);
+                }
+                self.settings.save();
+                // Do mesmo tamanho nos dois estilos, a ilha não anima: a região
+                // da janela precisa descer (ou subir) com ela agora.
+                return self.reposition();
+            }
+            Action::Agents(on) => {
+                self.settings.config.agents = on;
+                if !on {
+                    self.forget_agents();
+                }
+            }
+            Action::Startup(on) => {
+                let result = crate::startup::set(on);
+                self.settings.startup = crate::startup::read();
+                self.settings.error = result
+                    .err()
+                    .map(|err| format!("Não foi possível mudar o início com o Windows: {err}"));
+                return Task::none();
+            }
+        }
+        self.settings.save();
+        Task::none()
+    }
+
+    /// Abre a janela de configurações ou traz a que já está aberta. A ilha
+    /// aberta se fecha ao perder o foco para ela.
+    fn open_settings(&mut self) -> Task<Message> {
+        self.keep_open = false;
+        crate::native::watch_outside_clicks(false);
+        self.settings.refresh();
+        if let Some(id) = self.settings.window {
+            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+        }
+        let (id, task) = window::open(crate::settings::window_settings());
+        self.settings.window = Some(id);
+        task.then(|id| window::run_with_handle(id, crate::native::dress_settings).discard())
+    }
+
+    fn settings_event(&mut self, id: window::Id, message: Message) -> Task<Message> {
+        match message {
+            Message::Quit | Message::Escape => {
+                self.settings.window = None;
+                window::close(id)
+            }
+            Message::Focus(true) => iced::widget::operation::focus_previous(),
+            Message::Focus(false) => iced::widget::operation::focus_next(),
+            Message::Layout => {
+                crate::native::refresh_cover();
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Agents desligados: nada deles fica na ilha.
+    fn forget_agents(&mut self) {
+        self.agents = Default::default();
+        self.agent_notice = None;
+        if matches!(self.notice, Some(Notice::Agent(_))) {
+            self.notice = None;
+            self.show_next_notice();
+        }
+        if self.leaving == Some(Page::Agents) {
+            self.leaving = None;
+        }
+        if self.page == Page::Agents {
+            self.page = Page::Home;
+        }
+        self.anim.set_target(self.target_size(), Motion::SOFT);
     }
 
     /// Relê o mixer e carrega o ícone dos apps novos.
@@ -2058,11 +2555,15 @@ impl Ilha {
     /// Tamanho para onde a ilha anima; fechada, maior com o mouse em cima.
     fn target_size(&self) -> (f32, f32) {
         if self.fullscreen {
-            return HIDDEN;
+            return if self.settings.config.floating {
+                (FLOAT_LINE.0, 0.0)
+            } else {
+                HIDDEN
+            };
         }
         // Recolhendo, a bolinha se funde antes; só então a pílula sobe.
         if self.tucked() && self.bubble_kind.is_none() {
-            return TUCKED;
+            return self.line_size();
         }
         if self.open {
             return self.panel_size();
@@ -2084,6 +2585,46 @@ impl Ilha {
             (w + grow, h + HOVER_GROW.1)
         } else {
             (w, h)
+        }
+    }
+
+    /// Tamanho da ilha recolhida.
+    fn line_size(&self) -> (f32, f32) {
+        if self.settings.config.floating {
+            FLOAT_LINE
+        } else {
+            TUCKED
+        }
+    }
+
+    /// Quanto a ilha fica abaixo do topo da tela.
+    fn top(&self) -> f32 {
+        if self.settings.config.floating {
+            crate::native::float_top()
+        } else {
+            0.0
+        }
+    }
+
+    fn bubble_y(&self, side: f32) -> f32 {
+        crate::native::bubble_center(side, self.settings.config.floating)
+    }
+
+    /// Com o mouse em cima, a flutuante cresce do centro: metade para cima.
+    /// Abrindo, volta ao topo dela logo no começo. Recolhendo, sobe.
+    fn lift(&self) -> f32 {
+        let height = self.anim.exact_size().1;
+        let up = HOVER_GROW.1 / 2.0;
+        let full = CLOSED.1 + HOVER_GROW.1;
+        if !self.settings.config.floating {
+            0.0
+        } else if height < FLOAT_RISE_FROM {
+            let shrunk = (FLOAT_RISE_FROM - height) / (FLOAT_RISE_FROM - FLOAT_LINE.1);
+            FLOAT_RISE * shrunk.min(1.0)
+        } else if height <= full {
+            self.lifted * ((height - CLOSED.1) / 2.0).max(0.0)
+        } else {
+            self.lifted * up * (1.0 - crate::anim::smoothstep(full, LIFT_END, height))
         }
     }
 
@@ -2281,16 +2822,22 @@ impl Ilha {
 
     /// Fechada, sem o hover.
     fn closed_size(&self) -> (f32, f32) {
-        if self.timer.is_some()
-            || self.notice.is_some()
-            || self.compact_media().is_some()
-            || !self.tray.files.items.is_empty()
-            || self.agents.compact_active()
-        {
+        if !self.idle() {
             (320.0, 32.0)
+        } else if self.settings.config.floating {
+            FLOAT_EMPTY
         } else {
             CLOSED
         }
+    }
+
+    /// Nada a mostrar na ilha fechada.
+    fn idle(&self) -> bool {
+        self.timer.is_none()
+            && self.notice.is_none()
+            && self.compact_media().is_none()
+            && self.tray.files.items.is_empty()
+            && !self.agents.compact_active()
     }
 
     pub fn player(&self) -> Option<&Player> {
@@ -2406,7 +2953,7 @@ impl Ilha {
             self.bubble_rect().map(|(x0, side)| {
                 (
                     x0 + side / 2.0,
-                    BUBBLE.max(side) / 2.0,
+                    self.bubble_y(side),
                     crate::view::BUBBLE_ART,
                 )
             })
@@ -2460,7 +3007,8 @@ impl Ilha {
         self.bubble.value / BUBBLE_SPAN
     }
 
-    /// Posição (`x0`) e lado da bolinha agora, colada à direita da ilha.
+    /// Posição (`x0`) e lado da bolinha agora, colada à direita da ilha, em
+    /// frações de pixel como o contorno dela.
     fn bubble_rect(&self) -> Option<(f32, f32)> {
         let kind = self.bubble_kind?;
         let p = self.bubble_progress();
@@ -2477,11 +3025,11 @@ impl Ilha {
             // Parada ou sem viagem ("reduzir animações"): cresce no lugar.
             crate::anim::smoothstep(0.0, 1.0, p)
         };
-        let side = ((BUBBLE + grow) * scale).round();
+        let side = (BUBBLE + grow) * scale;
         if side < 1.0 {
             return None;
         }
-        let (width, _) = self.anim.size();
+        let (width, _) = self.anim.exact_size();
         // Abrindo/fechando, a borda passa um pouco do tamanho final e volta;
         // seguindo-a, a bolinha tremia 1 px para lá e para cá.
         let rest = if self.travel_open {
@@ -2511,22 +3059,35 @@ impl Ilha {
         } else {
             home
         };
-        Some(((center - side / 2.0).round(), side))
+        Some((center - side / 2.0, side))
     }
 
     /// Ponte líquida da bolinha viajando até a borda direita da ilha.
-    fn bubble_neck(&self) -> Option<iced::widget::canvas::Path> {
+    fn bubble_neck(&self, inset: f32) -> Option<iced::widget::canvas::Path> {
         if !self.bubble_travel {
             return None;
         }
         let (x0, side) = self.bubble_rect()?;
         let shape = self.shape();
-        let edge = ((SURFACE.width - shape.width) / 2.0).round() + shape.width;
-        crate::native::bubble_neck(edge, x0, side, BUBBLE_GAP)
+        let edge = (SURFACE.width + shape.width) / 2.0;
+        crate::native::bubble_neck(edge, x0, side, self.bubble_y(side), BUBBLE_GAP, inset)
     }
 
     fn step(&mut self, now: Instant) {
         let dt = crate::anim::frame_dt(self.last_frame, &mut self.frame_period, now);
+        // Só o hover levanta: fechando sem o mouse, a altura também passa por
+        // aqui, e o topo subiria e desceria.
+        let height = self.anim.exact_size().1;
+        if !self.open && self.target_size().1 > CLOSED.1 {
+            // O mouse chegando no meio do caminho levanta aos poucos.
+            self.lifted = if height <= CLOSED.1 {
+                1.0
+            } else {
+                (self.lifted + dt / LIFT_SECS).min(1.0)
+            };
+        } else if height <= CLOSED.1 || (self.open && height >= LIFT_END) {
+            self.lifted = 0.0;
+        }
         self.anim.step(now);
         // A ilha assentou: a capa da página assume.
         if self.open && !self.anim.running() {
@@ -2583,7 +3144,7 @@ impl Ilha {
             self.bubble_kind = None;
             // Fundiu-se: agora a pílula recolhida sobe até a ponta.
             if self.tucked() {
-                self.anim.set_target(TUCKED, TUCK_MOTION);
+                self.anim.set_target(self.line_size(), TUCK_MOTION);
             }
         }
         if self.bubble.settled() {
@@ -2602,16 +3163,24 @@ impl Ilha {
         crate::anim::smoothstep(0.0, 1.0, self.reveal)
     }
 
-    /// Pixels inteiros: com o contorno em frações de pixel, o renderer (que só
-    /// repinta o que mudou, em retângulos inteiros) deixava a linha parcial da
-    /// borda antiga sob a ilha depois de encolher.
+    /// Em frações de pixel, para se mover sem saltos (ver `Island::repaint`).
     fn shape(&self) -> IslandShape {
-        let (width, height) = self.anim.size();
+        let (width, height) = self.anim.exact_size();
         let swell = self.swell();
-        // Em pares, para o centro não cair em meio pixel.
-        let width = width + (SWELL.0 * swell / 2.0).round() * 2.0;
-        let height = height + (SWELL.1 * swell).round();
-        IslandShape { width, height }
+        let width = width + SWELL.0 * swell;
+        let height = height + SWELL.1 * swell;
+        IslandShape {
+            width,
+            height,
+            floating: self.settings.config.floating,
+            // Solta, incha metade para cima.
+            lift: self.lift()
+                + if self.settings.config.floating {
+                    SWELL.1 * swell / 2.0
+                } else {
+                    0.0
+                },
+        }
     }
 
     /// A pílula fechada incha enquanto a bolinha sai dela (ou volta), no
@@ -2644,7 +3213,8 @@ impl Ilha {
     fn layout(&mut self) -> Result<(), String> {
         let shape = self.shape();
         let bubble = self.bubble_rect();
-        let neck = self.bubble_neck().or_else(|| self.gap_bridge());
+        // 1 px mais grossa que o desenho: a mesma folga do resto da região.
+        let neck = self.bubble_neck(-1.0).or_else(|| self.gap_bridge());
         let hide = self.fullscreen && shape.height < 1.0;
         if let Some(native) = &mut self.native {
             native.layout(shape, bubble, neck, hide)?;
@@ -2653,44 +3223,33 @@ impl Ilha {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let events = iced::event::listen_with(|event, _, _| match event {
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            }) => Some(Message::Escape),
-            Event::Keyboard(keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Tab),
-                modifiers,
-                ..
-            }) => Some(Message::Focus(modifiers.shift())),
-            Event::Window(window::Event::Unfocused) => Some(Message::Unfocused),
-            Event::Window(window::Event::CloseRequested) => Some(Message::Quit),
-            Event::Window(window::Event::FileHovered(_)) => Some(Message::TrayEnter),
-            Event::Window(window::Event::FilesHoveredLeft) => Some(Message::TrayLeave),
-            Event::Window(window::Event::FileDropped(paths)) => Some(Message::TrayDrop(paths)),
-            Event::Window(
-                window::Event::Rescaled(_) | window::Event::Resized(_) | window::Event::Moved(_),
-            ) => Some(Message::Layout),
-            Event::Mouse(mouse::Event::CursorEntered) => Some(Message::Hover(true)),
-            Event::Mouse(mouse::Event::CursorLeft) => Some(Message::Hover(false)),
-            _ => None,
+        let events = iced::event::listen_with(|event, _, id| {
+            window_event(event).map(|message| Message::Window(id, Box::new(message)))
         });
         let mut subscriptions = vec![
             events,
             Subscription::run(crate::native::fullscreen_events).map(Message::Fullscreen),
             Subscription::run(crate::native::blocked_events).map(Message::Blocked),
             Subscription::run(crate::native::outside_clicks).map(|()| Message::OutsideClick),
-            Subscription::run(crate::native::tray_clicks).map(|()| Message::TrayIcon),
+            Subscription::run(crate::native::tray_events).map(|event| match event {
+                crate::native::Tray::Click => Message::TrayIcon,
+                crate::native::Tray::Settings => Message::Settings(crate::settings::Action::Open),
+            }),
+            Subscription::run(crate::native::display_changes).map(|()| Message::Displays),
             Subscription::run(media::watch).map(Message::Media),
-            Subscription::run(crate::claude::watch).map(Message::Claude),
-            Subscription::run(crate::codex::watch).map(Message::Codex),
         ];
+        // Só depois das preferências lidas (em `Ready`): desligados, os logs
+        // não são abertos nem uma vez.
+        if self.native.is_some() && self.settings.config.agents {
+            subscriptions.push(Subscription::run(crate::claude::watch).map(Message::Claude));
+            subscriptions.push(Subscription::run(crate::codex::watch).map(Message::Codex));
+        }
         // Só com a bolinha: cada movimento remonta a tela, e sem ela não há o
         // que separar.
         if !self.open && self.bubble_kind.is_some() {
-            subscriptions.push(iced::event::listen_with(|event, _, _| match event {
+            subscriptions.push(iced::event::listen_with(|event, _, id| match event {
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    Some(Message::Cursor(position))
+                    Some(Message::Window(id, Box::new(Message::Cursor(position))))
                 }
                 _ => None,
             }));
@@ -2765,17 +3324,26 @@ impl Ilha {
         Subscription::batch(subscriptions)
     }
 
-    fn view(&self, _window: window::Id) -> cosmic::Element<'_, Message> {
+    fn view(&self, id: window::Id) -> cosmic::Element<'_, Message> {
+        if self.settings.window == Some(id) {
+            return crate::settings::view(&self.settings);
+        }
         let (width, height) = self.anim.size();
         let background = iced::widget::canvas(Island {
             shape: self.shape(),
             bubble: self.bubble_rect(),
-            neck: self.bubble_neck(),
+            neck: self.bubble_neck(0.0),
+            neck_inner: self.bubble_neck(BORDER_WIDTH),
+            border: self.settings.config.border,
+            top: self.top(),
             // Recolhida, a linha fina fica inteira; escondendo para a tela
             // cheia, esmaece junto com a altura.
             alpha: crate::anim::smoothstep(
                 0.0,
-                if self.blocked && !self.fullscreen {
+                if self.settings.config.floating {
+                    // Recolhida tem 10 px: a mola passando do lugar não a apaga.
+                    FLOAT_LINE.1 / 2.0
+                } else if self.blocked && !self.fullscreen {
                     TUCKED.1
                 } else {
                     FADE_HEIGHT
@@ -2791,7 +3359,7 @@ impl Ilha {
         })
         .width(Length::Fill)
         .height(Length::Fill);
-        let mut layers: Vec<cosmic::Element<'_, Message>> = vec![background.into()];
+        let mut layers: Vec<cosmic::Element<'_, Message>> = Vec::new();
         // Conteúdo só aparece com a ilha quase do tamanho da página.
         let coverage = |page: Page| {
             let (w, h) = self.page_size(page);
@@ -2832,11 +3400,18 @@ impl Ilha {
                 self.panel_size(),
             ));
         }
+        // Conteúdo da pílula conforme ela desce da linha. A flutuante também
+        // cresce muito para os lados: ele espera a largura para não aparecer
+        // cortado nas pontas redondas.
+        let grown = crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+            * if self.settings.config.floating {
+                crate::anim::smoothstep(0.85, 1.0, (width + 8.0) / self.closed_size().0)
+            } else {
+                1.0
+            };
         // O aviso passa na frente do contador e do player.
         if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {
-            let opacity = (1.0 - reveal)
-                * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
-                * self.pill_alpha();
+            let opacity = (1.0 - reveal) * grown * self.pill_alpha();
             let content = match notice {
                 Notice::Timer(text) => crate::view::timer_notice(text, opacity),
                 Notice::Agenda(alert) => crate::view::agenda_notice(alert, opacity),
@@ -2856,13 +3431,11 @@ impl Ilha {
             layers.push(
                 container(crate::view::countdown(
                     self,
-                    (1.0 - reveal)
-                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
-                        * self.pill_alpha(),
+                    (1.0 - reveal) * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 // Altura atual: no hover (38 px) continua centrado.
-                .height(height)
+                .height((self.anim.exact_size().1 - 2.0 * self.lift()).round())
                 .align_x(iced::Alignment::Center)
                 .align_y(iced::Alignment::Center)
                 .into(),
@@ -2872,9 +3445,7 @@ impl Ilha {
             layers.push(
                 container(crate::view::compact_player(
                     self,
-                    (1.0 - reveal)
-                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
-                        * self.pill_alpha(),
+                    (1.0 - reveal) * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 // Faixa fixa da ilha fechada: no hover ela cresce para baixo e
@@ -2889,9 +3460,7 @@ impl Ilha {
             layers.push(
                 container(crate::agents_panel::compact(
                     &self.agents,
-                    (1.0 - reveal)
-                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
-                        * self.pill_alpha(),
+                    (1.0 - reveal) * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 .height(CLOSED.1)
@@ -2910,9 +3479,7 @@ impl Ilha {
             layers.push(
                 container(crate::view::compact_tray(
                     self,
-                    (1.0 - reveal)
-                        * crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
-                        * self.pill_alpha(),
+                    (1.0 - reveal) * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 .height(CLOSED.1)
@@ -2925,7 +3492,7 @@ impl Ilha {
             let alpha = if self.bubble_travel && self.travel_open {
                 // Aparece conforme fica para fora da ilha.
                 let shape = self.shape();
-                let edge = ((SURFACE.width - shape.width) / 2.0).round() + shape.width;
+                let edge = (SURFACE.width + shape.width) / 2.0;
                 crate::anim::smoothstep(0.3, 1.0, (x0 + side - edge) / side)
             } else if self.travel_edge {
                 // Saindo da borda da ilha: aparece conforme sai de dentro dela.
@@ -2941,7 +3508,11 @@ impl Ilha {
                     Page::Agents,
                 ),
             };
-            let content = container(content).center(side);
+            // Em pixels inteiros, para não tremer. Crescendo no hover, fica do
+            // mesmo tamanho; a sobra em volta é da superfície, que leva o
+            // clique à mesma página.
+            let inner = side.min(BUBBLE).round();
+            let content = container(content).center(inner);
             // Aberta, ela só está entrando na ilha: o clique é das abas embaixo.
             let content: cosmic::Element<'_, Message> = if self.open {
                 content.into()
@@ -2955,8 +3526,8 @@ impl Ilha {
                 container(content)
                     .padding(
                         iced::Padding::ZERO
-                            .left(x0)
-                            .top(((BUBBLE.max(side) - side) / 2.0).round()),
+                            .left((x0 + (side - inner) / 2.0).round())
+                            .top((self.bubble_y(side) - inner / 2.0).round()),
                     )
                     .into(),
             );
@@ -2968,12 +3539,33 @@ impl Ilha {
                     .into(),
             );
         }
-        let surface = mouse_area(stack(layers));
+        // Só o desenho desce: o vão de cima continua na área do mouse.
+        // A pilha preenche a janela: por padrão ela toma o tamanho da primeira
+        // camada, e na troca de aba a página antiga, mais baixa, espremia a nova.
+        let layers = stack(layers).width(Length::Fill).height(Length::Fill);
+        let content = container(layers)
+            .padding(iced::Padding::ZERO.top(self.top()))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let mut surface = vec![background.into(), content.into()];
+        if self.open && self.settings.config.floating {
+            // O vão acima do painel parece fora da ilha: o clique a fecha.
+            let gap = iced::widget::Space::new()
+                .width(Length::Fill)
+                .height(self.top());
+            surface.push(mouse_area(gap).on_press(Message::Close).into());
+        }
+        let surface = mouse_area(stack(surface));
         if self.open {
             surface.into()
         } else {
             surface
-                .on_press(Message::Toggle)
+                // No vão acima da bolinha, o clique é dela.
+                .on_press(match self.bubble_kind.filter(|_| self.on_bubble) {
+                    Some(Bubble::Media) => Message::OpenAt(Page::Media),
+                    Some(Bubble::Agents) => Message::OpenAt(Page::Agents),
+                    None => Message::Toggle,
+                })
                 .interaction(mouse::Interaction::Pointer)
                 .into()
         }

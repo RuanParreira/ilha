@@ -11,8 +11,6 @@ use cosmic::{Element, Renderer, Theme};
 
 use crate::app::Message;
 
-const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
-
 pub fn source<'a>(
     content: Element<'a, Message>,
     path: PathBuf,
@@ -86,10 +84,10 @@ impl Widget<Message, Theme, Renderer> for Source<'_> {
                     radius: 12.0.into(),
                     width: 1.0,
                     color: if self.selected {
-                        // Azul translúcido: a borda cheia ficava dura no fundo preto.
+                        // Destaque translúcido: a borda cheia ficava dura no fundo preto.
                         Color {
                             a: if hovered { 0.75 } else { 0.5 } * self.alpha,
-                            ..BLUE
+                            ..crate::ds::accent()
                         }
                     } else {
                         Color::TRANSPARENT
@@ -100,7 +98,7 @@ impl Widget<Message, Theme, Renderer> for Source<'_> {
             if self.selected {
                 Color {
                     a: if hovered { 0.16 } else { 0.1 } * self.alpha,
-                    ..BLUE
+                    ..crate::ds::accent()
                 }
             } else {
                 // Bloco do design system (`ds::tile`): sem borda, fundo que acende.

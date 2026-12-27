@@ -32,30 +32,30 @@ aparece e nada roda.
 ## 2. Janela de configurações
 
 Janela separada, normal (com borda e na barra de tarefas), aberta pela
-engrenagem na ilha, pelo item "Configurações" no menu do ícone da bandeja
-(clique direito, ao lado de "Encerrar a ilha") e por um atalho
-"Configurações da Ilha" no menu Iniciar.
-Como só roda uma ilha por vez, o atalho avisa a ilha aberta para mostrar a
-janela. Preferências em `%LOCALAPPDATA%\Ilha\config.json`, aplicadas ao vivo.
+botão no canto da ilha aberta e pelo item "Configurações" no menu do ícone da
+bandeja (clique direito, ao lado de "Encerrar a ilha"). Preferências em
+`%LOCALAPPDATA%\Ilha\config.json`, aplicadas ao vivo (`src/settings.rs`).
 
-- [ ] Engrenagem na ilha e item "Configurações" no menu da bandeja.
-- [ ] **Ocultação:** "sempre visível", "ocultar quando atrapalha" (padrão) e
-      "ocultar sempre". Quando atrapalha = janela com o topo sob a ilha no
+- [x] Botão na ilha e item "Configurações" no menu da bandeja.
+- [ ] Atalho "Configurações da Ilha" no menu Iniciar. Como só roda uma ilha por
+      vez, ele avisa a ilha aberta para mostrar a janela.
+- [x] **Ocultação:** "nunca", "inteligente" (padrão) e "sempre". Inteligente = janela com o topo sob a ilha no
       monitor da ilha (com a barra de tarefas embaixo, ela cobre as abas do
       Chrome). Oculta, vira só a ponta da ilha no topo (140×8, sem orelhas),
       que não cobre as abas; o mouse nela traz a pílula de volta, e avisos
       (agent pronto, timer, agenda) a mostram. Não usar appbar
-      (`SHAppBarMessage`): reservaria a largura inteira da tela. "Quando
-      atrapalha" já é o comportamento fixo desde a 0.2.0; falta a escolha.
+      (`SHAppBarMessage`): reservaria a largura inteira da tela. Em tela
+      cheia ela some em qualquer das três.
 - [ ] **Posição da ilha** no topo: esquerda, centro ou direita. Nas laterais
       (vertical) seria redesenhar pílula, bolinha e páginas; fica para depois.
-- [ ] **Monitor** da ilha com dois ou mais monitores (hoje, o principal).
-- [ ] **Borda** da ilha.
-- [ ] **Estilo da ilha:** presa ao topo (atual) ou **flutuante**, solta da
+- [x] **Monitor** da ilha com dois ou mais monitores; desconectado o
+      escolhido, ela fica no principal até ele voltar.
+- [x] **Borda** da ilha (desligada por padrão).
+- [x] **Estilo da ilha:** presa ao topo (padrão) ou **flutuante**, solta da
       borda, como nos Macs novos.
-- [ ] **Cor de destaque** (hoje azul fixo).
-- [ ] **Iniciar com o Windows** (hoje só escolhido no instalador).
-- [ ] **Desativar os agents** (esconde a aba e para de ler os logs).
+- [x] **Cor de destaque:** seis tons prontos, azul por padrão.
+- [x] **Iniciar com o Windows:** o mesmo atalho que o instalador cria.
+- [x] **Desativar os agents** (esconde a aba e para de ler os logs).
 - [ ] **Hooks do Claude:** instalar/remover com um clique (fase 3 dos agents).
 - [ ] **Personalizar o Início:** escolher o que aparece na tela inicial, como
       o despertador/timer ou os agents.

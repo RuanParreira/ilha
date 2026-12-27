@@ -28,7 +28,7 @@ Windows 10 ou 11, 64 bits.
 A ilha aparece no topo da tela; clique nela para abrir. Esc ou um clique
 fora a recolhem. Ela também tem um ícone na bandeja do sistema (ao lado do
 relógio, talvez dentro da seta ^): o clique abre a ilha, e o botão direito
-mostra "Encerrar a ilha".
+mostra "Configurações" e "Encerrar a ilha".
 
 Para atualizar, rode o instalador da versão nova: agenda, tarefas e bandeja
 são mantidas. Para remover, use **Configurações > Aplicativos > Aplicativos
@@ -60,6 +60,11 @@ some.
   dos últimos 7 dias e os limites do plano. Quando um turno termina, a ilha
   avisa.
 
+Nas **configurações** (menu do ícone da bandeja ou o botão no canto da ilha
+aberta) você escolhe quando a ilha se oculta, em qual monitor ela fica, a cor
+de destaque, a borda, se ela fica presa ao topo ou flutuante, se inicia com o
+Windows e se mostra os agents.
+
 O player funciona com qualquer app que publique controles de mídia no Windows
 (Spotify, navegadores, etc.).
 
@@ -68,7 +73,7 @@ O player funciona com qualquer app que publique controles de mídia no Windows
 A ilha não faz nenhuma conexão de rede. Tudo o que ela mostra vem do próprio
 Windows ou de arquivos locais:
 
-- agenda, tarefas e bandeja ficam em `%LOCALAPPDATA%\Ilha`;
+- agenda, tarefas, bandeja e preferências ficam em `%LOCALAPPDATA%\Ilha`;
 - capas e controles de mídia vêm das sessões de mídia do Windows;
 - os dados dos agentes vêm dos logs locais em `%USERPROFILE%\.claude` e
   `%USERPROFILE%\.codex`, lidos só para contar tokens e saber o estado da

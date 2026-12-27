@@ -10,13 +10,15 @@ use windows_sys::Win32::Foundation::{
     GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::{
-    DWM_TIMING_INFO, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
-    DWMWA_TRANSITIONS_FORCEDISABLED, DwmGetCompositionTimingInfo, DwmGetWindowAttribute,
-    DwmSetWindowAttribute,
+    DWM_TIMING_INFO, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetCompositionTimingInfo,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, CombineRgn, CreatePolygonRgn, DeleteObject, GetMonitorInfoW, GetStockObject, HRGN,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, RGN_OR, SetWindowRgn, WINDING,
+    BLACK_BRUSH, CombineRgn, CreatePolygonRgn, DISPLAY_DEVICEW, DeleteObject, EnumDisplayDevicesW,
+    EnumDisplayMonitors, GetMonitorInfoW, GetStockObject, HDC, HMONITOR, HRGN,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, RGN_OR, SetWindowRgn,
+    WINDING,
 };
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -31,26 +33,28 @@ use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, EVENT_OBJECT_LOCATIONCHANGE,
-    EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GCLP_HBRBACKGROUND, GWL_EXSTYLE,
-    GWLP_HINSTANCE, GWLP_HWNDPARENT, GetClassNameW, GetForegroundWindow, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, IMAGE_ICON, IsIconic,
-    IsWindow, IsWindowVisible, LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MessageBoxW,
-    OBJID_WINDOW, PostMessageW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetClassLongPtrW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_WTSSESSION_CHANGE,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK,
-    WTS_SESSION_UNLOCK,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DestroyMenu, EDD_GET_DEVICE_INTERFACE_NAME,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+    GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWLP_HINSTANCE, GWLP_HWNDPARENT, GetClassNameW,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow,
+    IsWindowVisible, LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MONITORINFOF_PRIMARY, MessageBoxW,
+    OBJID_WINDOW, PostMessageW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
+    SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
+    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_NCACTIVATE,
+    WM_NCPAINT, WM_NULL, WM_SETICON, WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use crate::app::SURFACE;
-use crate::shape::IslandShape;
+use crate::shape::{FLOAT_TOP, IslandShape};
 
-/// Contorno já aplicado: ilha (largura, altura), DPI e bolinha (x0, lado), em bits.
-type RegionKey = (u32, u32, u32, Option<(u32, u32)>, bool);
+/// Contorno já aplicado, em pixels inteiros: ilha (largura, altura, subida,
+/// flutuante), DPI, bolinha (x0, lado) e se há ponte.
+type RegionKey = (i32, i32, i32, bool, u32, Option<(i32, i32)>, bool);
 
 #[cfg(test)]
 thread_local! {
@@ -385,18 +389,14 @@ impl NativeWindow {
                 return Err(error("GetDpiForWindow"));
             }
             let scale = dpi as f32 / 96.0;
-            let mut monitor = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
+            // Nenhum por um instante (trocando de tela): fica onde está até o
+            // próximo aviso do Windows.
+            let monitors = monitors();
+            let wanted = MONITOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let Some(monitor) = pick_monitor(&monitors, wanted.as_deref()) else {
+                return Ok(());
             };
-            if GetMonitorInfoW(
-                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                &mut monitor,
-            ) == 0
-            {
-                return Err(error("GetMonitorInfoW"));
-            }
-            let bounds = monitor.rcMonitor;
+            let bounds = monitor.bounds;
             let width = (SURFACE.width * scale).round() as i32;
             let height = (SURFACE.height * scale).round() as i32;
             let left = bounds.left + (bounds.right - bounds.left - width) / 2;
@@ -448,12 +448,23 @@ impl NativeWindow {
             if dpi == 0 {
                 return Err(error("GetDpiForWindow"));
             }
+            // Em pixels inteiros: a folga cobre a fração, e refazer a região
+            // custa uns 0,3 ms, demais para cada quadro.
+            let shape = IslandShape {
+                width: shape.width.round(),
+                height: shape.height.round(),
+                lift: shape.lift.round(),
+                ..shape
+            };
+            let bubble = bubble.map(|(x0, side)| (x0.round(), side.round()));
             let key = (
-                shape.width.to_bits(),
-                shape.height.to_bits(),
+                shape.width as i32,
+                shape.height as i32,
+                shape.lift as i32,
+                shape.floating,
                 dpi,
-                bubble.map(|(x0, side)| (x0.to_bits(), side.to_bits())),
-                // A ponte só depende disso e da largura, já na chave.
+                bubble.map(|(x0, side)| (x0 as i32, side as i32)),
+                // A ponte só depende disso, já na chave.
                 neck.is_some(),
             );
             if self.last_region == Some(key) {
@@ -463,12 +474,22 @@ impl NativeWindow {
             let grown = IslandShape {
                 width: shape.width + 4.0,
                 height: shape.height + 2.0,
+                ..shape
             };
             let scale = dpi as f32 / 96.0;
-            let island = region(grown.path(SURFACE.width), scale)?;
-            let circle = bubble.map(|(x0, side)| bubble_path(x0, side, crate::app::BUBBLE_MARGIN));
-            for path in circle.into_iter().chain(neck) {
-                let extra = match region(path, scale) {
+            let top = if shape.floating {
+                snapped_top(scale)
+            } else {
+                0.0
+            };
+            let island = region(grown.path(SURFACE.width), scale, top)?;
+            let circle = bubble.map(|(x0, side)| {
+                let y = bubble_center(side, shape.floating);
+                bubble_path(x0, side, y, crate::app::BUBBLE_MARGIN)
+            });
+            let strip = shape.floating.then(|| top_strip(grown, bubble, top));
+            for path in circle.into_iter().chain(neck).chain(strip) {
+                let extra = match region(path, scale, top) {
                     Ok(extra) => extra,
                     Err(err) => {
                         DeleteObject(island);
@@ -518,6 +539,182 @@ impl NativeWindow {
         let behind = (now - info.qpcVBlank as i64).rem_euclid(period);
         let wait = (period - behind) as f64 / freq as f64;
         std::thread::sleep(std::time::Duration::from_secs_f64(wait.min(0.05)));
+    }
+}
+
+/// Um monitor ligado.
+#[derive(Clone)]
+pub struct Monitor {
+    /// Caminho do dispositivo: continua o mesmo ao religar o monitor.
+    pub id: String,
+    /// "Tela 2 · 1920×1080".
+    pub name: String,
+    primary: bool,
+    bounds: RECT,
+}
+
+/// Identificador do monitor escolhido; `None` segue o principal.
+static MONITOR: Mutex<Option<String>> = Mutex::new(None);
+static DISPLAYS: Mutex<Option<UnboundedSender<()>>> = Mutex::new(None);
+
+pub fn set_monitor(id: Option<String>) {
+    *MONITOR.lock().unwrap_or_else(|e| e.into_inner()) = id;
+}
+
+/// A ilha flutuante desce mais: uma janela um pouco abaixo do topo já fica sob
+/// ela (ver `blocks_top`).
+static FLOATING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_floating(on: bool) {
+    FLOATING.store(on, Ordering::Relaxed);
+}
+
+/// `FLOAT_TOP` em pixels inteiros da tela: a 125%, 7,5 px borravam as bordas
+/// de cima e de baixo da ilha.
+fn snapped_top(scale: f32) -> f32 {
+    (FLOAT_TOP * scale).round() / scale
+}
+
+/// Distância da ilha flutuante até o topo, na escala do monitor dela.
+pub fn float_top() -> f32 {
+    snapped_top(island_scale(ISLAND.load(Ordering::Relaxed) as HWND))
+}
+
+/// Até onde a ilha fechada desce, em pixels lógicos.
+fn island_depth() -> f32 {
+    let top = if FLOATING.load(Ordering::Relaxed) {
+        float_top()
+    } else {
+        0.0
+    };
+    crate::ds::PILL_HEIGHT + top
+}
+
+/// Monitor ligado, desligado ou com outra resolução.
+pub fn display_changes() -> UnboundedReceiver<()> {
+    let (tx, rx) = unbounded();
+    *DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    rx
+}
+
+/// O escolhido, se está ligado; senão, o principal.
+fn pick_monitor<'a>(monitors: &'a [Monitor], wanted: Option<&str>) -> Option<&'a Monitor> {
+    monitors
+        .iter()
+        .find(|monitor| Some(monitor.id.as_str()) == wanted)
+        .or_else(|| monitors.iter().find(|monitor| monitor.primary))
+        .or_else(|| monitors.first())
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    let mut found: Vec<Monitor> = Vec::new();
+    // SAFETY: o callback só roda durante a chamada, com o vetor local vivo.
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(add_monitor),
+            (&mut found as *mut Vec<Monitor>) as LPARAM,
+        );
+    }
+    found
+}
+
+unsafe extern "system" fn add_monitor(
+    handle: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    found: LPARAM,
+) -> i32 {
+    // SAFETY: `found` é o vetor de `monitors`; estruturas locais com o tamanho
+    // informado (MONITORINFOEXW começa com um MONITORINFO).
+    unsafe {
+        let found = &mut *(found as *mut Vec<Monitor>);
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(handle, (&mut info as *mut MONITORINFOEXW).cast()) == 0 {
+            return 1;
+        }
+        let mut device: DISPLAY_DEVICEW = std::mem::zeroed();
+        device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        EnumDisplayDevicesW(
+            info.szDevice.as_ptr(),
+            0,
+            &mut device,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        );
+        let text = |units: &[u16]| {
+            let end = units.iter().position(|unit| *unit == 0);
+            String::from_utf16_lossy(&units[..end.unwrap_or(units.len())])
+        };
+        let display = text(&info.szDevice);
+        let id = text(&device.DeviceID);
+        let bounds = info.monitorInfo.rcMonitor;
+        found.push(Monitor {
+            name: format!(
+                "Tela {} · {}×{}",
+                display.trim_start_matches(r"\\.\DISPLAY"),
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top
+            ),
+            id: if id.is_empty() { display } else { id },
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+            bounds,
+        });
+    }
+    1
+}
+
+/// Reavalia o que está sob a ilha (ela ou a janela de configurações mudou de
+/// lugar: o gancho de posição não vale para o próprio processo).
+pub fn refresh_cover() {
+    check_fullscreen();
+}
+
+/// Ícone da ilha e barra de título escura, da cor do fundo.
+pub fn dress_settings(handle: WindowHandle<'_>) {
+    // Carregados uma vez: cada LoadImageW criaria outro ícone.
+    static ICONS: std::sync::OnceLock<[isize; 2]> = std::sync::OnceLock::new();
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = handle.hwnd.get() as HWND;
+    let color = u32::from_ne_bytes([
+        crate::settings::BACKGROUND,
+        crate::settings::BACKGROUND,
+        crate::settings::BACKGROUND,
+        0,
+    ]);
+    let dark = 1u32;
+    // SAFETY: janela viva; ponteiros locais com o tamanho informado. No
+    // Windows 10 sem esses atributos a barra só fica com a cor padrão.
+    unsafe {
+        for (attribute, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, &dark),
+            (DWMWA_CAPTION_COLOR, &color),
+        ] {
+            DwmSetWindowAttribute(
+                hwnd,
+                attribute as u32,
+                (value as *const u32).cast(),
+                size_of::<u32>() as u32,
+            );
+        }
+        let instance = GetWindowLongPtrW(hwnd, GWLP_HINSTANCE);
+        let icons = ICONS.get_or_init(|| {
+            [(SM_CXSMICON, SM_CYSMICON), (SM_CXICON, SM_CYICON)].map(|(width, height)| {
+                LoadImageW(
+                    instance as _,
+                    1 as _,
+                    IMAGE_ICON,
+                    GetSystemMetrics(width),
+                    GetSystemMetrics(height),
+                    0,
+                ) as isize
+            })
+        });
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as WPARAM, icons[0]);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as WPARAM, icons[1]);
     }
 }
 
@@ -651,10 +848,10 @@ const ISLAND_REACH: f32 = 200.0;
 /// layouts do Snap ou só arrastada ao alto): sem recolher, a ilha cobria as
 /// abas e os botões de fechar e maximizar. Com a barra de tarefas no alto, a
 /// maximizada começa abaixo dela e não conta.
-fn blocks_top(rect: RECT, m: RECT, scale: f32) -> bool {
+fn blocks_top(rect: RECT, m: RECT, scale: f32, depth: f32) -> bool {
     let center = (m.left + m.right) / 2;
     let reach = (ISLAND_REACH * scale) as i32;
-    rect.top < m.top + (crate::ds::PILL_HEIGHT * scale) as i32
+    rect.top < m.top + (depth * scale) as i32
         && rect.left < center + reach
         && rect.right > center - reach
 }
@@ -775,13 +972,18 @@ fn check_fullscreen() {
         let _ = tx.unbounded_send(full);
     }
     let blocked = match cover {
-        Cover::Window(window, rect, m, _) if blocks_top(rect, m, island_scale(island as HWND)) => {
+        Cover::Window(window, rect, m, _)
+            if blocks_top(rect, m, island_scale(island as HWND), island_depth()) =>
+        {
             BLOCKER.store(window as isize, Ordering::Relaxed);
             true
         }
         // Diálogo ou janela do próprio app que recolheu a ilha (Salvar como,
-        // configurações): ela continua no topo, embaixo dele.
-        Cover::Window(window, ..) if owned_by_blocker(window) => blocker_holds(island as HWND),
+        // configurações): ela continua no topo, embaixo dele. As configurações
+        // da ilha também não decidem: o app de trás segue sob ela.
+        Cover::Window(window, ..) if owned_by_blocker(window) || own_window(window) => {
+            blocker_holds(island as HWND)
+        }
         // Outra janela à frente no monitor da ilha: quem decide é ela.
         Cover::Window(..) => {
             BLOCKER.store(0, Ordering::Relaxed);
@@ -825,6 +1027,13 @@ fn owned_by_blocker(window: HWND) -> bool {
     false
 }
 
+fn own_window(window: HWND) -> bool {
+    let mut process = 0;
+    // SAFETY: só consulta; ponteiro para variável local.
+    unsafe { GetWindowThreadProcessId(window, &mut process) };
+    process == std::process::id()
+}
+
 /// A janela que fez a ilha recolher ainda está à vista e com o
 /// topo sob a ilha.
 fn blocker_holds(island: HWND) -> bool {
@@ -848,7 +1057,7 @@ fn blocker_holds(island: HWND) -> bool {
                 || cloaked == 0)
     };
     shown
-        && matches!(window_cover(window, island), Cover::Window(_, rect, m, _) if blocks_top(rect, m, island_scale(island)))
+        && matches!(window_cover(window, island), Cover::Window(_, rect, m, _) if blocks_top(rect, m, island_scale(island), island_depth()))
 }
 
 /// Minimizar ou restaurar uma janela fora de primeiro plano (pela barra de
@@ -1147,16 +1356,30 @@ fn raise() {
 /// Mensagem que a bandeja do sistema manda à ilha (clique no ícone).
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const MENU_QUIT: usize = 1;
+const MENU_SETTINGS: usize = 2;
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Pedido de encerrar vindo de fora (instalador, `windows.ps1`), antes do
 /// `taskkill /F`: assim a ilha tira o ícone da bandeja em vez de deixá-lo lá.
 static QUIT_MESSAGE: AtomicU32 = AtomicU32::new(0);
 /// Enter ou espaço no ícone escolhido pelo teclado (falta no windows-sys).
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
-static TRAY_CLICKS: Mutex<Option<UnboundedSender<()>>> = Mutex::new(None);
+static TRAY_CLICKS: Mutex<Option<UnboundedSender<Tray>>> = Mutex::new(None);
 
-/// Cliques (ou Enter) no ícone da bandeja.
-pub fn tray_clicks() -> UnboundedReceiver<()> {
+/// O que o usuário pediu pelo ícone da bandeja ("Encerrar" vai por `QUIT`).
+#[derive(Debug, Clone, Copy)]
+pub enum Tray {
+    /// Clique ou Enter no ícone.
+    Click,
+    Settings,
+}
+
+fn send_tray(event: Tray) {
+    if let Some(tx) = &*TRAY_CLICKS.lock().unwrap_or_else(|e| e.into_inner()) {
+        let _ = tx.unbounded_send(event);
+    }
+}
+
+pub fn tray_events() -> UnboundedReceiver<Tray> {
     let (tx, rx) = unbounded();
     *TRAY_CLICKS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     rx
@@ -1252,6 +1475,8 @@ fn tray_menu(hwnd: HWND, x: i32, y: i32) {
         if menu.is_null() {
             return;
         }
+        let settings: Vec<u16> = "Configurações\0".encode_utf16().collect();
+        AppendMenuW(menu, MF_STRING, MENU_SETTINGS, settings.as_ptr());
         let quit: Vec<u16> = "Encerrar a ilha\0".encode_utf16().collect();
         AppendMenuW(menu, MF_STRING, MENU_QUIT, quit.as_ptr());
         SetForegroundWindow(hwnd);
@@ -1266,8 +1491,10 @@ fn tray_menu(hwnd: HWND, x: i32, y: i32) {
         );
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(menu);
-        if chosen as usize == MENU_QUIT {
-            request_quit(hwnd);
+        match chosen as usize {
+            MENU_SETTINGS => send_tray(Tray::Settings),
+            MENU_QUIT => request_quit(hwnd),
+            _ => {}
         }
     }
 }
@@ -1296,6 +1523,12 @@ unsafe extern "system" fn no_frame(
                 check_fullscreen();
                 0
             }
+            WM_DISPLAYCHANGE => {
+                if let Some(tx) = &*DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) {
+                    let _ = tx.unbounded_send(());
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
             TRAY_MESSAGE => {
                 // NOTIFYICON_VERSION_4: evento na palavra baixa de lParam,
                 // posição da âncora em wParam.
@@ -1303,10 +1536,8 @@ unsafe extern "system" fn no_frame(
                     let x = (wparam & 0xFFFF) as i16 as i32;
                     let y = ((wparam >> 16) & 0xFFFF) as i16 as i32;
                     tray_menu(hwnd, x, y);
-                } else if matches!(lparam as u32 & 0xFFFF, NIN_SELECT | NIN_KEYSELECT)
-                    && let Some(tx) = &*TRAY_CLICKS.lock().unwrap_or_else(|e| e.into_inner())
-                {
-                    let _ = tx.unbounded_send(());
+                } else if matches!(lparam as u32 & 0xFFFF, NIN_SELECT | NIN_KEYSELECT) {
+                    send_tray(Tray::Click);
                 }
                 0
             }
@@ -1315,25 +1546,37 @@ unsafe extern "system" fn no_frame(
     }
 }
 
-/// Bolinha redonda e solta, começando em `x0`, no meio da altura da ilha
-/// fechada: cresce a partir do centro. `margin` aumenta só o raio (a região
+/// Altura do centro da bolinha, no meio da ilha fechada. Crescendo no hover, a
+/// da ilha presa ao topo desce para não passar da borda da tela.
+pub fn bubble_center(side: f32, floating: bool) -> f32 {
+    if floating {
+        crate::app::BUBBLE / 2.0
+    } else {
+        crate::app::BUBBLE.max(side) / 2.0
+    }
+}
+
+/// Bolinha redonda e solta, começando em `x0`, com o centro na altura `y`:
+/// cresce a partir dele. `margin` aumenta só o raio (a região
 /// clicável tem folga para o antialias), com o mesmo centro do desenho.
-pub fn bubble_path(x0: f32, side: f32, margin: f32) -> cosmic::iced::widget::canvas::Path {
+pub fn bubble_path(x0: f32, side: f32, y: f32, margin: f32) -> cosmic::iced::widget::canvas::Path {
     cosmic::iced::widget::canvas::Path::circle(
-        // Crescendo no hover, desce para não passar da borda de cima.
-        cosmic::iced::Point::new(x0 + side / 2.0, crate::app::BUBBLE.max(side) / 2.0),
+        cosmic::iced::Point::new(x0 + side / 2.0, y),
         side / 2.0 + margin,
     )
 }
 
 /// Ponte líquida (metaball) entre a ponta direita da ilha, em `edge`, e a
 /// bolinha: afina com a distância e some quando o vão chega a `reach`.
-/// Só o pescoço; a ilha e o círculo são desenhados à parte.
+/// Só o pescoço; a ilha e o círculo são desenhados à parte. `inset` o afina
+/// por igual, para a borda.
 pub fn bubble_neck(
     edge: f32,
     x0: f32,
     side: f32,
+    y: f32,
     reach: f32,
+    inset: f32,
 ) -> Option<cosmic::iced::widget::canvas::Path> {
     use cosmic::iced::Point;
     use std::f32::consts::PI;
@@ -1344,7 +1587,6 @@ pub fn bubble_neck(
         return None;
     }
     // Ponta da ilha como um círculo do raio da pílula, na mesma altura.
-    let y = crate::app::BUBBLE.max(side) / 2.0;
     let (c1, c2) = (Point::new(edge - r1, r1), Point::new(x0 + r2, y));
     let d = c1.distance(c2);
     if d <= (r1 - r2).abs() {
@@ -1372,10 +1614,10 @@ pub fn bubble_neck(
     let a4 = between - PI + u2 + (PI - u2 - spread) * v;
     let at = |c: Point, r: f32, a: f32| Point::new(c.x + r * a.cos(), c.y + r * a.sin());
     let (p1, p2, p3, p4) = (
-        at(c1, r1, a1),
-        at(c1, r1, a2),
-        at(c2, r2, a3),
-        at(c2, r2, a4),
+        at(c1, r1 - inset, a1),
+        at(c1, r1 - inset, a2),
+        at(c2, r2 - inset, a3),
+        at(c2, r2 - inset, a4),
     );
     let handle = (v * 2.4).min(p1.distance(p3) / (r1 + r2)) * (d * 2.0 / (r1 + r2)).min(1.0);
     let (h1, h2) = (r1 * handle, r2 * handle);
@@ -1388,7 +1630,26 @@ pub fn bubble_neck(
     }))
 }
 
-fn region(path: cosmic::iced::widget::canvas::Path, scale: f32) -> Result<HRGN, String> {
+/// Vão invisível entre a ilha flutuante (com a bolinha) e o topo da tela: o
+/// mouse jogado na beira ainda a alcança. Desce até o meio da pílula, para os
+/// cantos redondos não soltarem o mouse no caminho.
+fn top_strip(
+    shape: IslandShape,
+    bubble: Option<(f32, f32)>,
+    top: f32,
+) -> cosmic::iced::widget::canvas::Path {
+    let left = (SURFACE.width - shape.width) / 2.0;
+    let right = bubble.map_or(0.0, |(x0, side)| x0 + side);
+    let right = right.max(left + shape.width);
+    let bottom = shape.height.min(crate::ds::PILL_HEIGHT) / 2.0;
+    cosmic::iced::widget::canvas::Path::rectangle(
+        cosmic::iced::Point::new(left, -top),
+        cosmic::iced::Size::new(right - left, top + bottom),
+    )
+}
+
+/// Região do contorno, `top` abaixo do alto da janela.
+fn region(path: cosmic::iced::widget::canvas::Path, scale: f32, top: f32) -> Result<HRGN, String> {
     let points: Vec<POINT> = path
         .raw()
         .iter()
@@ -1396,7 +1657,7 @@ fn region(path: cosmic::iced::widget::canvas::Path, scale: f32) -> Result<HRGN, 
         .filter_map(|event| match event {
             lyon_path::Event::Begin { at } | lyon_path::Event::Line { to: at, .. } => Some(POINT {
                 x: (at.x * scale).round() as i32,
-                y: (at.y * scale).round() as i32,
+                y: ((at.y + top) * scale).round() as i32,
             }),
             _ => None,
         })
@@ -1458,6 +1719,22 @@ mod tests {
     };
 
     #[test]
+    fn a_disconnected_monitor_falls_back_to_the_primary() {
+        let monitor = |id: &str, primary| Monitor {
+            id: id.into(),
+            name: String::new(),
+            primary,
+            bounds: RECT::default(),
+        };
+        let all = [monitor("a", false), monitor("b", true)];
+        let id = |wanted| pick_monitor(&all, wanted).map(|monitor| monitor.id.as_str());
+        assert_eq!(id(Some("a")), Some("a"));
+        assert_eq!(id(Some("sumiu")), Some("b"));
+        assert_eq!(id(None), Some("b"));
+        assert!(pick_monitor(&[], None).is_none());
+    }
+
+    #[test]
     fn updating_region_never_shows_a_hidden_window() {
         // Classe interna do Windows; janela permanece invisível durante o teste.
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
@@ -1506,7 +1783,17 @@ mod tests {
         }
         for (width, height) in [(160.0, 32.0), (160.0, 32.0), (672.0, 176.0), (672.0, 176.0)] {
             native
-                .layout(IslandShape { width, height }, None, None, false)
+                .layout(
+                    IslandShape {
+                        width,
+                        height,
+                        floating: false,
+                        lift: 0.0,
+                    },
+                    None,
+                    None,
+                    false,
+                )
                 .unwrap();
             assert_eq!(unsafe { IsWindowVisible(hwnd) }, 0);
         }
@@ -1537,27 +1824,30 @@ mod tests {
         ));
         // Atrapalha a janela com o topo sob a ilha: com a barra de tarefas no
         // alto, a maximizada começa abaixo dela.
-        assert!(blocks_top(rect(-8, -8, 1928, 1040), monitor, 1.0));
-        assert!(!blocks_top(rect(-8, 40, 1928, 1088), monitor, 1.0));
+        assert!(blocks_top(rect(-8, -8, 1928, 1040), monitor, 1.0, 32.0));
+        assert!(!blocks_top(rect(-8, 40, 1928, 1088), monitor, 1.0, 32.0));
         // Encaixada à esquerda: fechar e maximizar ficavam sob a pílula.
-        assert!(blocks_top(rect(-7, 0, 967, 1047), monitor, 1.0));
+        assert!(blocks_top(rect(-7, 0, 967, 1047), monitor, 1.0, 32.0));
         // No canto, longe da pílula, ou mais abaixo: não atrapalha.
-        assert!(!blocks_top(rect(-7, 0, 700, 540), monitor, 1.0));
-        assert!(!blocks_top(rect(600, 100, 1300, 700), monitor, 1.0));
+        assert!(!blocks_top(rect(-7, 0, 700, 540), monitor, 1.0, 32.0));
+        assert!(!blocks_top(rect(600, 100, 1300, 700), monitor, 1.0, 32.0));
+        // Flutuante, a ilha desce 6 px a mais.
+        assert!(!blocks_top(rect(600, 34, 1300, 700), monitor, 1.0, 32.0));
+        assert!(blocks_top(rect(600, 34, 1300, 700), monitor, 1.0, 38.0));
         // A 150%, a pílula desce até 48 px.
-        assert!(blocks_top(rect(600, 40, 1300, 700), monitor, 1.5));
+        assert!(blocks_top(rect(600, 40, 1300, 700), monitor, 1.5, 32.0));
     }
 
     #[test]
     fn bubble_neck_thins_out_and_breaks_at_its_reach() {
         let edge = 520.0;
         assert!(
-            bubble_neck(edge, edge + 8.0, 32.0, 8.0).is_none(),
+            bubble_neck(edge, edge + 8.0, 32.0, 16.0, 8.0, 0.0).is_none(),
             "em casa, solta"
         );
-        assert!(bubble_neck(edge, edge + 20.0, 32.0, 8.0).is_none());
+        assert!(bubble_neck(edge, edge + 20.0, 32.0, 16.0, 8.0, 0.0).is_none());
         for gap in [-12.0, 0.0, 3.0, 7.5] {
-            let neck = bubble_neck(edge, edge + gap, 32.0, 8.0).expect("perto, ligada");
+            let neck = bubble_neck(edge, edge + gap, 32.0, 16.0, 8.0, 0.0).expect("perto, ligada");
             // Pontos finitos e uma região de verdade, como a janela usa.
             assert!(neck.raw().iter().flattened(0.25).all(|event| match event {
                 lyon_path::Event::Begin { at } | lyon_path::Event::Line { to: at, .. } => {
@@ -1565,8 +1855,48 @@ mod tests {
                 }
                 _ => true,
             }));
-            let region = region(neck, 1.0).unwrap();
+            let region = region(neck, 1.0, 0.0).unwrap();
             unsafe { DeleteObject(region) };
+        }
+    }
+
+    #[test]
+    fn a_floating_island_is_reached_from_the_screen_edge() {
+        let shape = IslandShape {
+            width: 72.0,
+            height: 10.0,
+            floating: true,
+            lift: 0.0,
+        };
+        let inside = |path, x: f32, y: f32| unsafe {
+            let region = region(path, 1.0, FLOAT_TOP).unwrap();
+            let inside = PtInRegion(region, x as i32, y as i32) != 0;
+            DeleteObject(region);
+            inside
+        };
+        let center = SURFACE.width / 2.0;
+        assert!(!inside(shape.path(SURFACE.width), center, 0.0));
+        assert!(inside(shape.path(SURFACE.width), center, FLOAT_TOP + 5.0));
+        assert!(inside(top_strip(shape, None, FLOAT_TOP), center, 0.0));
+        assert!(!inside(
+            top_strip(shape, None, FLOAT_TOP),
+            center + 40.0,
+            0.0
+        ));
+        let bubble = Some((center + 44.0, 32.0));
+        assert!(inside(
+            top_strip(shape, bubble, FLOAT_TOP),
+            center + 60.0,
+            0.0
+        ));
+    }
+
+    #[test]
+    fn a_floating_island_rests_on_whole_pixels_at_each_scale() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let top = snapped_top(scale) * scale;
+            assert!((top - top.round()).abs() < 0.001, "{scale}: {top}");
+            assert!((snapped_top(scale) - FLOAT_TOP).abs() < 0.5);
         }
     }
 
@@ -1574,8 +1904,18 @@ mod tests {
     fn input_region_excludes_surface_and_rounded_corners_at_each_scale() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (width, height) in [(160.0, 32.0), (672.0, 176.0)] {
-                let region =
-                    region(IslandShape { width, height }.path(SURFACE.width), scale).unwrap();
+                let region = region(
+                    IslandShape {
+                        width,
+                        height,
+                        floating: false,
+                        lift: 0.0,
+                    }
+                    .path(SURFACE.width),
+                    scale,
+                    0.0,
+                )
+                .unwrap();
                 let inside = |x: f32, y: f32| unsafe {
                     PtInRegion(
                         region,

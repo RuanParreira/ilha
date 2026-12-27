@@ -3,6 +3,8 @@
 //! que todas tenham o mesmo respiro, os mesmos cantos e os mesmos tons.
 //! Referência visual em `docs/design-system.md`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use cosmic::Element;
 use cosmic::iced::{Alignment, Border, Color, Length};
 use cosmic::widget::{self, button, container};
@@ -19,9 +21,69 @@ pub const FONTS: [&[u8]; 4] = [
 ];
 
 // Cores de destaque.
-pub const BLUE: Color = Color::from_rgb(0.25, 0.6, 1.0);
 pub const GREEN: Color = Color::from_rgb(0.11, 0.62, 0.46);
 pub const AMBER: Color = Color::from_rgb(1.0, 0.74, 0.22);
+
+/// Destaque geral (aba ativa, dia de hoje, campo em foco, timer), à escolha
+/// do usuário. Só tons em que o texto branco por cima se lê, e nenhum que se
+/// confunda com `GREEN`, `AMBER` ou o vermelho de erro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Accent {
+    #[default]
+    Blue,
+    Cyan,
+    Purple,
+    Pink,
+    Orange,
+    Graphite,
+}
+
+impl Accent {
+    pub const ALL: [Self; 6] = [
+        Self::Blue,
+        Self::Cyan,
+        Self::Purple,
+        Self::Pink,
+        Self::Orange,
+        Self::Graphite,
+    ];
+
+    pub const fn color(self) -> Color {
+        match self {
+            Self::Blue => Color::from_rgb(0.25, 0.6, 1.0),
+            Self::Cyan => Color::from_rgb(0.08, 0.66, 0.8),
+            Self::Purple => Color::from_rgb(0.62, 0.45, 1.0),
+            Self::Pink => Color::from_rgb(0.95, 0.36, 0.62),
+            Self::Orange => Color::from_rgb(0.94, 0.45, 0.16),
+            Self::Graphite => Color::from_rgb(0.52, 0.55, 0.6),
+        }
+    }
+}
+
+/// Posição em `Accent::ALL`. Global: a cor entra em dezenas de estilos que não
+/// recebem o estado da ilha.
+static ACCENT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_accent(accent: Accent) {
+    let index = Accent::ALL.iter().position(|other| *other == accent);
+    ACCENT.store(index.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub fn accent() -> Color {
+    Accent::ALL[ACCENT.load(Ordering::Relaxed)].color()
+}
+
+/// A cor 40% mais perto do branco.
+pub fn lighten(color: Color) -> Color {
+    let up = |channel: f32| channel + (1.0 - channel) * 0.4;
+    Color {
+        r: up(color.r),
+        g: up(color.g),
+        b: up(color.b),
+        ..color
+    }
+}
 
 // Tinta do texto (alpha sobre branco).
 pub const INK: f32 = 0.95;

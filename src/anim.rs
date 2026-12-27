@@ -66,6 +66,11 @@ impl Spring {
     }
 
     pub fn step(&mut self, dt: f32) {
+        self.step_until(dt, 0.3);
+    }
+
+    /// Assenta de vez a menos de `rest` do alvo, já quase parada.
+    fn step_until(&mut self, dt: f32, rest: f32) {
         let Motion { stiffness, damping } = self.motion;
         let mut left = dt;
         while left > 0.0 {
@@ -75,7 +80,7 @@ impl Spring {
             self.value += self.velocity * h;
             left -= h;
         }
-        if (self.value - self.target).abs() < 0.3 && self.velocity.abs() < 4.0 {
+        if (self.value - self.target).abs() < rest && self.velocity.abs() < rest * 13.0 {
             self.value = self.target;
             self.velocity = 0.0;
         }
@@ -136,14 +141,21 @@ impl IslandAnim {
         let dt = frame_dt(self.last_frame, &mut self.period, now);
         self.last_frame = Some(now);
 
-        self.w.step(dt);
-        self.h.step(dt);
+        // O contorno anda em frações de pixel: um salto de 0,3 no fim aparecia.
+        self.w.step_until(dt, 0.05);
+        self.h.step_until(dt, 0.05);
         self.fade_in = (self.fade_in + dt / FADE_IN_SECS).min(1.0);
         self.fade_out = (self.fade_out - dt / FADE_OUT_SECS).max(0.0);
 
         if !self.running() {
             self.last_frame = None;
         }
+    }
+
+    /// Tamanho em frações de pixel, só para o contorno: em pixels inteiros, o
+    /// hover (12 × 4 px) andava aos saltos.
+    pub fn exact_size(&self) -> (f32, f32) {
+        (self.w.value.max(2.0), self.h.value.max(0.0))
     }
 
     /// Tamanho em pixels inteiros; largura par para o centro não cair
