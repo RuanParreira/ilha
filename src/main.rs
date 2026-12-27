@@ -16,6 +16,7 @@ mod codex;
 mod config;
 mod ds;
 mod file_drag;
+mod flying_art;
 mod instance;
 mod lasso;
 mod marquee;

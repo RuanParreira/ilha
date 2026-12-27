@@ -1485,12 +1485,47 @@ fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static
     rounded_art(player, size, radius, alpha)
 }
 
-/// Capa voando da bolinha/pílula até a da Música: o raio passa aos poucos do
-/// das capas pequenas para o da grande, sem o degrau de `art` nos 40 px.
-pub fn morph_art(ilha: &Ilha, size: f32) -> Element<'static, Message> {
+/// Capa voando da bolinha/pílula até a da Música, no canto (`x`, `y`) da camada:
+/// o raio passa aos poucos do das capas pequenas para o da grande, sem o degrau
+/// de `art` nos 40 px.
+pub fn morph_art(ilha: &Ilha, (x, y): (f32, f32), size: f32) -> Element<'static, Message> {
+    use cosmic::iced::widget::image::Handle;
     let t = ((size - BUBBLE_ART) / (MEDIA_ART - BUBBLE_ART)).clamp(0.0, 1.0);
-    let radius = size * (0.3 + (22.0 / 112.0 - 0.3) * t);
-    rounded_art(ilha.player(), size, radius, 1.0)
+    // O renderer corta o raio da capa parada em pixels inteiros.
+    let end = (MEDIA_ART * 22.0 / 112.0).floor() / MEDIA_ART;
+    let radius = size * (0.3 + (end - 0.3) * t);
+    let at = |x: f32, y: f32| cosmic::iced::Padding::ZERO.left(x).top(y);
+    let player = ilha.player();
+    let Some(Handle::Rgba {
+        width,
+        height,
+        pixels,
+        ..
+    }) = player
+        .and_then(|player| player.art.as_ref())
+        .map(|art| &art.handle)
+    else {
+        return container(rounded_art(player, size, radius, 1.0))
+            .padding(at(x, y))
+            .into();
+    };
+    let scale = crate::native::scale();
+    let art = crate::flying_art::place(
+        pixels,
+        (*width, *height),
+        (x * scale, y * scale),
+        size * scale,
+        radius * scale,
+    );
+    // O renderer trunca a posição: a folga impede um 141,9999 de virar 141.
+    const SLACK: f32 = 0.01;
+    container(
+        cosmic::iced::widget::image(Handle::from_rgba(art.width, art.height, art.pixels))
+            .width(art.width as f32 / scale)
+            .height(art.height as f32 / scale),
+    )
+    .padding(at((art.x + SLACK) / scale, (art.y + SLACK) / scale))
+    .into()
 }
 
 fn rounded_art(

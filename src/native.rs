@@ -575,9 +575,14 @@ fn snapped_top(scale: f32) -> f32 {
     (FLOAT_TOP * scale).round() / scale
 }
 
+/// Escala do monitor da ilha.
+pub fn scale() -> f32 {
+    island_scale(ISLAND.load(Ordering::Relaxed) as HWND)
+}
+
 /// Distância da ilha flutuante até o topo, na escala do monitor dela.
 pub fn float_top() -> f32 {
-    snapped_top(island_scale(ISLAND.load(Ordering::Relaxed) as HWND))
+    snapped_top(scale())
 }
 
 /// Até onde a ilha fechada desce, em pixels lógicos.

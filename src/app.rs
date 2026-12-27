@@ -526,6 +526,72 @@ mod tests {
         assert!(!ilha.on_bubble);
     }
 
+    /// Desenhada pelo renderer, a capa segue o lugar pedido: arredondando nele,
+    /// oscilava 1 px a cada quadro.
+    #[test]
+    fn the_flying_cover_lands_where_it_should_in_every_frame() {
+        use crate::media::tests::{player, update};
+        use iced::advanced::{layout, renderer, widget::Tree};
+        use renderer::Headless;
+        let mut canvas = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("tiny-skia");
+        let mut song = player("a", true);
+        song.art = Some(media::Art {
+            handle: iced::widget::image::Handle::from_rgba(
+                224,
+                224,
+                [255, 0, 0, 255].repeat(224 * 224),
+            ),
+            accent: Color::WHITE,
+            is_app_icon: false,
+        });
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![song])));
+        for step in 0..=30 {
+            let height = CLOSED.1 + (OPEN.1 - CLOSED.1) * step as f32 / 30.0;
+            ilha.anim = IslandAnim::new((PAGE_W, height));
+            ilha.art_morph = Some((544.0, 16.0, 18.0));
+            let (x0, y0, side) = ilha.art_morph_rect().unwrap();
+            let mut view = crate::view::morph_art(&ilha, (x0, y0), side);
+            let mut tree = Tree::new(&view);
+            let limits = layout::Limits::new(Size::ZERO, SURFACE);
+            let node = view.as_widget_mut().layout(&mut tree, &canvas, &limits);
+            let bounds = iced::Rectangle::with_size(SURFACE);
+            renderer::Renderer::reset(&mut canvas, bounds);
+            view.as_widget().draw(
+                &tree,
+                &mut canvas,
+                &cosmic::Theme::dark(),
+                &renderer::Style {
+                    icon_color: Color::WHITE,
+                    text_color: Color::WHITE,
+                    scale_factor: 1.0,
+                },
+                layout::Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &bounds,
+            );
+            let size = Size::new(SURFACE.width as u32, SURFACE.height as u32);
+            let shot = canvas.screenshot(size, 1.0, Color::BLACK);
+            let (mut sum, mut cx, mut cy) = (0.0f64, 0.0, 0.0);
+            for (i, [red, ..]) in shot.as_chunks::<4>().0.iter().enumerate() {
+                let red = f64::from(*red);
+                sum += red;
+                cx += red * (f64::from(i as u32 % size.width) + 0.5);
+                cy += red * (f64::from(i as u32 / size.width) + 0.5);
+            }
+            let off = (
+                cx / sum - f64::from(x0 + side / 2.0),
+                cy / sum - f64::from(y0 + side / 2.0),
+            );
+            assert!(off.0.abs() < 0.1 && off.1.abs() < 0.1, "{step}: {off:?}");
+        }
+    }
+
     /// A página que sai, mais baixa, não espreme a que entra.
     #[test]
     fn the_incoming_page_has_its_full_height_from_the_first_frame() {
@@ -1155,6 +1221,8 @@ mod tests {
                 // Passo máximo de um quadro de 16 ms no fade de saída (+ folga do easing).
                 assert!((alpha - last).abs() < 0.15, "{last} -> {alpha}");
                 last = alpha;
+                // A pílula e as abas nunca aparecem juntas.
+                assert!(alpha < 0.36 || ilha.pill_reveal() == 0.0);
             }
         }
     }
@@ -2976,12 +3044,12 @@ impl Ilha {
         self.art_morph.is_some()
     }
 
-    /// Onde a capa voando está agora (canto e lado, em pixels inteiros), pelo
+    /// Onde a capa voando está agora (canto e lado, em frações de pixel), pelo
     /// quanto a ilha já abriu. Para no lugar: seguindo a passada da mola, ela
     /// crescia além da capa e voltava, tremendo com a página já parada.
     fn art_morph_rect(&self) -> Option<(f32, f32, f32)> {
         let (fx, fy, fs) = self.art_morph?;
-        let (_, height) = self.anim.size();
+        let (_, height) = self.anim.exact_size();
         let m = ((height - CLOSED.1) / (OPEN.1 - CLOSED.1)).clamp(0.0, 1.0);
         // Capa da Música: dentro do cartão (PAD), 16 de recuo na página
         // centrada, abaixo das abas.
@@ -2991,13 +3059,11 @@ impl Ilha {
             (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset + ts / 2.0,
             TABS + PAGE_TOP + inset + ts / 2.0,
         );
-        // Pelo canto, não pelo centro: arredondar centro e lado separados fazia
-        // a borda voltar 1 px em alguns quadros.
         let lerp = |from: f32, to: f32| from + (to - from) * m;
         Some((
-            lerp(fx - fs / 2.0, tx - ts / 2.0).round(),
-            lerp(fy - fs / 2.0, ty - ts / 2.0).round(),
-            lerp(fs, ts).round(),
+            lerp(fx - fs / 2.0, tx - ts / 2.0),
+            lerp(fy - fs / 2.0, ty - ts / 2.0),
+            lerp(fs, ts),
         ))
     }
 
@@ -3161,6 +3227,12 @@ impl Ilha {
 
     fn reveal_alpha(&self) -> f32 {
         crate::anim::smoothstep(0.0, 1.0, self.reveal)
+    }
+
+    /// O que a pílula mostra sai no começo da abertura e volta no fim do
+    /// fechamento: junto com a página, ficava por cima das abas.
+    fn pill_reveal(&self) -> f32 {
+        1.0 - crate::anim::smoothstep(0.0, 0.4, self.reveal)
     }
 
     /// Em frações de pixel, para se mover sem saltos (ver `Island::repaint`).
@@ -3360,15 +3432,20 @@ impl Ilha {
         .width(Length::Fill)
         .height(Length::Fill);
         let mut layers: Vec<cosmic::Element<'_, Message>> = Vec::new();
-        // Conteúdo só aparece com a ilha quase do tamanho da página.
+        // Conteúdo só aparece com a ilha quase do tamanho da página: antes, ele
+        // surge parado e cortado pela borda, e o movimento parece travar.
         let coverage = |page: Page| {
             let (w, h) = self.page_size(page);
             crate::anim::smoothstep(0.85, 1.0, ((width + 8.0) / w).min((height + 8.0) / h))
         };
         let reveal = self.reveal_alpha();
+        let pill = self.pill_reveal();
         // Fechada, a região da janela recorta o painel; 1/255 não aparece.
+        // Abrindo, o painel é desenhado assim desde o clique: o renderer
+        // esquece os textos e glifos sem uso, e refazê-los quando o conteúdo
+        // surgia parava a ilha uns 15 ms no meio do movimento.
         let warm = |alpha: f32| {
-            if self.warm_up && alpha == 0.0 {
+            if (self.warm_up || self.open) && alpha == 0.0 {
                 1.0 / 255.0
             } else {
                 alpha
@@ -3410,8 +3487,8 @@ impl Ilha {
                 1.0
             };
         // O aviso passa na frente do contador e do player.
-        if let Some(notice) = self.notice.as_ref().filter(|_| reveal < 1.0) {
-            let opacity = (1.0 - reveal) * grown * self.pill_alpha();
+        if let Some(notice) = self.notice.as_ref().filter(|_| pill > 0.0) {
+            let opacity = pill * grown * self.pill_alpha();
             let content = match notice {
                 Notice::Timer(text) => crate::view::timer_notice(text, opacity),
                 Notice::Agenda(alert) => crate::view::agenda_notice(alert, opacity),
@@ -3427,11 +3504,11 @@ impl Ilha {
                     .align_y(iced::Alignment::Center)
                     .into(),
             );
-        } else if reveal < 1.0 && self.timer.is_some() {
+        } else if pill > 0.0 && self.timer.is_some() {
             layers.push(
                 container(crate::view::countdown(
                     self,
-                    (1.0 - reveal) * grown * self.pill_alpha(),
+                    pill * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 // Altura atual: no hover (38 px) continua centrado.
@@ -3441,11 +3518,11 @@ impl Ilha {
                 .into(),
             );
         }
-        if reveal < 1.0 && self.notice.is_none() && self.pill_media() {
+        if pill > 0.0 && self.notice.is_none() && self.pill_media() {
             layers.push(
                 container(crate::view::compact_player(
                     self,
-                    (1.0 - reveal) * grown * self.pill_alpha(),
+                    pill * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 // Faixa fixa da ilha fechada: no hover ela cresce para baixo e
@@ -3456,11 +3533,11 @@ impl Ilha {
                 .into(),
             );
         }
-        if reveal < 1.0 && self.notice.is_none() && self.compact_agents() {
+        if pill > 0.0 && self.notice.is_none() && self.compact_agents() {
             layers.push(
                 container(crate::agents_panel::compact(
                     &self.agents,
-                    (1.0 - reveal) * grown * self.pill_alpha(),
+                    pill * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 .height(CLOSED.1)
@@ -3469,7 +3546,7 @@ impl Ilha {
                 .into(),
             );
         }
-        if reveal < 1.0
+        if pill > 0.0
             && self.timer.is_none()
             && self.notice.is_none()
             && self.compact_media().is_none()
@@ -3479,7 +3556,7 @@ impl Ilha {
             layers.push(
                 container(crate::view::compact_tray(
                     self,
-                    (1.0 - reveal) * grown * self.pill_alpha(),
+                    pill * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
                 .height(CLOSED.1)
@@ -3533,11 +3610,7 @@ impl Ilha {
             );
         }
         if let Some((x0, y0, side)) = self.art_morph_rect() {
-            layers.push(
-                container(crate::view::morph_art(self, side))
-                    .padding(iced::Padding::ZERO.left(x0).top(y0))
-                    .into(),
-            );
+            layers.push(crate::view::morph_art(self, (x0, y0), side));
         }
         // Só o desenho desce: o vão de cima continua na área do mouse.
         // A pilha preenche a janela: por padrão ela toma o tamanho da primeira
@@ -3554,6 +3627,14 @@ impl Ilha {
                 .width(Length::Fill)
                 .height(self.top());
             surface.push(mouse_area(gap).on_press(Message::Close).into());
+        }
+        if self.open && reveal * coverage(self.page) == 0.0 {
+            // Ainda invisível: o segundo clique de um duplo não troca de aba.
+            surface.push(iced::widget::opaque(
+                iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ));
         }
         let surface = mouse_area(stack(surface));
         if self.open {
