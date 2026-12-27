@@ -64,8 +64,10 @@ const SEEK_MATCH: Duration = Duration::from_millis(1500);
 
 /// Contorno opcional: opaco, para o tom não depender do papel de parede, e um
 /// nada frio (o cinza neutro parecia marrom sobre o azul).
-const BORDER: Color = Color::from_rgb(0.25, 0.27, 0.3);
-const BORDER_WIDTH: f32 = 1.0;
+const BORDER: Color = Color::from_rgb(0.28, 0.3, 0.33);
+/// Com 1 px, as pontas redondas pareciam serrilhadas: cada degrau da curva
+/// ficava com um pixel só.
+const BORDER_WIDTH: f32 = 1.5;
 
 /// Silhueta com opacidade: some esmaecendo em vez de virar uma linha.
 struct Island {
@@ -220,7 +222,7 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
             }
         };
         if self.border {
-            // Tudo na cor da borda e, por cima, tudo em preto 1 px para dentro:
+            // Tudo na cor da borda e, por cima, tudo em preto para dentro dela:
             // sobra só o contorno do conjunto, sem linha onde as peças se
             // juntam. Sem `stroke`: o renderer não conta a espessura dele na
             // área que repinta.
