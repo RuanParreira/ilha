@@ -780,7 +780,28 @@ fn foreground_is_overlay(island: HWND) -> bool {
     !window.is_null()
         && window != island
         && style & WS_EX_TOPMOST as isize != 0
-        && class_name(window) != "Shell_TrayWnd"
+        && !is_taskbar(&class_name(window))
+}
+
+/// Barra de tarefas do monitor principal ou dos outros.
+fn is_taskbar(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+}
+
+/// Alguma barra de tarefas está à frente da ilha na ordem das janelas.
+fn taskbar_above(island: HWND) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow};
+    let mut window = island;
+    loop {
+        // SAFETY: só consulta; handle inválido devolve nulo.
+        window = unsafe { GetWindow(window, GW_HWNDPREV) };
+        if window.is_null() {
+            return false;
+        }
+        if is_taskbar(&class_name(window)) {
+            return true;
+        }
+    }
 }
 
 /// Tela cheia = janela em primeiro plano cobrindo o monitor da ilha. Não usa
@@ -799,7 +820,7 @@ fn foreground_cover(island: HWND) -> Cover {
         }
         match class_name(window).as_str() {
             // Usando a barra de tarefas, o app maximizado continua embaixo.
-            "Shell_TrayWnd" => return Cover::Ignore,
+            class if is_taskbar(class) => return Cover::Ignore,
             "Progman" | "WorkerW" => return Cover::None,
             _ => {}
         }
@@ -1133,7 +1154,8 @@ unsafe extern "system" fn raise_island(
 
 /// Ao sair da tela cheia o Explorer reexibe a barra de tarefas no topo, já
 /// depois da troca de primeiro plano: sobe a ilha de novo quando a barra
-/// aparece ou muda de ordem.
+/// aparece ou muda de ordem. No Win+D quem avisa a mudança é a área de trabalho
+/// (`#32769`), mãe das janelas, e não a barra.
 unsafe extern "system" fn tray_changed(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -1147,7 +1169,11 @@ unsafe extern "system" fn tray_changed(
     if hwnd.is_null() {
         return;
     }
-    if class_name(hwnd) == "Shell_TrayWnd" {
+    let class = class_name(hwnd);
+    // Só se a barra passou à frente: subir a ilha também gera este aviso.
+    if (class == "#32769" || is_taskbar(&class))
+        && taskbar_above(ISLAND.load(Ordering::Relaxed) as HWND)
+    {
         raise();
     }
 }
