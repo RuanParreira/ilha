@@ -54,10 +54,18 @@ Texto e superfícies são branco com transparência:
   laterais.
 - Ilha fechada (`PILL_HEIGHT` 32): conteúdo a `PILL_RIGHT` (16) da direita; o
   ícone da esquerda fica concêntrico com a ponta (`pill_padding(lado)`: o
-  mesmo recuo de cima e de baixo).
+  mesmo recuo de cima e de baixo). Na flutuante, o recuo da
+  esquerda é o mesmo da direita.
 - Ilha flutuante (opção): 6 px abaixo do topo (`FLOAT_TOP`), pontas redondas e
   os quatro cantos do painel iguais. Fechada sem nada a mostrar, 150 × 32;
   recolhida, 72 × 10 e a 2 px do topo. O vão de cima é invisível, mas recebe o mouse.
+  Com a barra de tarefas em cima, fica centrada nela e, na barra fina, mais
+  baixa (`native::rest_for`): 26 px numa barra de 32. Recolhida, também fica no
+  centro da barra, com 96 × 14 se ela tem a altura padrão.
+- Barra de tarefas em cima com os ícones no centro, ou com menos de 30 px: a
+  ilha fica embaixo dela, como se a tela começasse ali (`Rest::below`).
+- Presa ao topo, a ilha fechada não passa da base de uma barra fina em cima.
+  Pílula com menos de 30 px usa capas de 16 px (`pill_art`, `bubble_art`).
 
 ## Peças
 

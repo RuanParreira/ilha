@@ -122,14 +122,20 @@ pub const TEXT_SMALL: u16 = 11;
 /// Unidades e notas mínimas ("min", inicial do app, erro da mídia).
 pub const TEXT_TINY: u16 = 10;
 
-/// Altura da pílula fechada e recuo do conteúdo à direita dela.
+/// Altura da pílula fechada (mais baixa numa barra de tarefas fina, ver
+/// `native::pill_height`) e recuo do conteúdo à direita dela.
 pub const PILL_HEIGHT: f32 = 32.0;
 pub const PILL_RIGHT: f32 = 16.0;
 
 /// Recuo à esquerda de um ícone de `lead` px na pílula: o mesmo de cima e de
-/// baixo, para a capa ou o aro ficarem concêntricos com a ponta da pílula.
-pub const fn pill_inset(lead: f32) -> f32 {
-    (PILL_HEIGHT - lead) / 2.0
+/// baixo, para a capa ou o aro ficarem concêntricos com a ponta da pílula. Na
+/// ponta redonda da flutuante isso parecia colado: lá é o mesmo da direita.
+pub fn pill_inset(lead: f32) -> f32 {
+    if crate::native::floating() {
+        PILL_RIGHT
+    } else {
+        (crate::native::pill_height() - lead) / 2.0
+    }
 }
 
 /// Padding da faixa de conteúdo da pílula, com o ícone da esquerda em `lead`.

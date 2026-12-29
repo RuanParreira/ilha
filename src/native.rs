@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::mem::size_of;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
@@ -41,20 +42,22 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow,
     IsWindowVisible, LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MONITORINFOF_PRIMARY, MessageBoxW,
     OBJID_WINDOW, PostMessageW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW,
-    SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_NCACTIVATE,
-    WM_NCPAINT, WM_NULL, WM_SETICON, WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    SM_CYSMICON, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
+    WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_SETICON, WM_SETTINGCHANGE,
+    WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use crate::app::SURFACE;
-use crate::shape::{FLOAT_TOP, IslandShape};
+use crate::ds::PILL_HEIGHT;
+use crate::shape::{FLOAT_TOP, FLOAT_TOP_MAX, IslandShape};
 
 /// Contorno já aplicado, em pixels inteiros: ilha (largura, altura, subida,
-/// flutuante), DPI, bolinha (x0, lado) e se há ponte.
-type RegionKey = (i32, i32, i32, bool, u32, Option<(i32, i32)>, bool);
+/// flutuante), DPI, topo (centésimos), bolinha (x0, lado) e se há ponte.
+type RegionKey = (i32, i32, i32, bool, u32, i32, Option<(i32, i32)>, bool);
 
 #[cfg(test)]
 thread_local! {
@@ -391,16 +394,15 @@ impl NativeWindow {
             let scale = dpi as f32 / 96.0;
             // Nenhum por um instante (trocando de tela): fica onde está até o
             // próximo aviso do Windows.
-            let monitors = monitors();
-            let wanted = MONITOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let Some(monitor) = pick_monitor(&monitors, wanted.as_deref()) else {
+            let Some(monitor) = wanted_monitor() else {
                 return Ok(());
             };
+            SPOT.set(monitor.spot(scale));
             let bounds = monitor.bounds;
             let width = (SURFACE.width * scale).round() as i32;
             let height = (SURFACE.height * scale).round() as i32;
             let left = bounds.left + (bounds.right - bounds.left - width) / 2;
-            let top = bounds.top;
+            let top = bounds.top + rest().below;
             let mut current = RECT::default();
             if GetWindowRect(hwnd, &mut current) == 0 {
                 return Err(error("GetWindowRect"));
@@ -463,6 +465,7 @@ impl NativeWindow {
                 shape.lift as i32,
                 shape.floating,
                 dpi,
+                (float_top() * 100.0) as i32,
                 bubble.map(|(x0, side)| (x0 as i32, side as i32)),
                 // A ponte só depende disso, já na chave.
                 neck.is_some(),
@@ -477,11 +480,7 @@ impl NativeWindow {
                 ..shape
             };
             let scale = dpi as f32 / 96.0;
-            let top = if shape.floating {
-                snapped_top(scale)
-            } else {
-                0.0
-            };
+            let top = if shape.floating { float_top() } else { 0.0 };
             let island = region(grown.path(SURFACE.width), scale, top)?;
             let circle = bubble.map(|(x0, side)| {
                 let y = bubble_center(side, shape.floating);
@@ -551,6 +550,8 @@ pub struct Monitor {
     pub name: String,
     primary: bool,
     bounds: RECT,
+    /// Altura da barra de tarefas no alto da tela, em pixels; 0 sem ela.
+    bar: i32,
 }
 
 /// Identificador do monitor escolhido; `None` segue o principal.
@@ -561,18 +562,225 @@ pub fn set_monitor(id: Option<String>) {
     *MONITOR.lock().unwrap_or_else(|e| e.into_inner()) = id;
 }
 
-/// A ilha flutuante desce mais: uma janela um pouco abaixo do topo já fica sob
-/// ela (ver `blocks_top`).
-static FLOATING: AtomicBool = AtomicBool::new(false);
-
-pub fn set_floating(on: bool) {
-    FLOATING.store(on, Ordering::Relaxed);
+impl Monitor {
+    fn spot(&self, scale: f32) -> Spot {
+        Spot {
+            bar: self.bar,
+            hidden: if self.bar > 0 {
+                0
+            } else {
+                hidden_taskbar(self.bounds)
+            },
+            crowded: self.bar > 0 && icons_centered(),
+            scale,
+        }
+    }
 }
 
-/// `FLOAT_TOP` em pixels inteiros da tela: a 125%, 7,5 px borravam as bordas
-/// de cima e de baixo da ilha.
-fn snapped_top(scale: f32) -> f32 {
-    (FLOAT_TOP * scale).round() / scale
+/// O monitor da ilha agora; nenhum por um instante, trocando de tela.
+fn wanted_monitor() -> Option<Monitor> {
+    let wanted = MONITOR.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    pick_monitor(&monitors(), wanted.as_deref()).cloned()
+}
+
+/// A barra de tarefas do alto da tela, em pixels, e a escala do monitor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Spot {
+    /// Altura da barra fixa; 0 sem ela.
+    bar: i32,
+    /// Altura da que se oculta: os apps passam por baixo dela.
+    hidden: i32,
+    /// Com os ícones no centro, onde a ilha ficaria.
+    crowded: bool,
+    scale: f32,
+}
+
+/// Lugar da ilha fechada, em pixels lógicos.
+#[derive(Debug, Clone, Copy)]
+struct Rest {
+    /// Distância até o alto da janela da ilha.
+    top: f32,
+    height: f32,
+    /// Dentro da barra de tarefas fixa.
+    inside: bool,
+    /// Quanto a janela da ilha desce, em pixels da tela, para ficar embaixo da
+    /// barra: é como se a tela começasse ali.
+    below: i32,
+}
+
+thread_local! {
+    // Tudo aqui roda na thread da janela; por thread, os testes não se misturam.
+    static FLOATING: Cell<bool> = const { Cell::new(false) };
+    static SPOT: Cell<Spot> = const {
+        Cell::new(Spot { bar: 0, hidden: 0, crowded: false, scale: 1.0 })
+    };
+}
+
+pub fn set_floating(on: bool) {
+    FLOATING.set(on);
+}
+
+pub fn floating() -> bool {
+    FLOATING.get()
+}
+
+/// Folga mínima entre a flutuante e as beiras da barra de tarefas.
+const BAR_MARGIN: f32 = 3.0;
+/// Mais baixa que isto, a pílula não comporta a capa e o texto.
+const PILL_MIN: f32 = 24.0;
+
+fn rest() -> Rest {
+    rest_for(SPOT.get(), FLOATING.get())
+}
+
+/// Com a barra de tarefas no alto, a flutuante fica centrada nela e a presa ao
+/// topo não passa da base dela; na barra fina, mais baixas. Sem lugar na barra
+/// (fina demais ou com os ícones no centro), a ilha fica embaixo dela.
+/// Em pixels inteiros da tela: a 125%, 7,5 px borravam as bordas da ilha.
+fn rest_for(spot: Spot, floating: bool) -> Rest {
+    let px = |value: f32| (value * spot.scale).round() as i32;
+    let slot = if floating {
+        spot.bar.max(spot.hidden)
+    } else {
+        spot.bar
+    };
+    let room = if floating {
+        slot - 2 * (BAR_MARGIN * spot.scale) as i32
+    } else {
+        slot
+    };
+    let fits = !spot.crowded && room >= px(PILL_MIN);
+    let height = if fits {
+        px(PILL_HEIGHT).min(room)
+    } else {
+        px(PILL_HEIGHT)
+    };
+    let top = match (floating, fits) {
+        (false, _) => 0,
+        (true, false) => px(FLOAT_TOP),
+        (true, true) => ((slot - height) / 2).min(px(FLOAT_TOP_MAX)),
+    };
+    Rest {
+        top: top as f32 / spot.scale,
+        height: height as f32 / spot.scale,
+        inside: fits && spot.bar > 0,
+        below: if fits { 0 } else { spot.bar },
+    }
+}
+
+/// Os ícones da barra de tarefas ficam no centro: o padrão do Windows 11, que
+/// só grava a escolha quando ela muda.
+fn icons_centered() -> bool {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW,
+    };
+    use windows_sys::core::w;
+    let mut align = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let mut build = [0u16; 16];
+    let mut build_size = size_of_val(&build) as u32;
+    // SAFETY: textos estáticos terminados em zero; variáveis locais com o tamanho.
+    unsafe {
+        if RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced"),
+            w!("TaskbarAl"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut align as *mut u32).cast(),
+            &mut size,
+        ) == 0
+        {
+            return align == 1;
+        }
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),
+            w!("CurrentBuildNumber"),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            build.as_mut_ptr().cast(),
+            &mut build_size,
+        );
+    }
+    let end = build.iter().position(|unit| *unit == 0).unwrap_or(0);
+    String::from_utf16_lossy(&build[..end])
+        .parse::<u32>()
+        .is_ok_and(|build| build >= 22000)
+}
+
+/// Altura da barra de tarefas que se oculta no alto do monitor `m`; 0 sem ela.
+fn hidden_taskbar(m: RECT) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    use windows_sys::core::w;
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut tray = std::ptr::null_mut();
+        loop {
+            let mut rect = RECT::default();
+            // SAFETY: só consultas; texto estático e retângulo local.
+            unsafe {
+                tray = FindWindowExW(std::ptr::null_mut(), tray, class, std::ptr::null());
+                if tray.is_null() {
+                    break;
+                }
+                GetWindowRect(tray, &mut rect);
+            }
+            if hides_at_top(rect, m) {
+                return rect.bottom - rect.top;
+            }
+        }
+    }
+    0
+}
+
+/// A barra em `bar` se oculta no alto de `m`: à vista, começa nele; oculta, só
+/// uma beira de poucos pixels aparece. A de baixo do monitor de cima não conta.
+fn hides_at_top(bar: RECT, m: RECT) -> bool {
+    let wide = (bar.left, bar.right) == (m.left, m.right);
+    let peek = bar.bottom - m.top;
+    wide && peek > 0 && (bar.top == m.top || (bar.top < m.top && peek <= 4))
+}
+
+/// Barra de tarefas de mentira no alto da tela, para os testes do app.
+#[cfg(test)]
+pub fn set_test_bar(bar: i32) {
+    SPOT.set(Spot {
+        bar,
+        hidden: 0,
+        crowded: false,
+        scale: 1.0,
+    });
+}
+
+/// Altura da ilha fechada (e da bolinha).
+pub fn pill_height() -> f32 {
+    rest().height
+}
+
+/// Distância da ilha flutuante até o alto da janela dela.
+pub fn float_top() -> f32 {
+    rest().top
+}
+
+/// A ilha fechada fica dentro da barra de tarefas do alto da tela.
+pub fn in_taskbar() -> bool {
+    rest().inside
+}
+
+/// A flutuante cabe na barra com a altura cheia (a barra padrão do Windows 11).
+pub fn in_tall_taskbar() -> bool {
+    FLOATING.get() && in_taskbar() && pill_height() == PILL_HEIGHT
+}
+
+/// Até onde a ilha fechada cobre janelas, em pixels lógicos a partir do topo da
+/// tela. Dentro da barra, não cobre nenhuma.
+fn island_depth() -> f32 {
+    let rest = rest();
+    if rest.inside {
+        0.0
+    } else {
+        rest.below as f32 / SPOT.get().scale + rest.top + rest.height
+    }
 }
 
 /// Escala do monitor da ilha.
@@ -580,26 +788,17 @@ pub fn scale() -> f32 {
     island_scale(ISLAND.load(Ordering::Relaxed) as HWND)
 }
 
-/// Distância da ilha flutuante até o topo, na escala do monitor dela.
-pub fn float_top() -> f32 {
-    snapped_top(scale())
-}
-
-/// Até onde a ilha fechada desce, em pixels lógicos.
-fn island_depth() -> f32 {
-    let top = if FLOATING.load(Ordering::Relaxed) {
-        float_top()
-    } else {
-        0.0
-    };
-    crate::ds::PILL_HEIGHT + top
-}
-
-/// Monitor ligado, desligado ou com outra resolução.
+/// Monitor ligado, desligado ou com outra resolução, ou barra de tarefas mudada.
 pub fn display_changes() -> UnboundedReceiver<()> {
     let (tx, rx) = unbounded();
     *DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     rx
+}
+
+fn displays_changed() {
+    if let Some(tx) = &*DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) {
+        let _ = tx.unbounded_send(());
+    }
 }
 
 /// O escolhido, se está ligado; senão, o principal.
@@ -665,6 +864,7 @@ unsafe extern "system" fn add_monitor(
             id: if id.is_empty() { display } else { id },
             primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
             bounds,
+            bar: info.monitorInfo.rcWork.top - bounds.top,
         });
     }
     1
@@ -1147,6 +1347,10 @@ unsafe extern "system" fn raise_island(
     _time: u32,
 ) {
     watch_foreground_process();
+    // Alinhamento e ocultação da barra mudam sem aviso: confere ao trocar de janela.
+    if wanted_monitor().is_some_and(|monitor| monitor.spot(scale()) != SPOT.get()) {
+        displays_changed();
+    }
     check_fullscreen();
     raise();
     watch_swallowed_click(hwnd);
@@ -1431,6 +1635,10 @@ unsafe extern "system" fn owner_proc(
         request_quit(island);
         return 0;
     }
+    // Barra de tarefas trocou de lado, de altura ou passou a se ocultar.
+    if msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA as usize {
+        displays_changed();
+    }
     // Explorer reiniciado: a bandeja nova não conhece o ícone.
     if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::Relaxed) {
         tray_icon(island, NIM_ADD);
@@ -1555,9 +1763,7 @@ unsafe extern "system" fn no_frame(
                 0
             }
             WM_DISPLAYCHANGE => {
-                if let Some(tx) = &*DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) {
-                    let _ = tx.unbounded_send(());
-                }
+                displays_changed();
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }
             TRAY_MESSAGE => {
@@ -1581,9 +1787,9 @@ unsafe extern "system" fn no_frame(
 /// da ilha presa ao topo desce para não passar da borda da tela.
 pub fn bubble_center(side: f32, floating: bool) -> f32 {
     if floating {
-        crate::app::BUBBLE / 2.0
+        pill_height() / 2.0
     } else {
-        crate::app::BUBBLE.max(side) / 2.0
+        pill_height().max(side) / 2.0
     }
 }
 
@@ -1611,7 +1817,7 @@ pub fn bubble_neck(
 ) -> Option<cosmic::iced::widget::canvas::Path> {
     use cosmic::iced::Point;
     use std::f32::consts::PI;
-    let r1 = crate::app::BUBBLE / 2.0;
+    let r1 = pill_height() / 2.0;
     let r2 = side / 2.0;
     let gap = x0 - edge;
     if r2 < 1.0 || gap >= reach {
@@ -1672,7 +1878,8 @@ fn top_strip(
     let left = (SURFACE.width - shape.width) / 2.0;
     let right = bubble.map_or(0.0, |(x0, side)| x0 + side);
     let right = right.max(left + shape.width);
-    let bottom = shape.height.min(crate::ds::PILL_HEIGHT) / 2.0;
+    // Encolhida no meio da barra de tarefas, a ilha desce (`lift` negativo).
+    let bottom = shape.height.min(pill_height()) / 2.0 - shape.lift.min(0.0);
     cosmic::iced::widget::canvas::Path::rectangle(
         cosmic::iced::Point::new(left, -top),
         cosmic::iced::Size::new(right - left, top + bottom),
@@ -1756,6 +1963,7 @@ mod tests {
             name: String::new(),
             primary,
             bounds: RECT::default(),
+            bar: 0,
         };
         let all = [monitor("a", false), monitor("b", true)];
         let id = |wanted| pick_monitor(&all, wanted).map(|monitor| monitor.id.as_str());
@@ -1914,6 +2122,11 @@ mod tests {
             center + 40.0,
             0.0
         ));
+        let low = IslandShape {
+            lift: -8.0,
+            ..shape
+        };
+        assert!((0..18).all(|y| inside(top_strip(low, None, FLOAT_TOP), center, y as f32)));
         let bubble = Some((center + 44.0, 32.0));
         assert!(inside(
             top_strip(shape, bubble, FLOAT_TOP),
@@ -1922,13 +2135,113 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_floating_island_rests_on_whole_pixels_at_each_scale() {
-        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let top = snapped_top(scale) * scale;
-            assert!((top - top.round()).abs() < 0.001, "{scale}: {top}");
-            assert!((snapped_top(scale) - FLOAT_TOP).abs() < 0.5);
+    fn spot(bar: i32) -> Spot {
+        Spot {
+            bar,
+            hidden: 0,
+            crowded: false,
+            scale: 1.0,
         }
+    }
+
+    #[test]
+    fn the_island_rests_on_whole_pixels_inside_any_taskbar() {
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            // Sem barra em cima, fina demais, fina, padrão e alta.
+            for size in [0.0, 20.0, 30.0, 32.0, 40.0, 48.0, 72.0, 200.0] {
+                for floating in [true, false] {
+                    let bar = (size * scale) as i32;
+                    let rest = rest_for(Spot { scale, ..spot(bar) }, floating);
+                    let case = format!("{scale} {bar} {floating}: {rest:?}");
+                    assert_eq!(rest.inside, size >= 30.0, "{case}");
+                    assert_eq!(rest.below, if size == 20.0 { bar } else { 0 }, "{case}");
+                    if rest.inside {
+                        let left = bar as f32 / scale - rest.top - rest.height;
+                        assert!(left >= if floating { 2.0 } else { 0.0 }, "{case}");
+                        let even = (left - rest.top).abs() < 1.1;
+                        assert!(!floating || size > 100.0 || even, "{case}");
+                    }
+                    for edge in [rest.top * scale, rest.height * scale] {
+                        assert!((edge - edge.round()).abs() < 0.001, "{case}");
+                    }
+                    assert!(rest.top <= FLOAT_TOP_MAX + 0.5, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_island_goes_inside_or_below_a_taskbar_at_the_top() {
+        let place = |spot, floating| {
+            let rest = rest_for(spot, floating);
+            (rest.top, rest.height, rest.below)
+        };
+        assert_eq!(place(spot(0), true), (FLOAT_TOP, 32.0, 0));
+        assert_eq!(place(spot(32), true), (3.0, 26.0, 0));
+        assert_eq!(place(spot(48), true), (8.0, 32.0, 0));
+        assert_eq!(place(spot(96), true), (32.0, 32.0, 0));
+        assert_eq!(place(spot(30), false), (0.0, 30.0, 0));
+        // Fina demais para o conteúdo ou com os ícones no meio: embaixo dela.
+        assert_eq!(place(spot(28), true), (FLOAT_TOP, 32.0, 28));
+        let crowded = Spot {
+            crowded: true,
+            ..spot(48)
+        };
+        assert_eq!(place(crowded, true), (FLOAT_TOP, 32.0, 48));
+        assert_eq!(place(crowded, false), (0.0, 32.0, 48));
+        // A que se oculta: centrada nela, mas ainda sobre os apps.
+        let hidden = Spot {
+            hidden: 32,
+            ..spot(0)
+        };
+        assert_eq!(place(hidden, true), (3.0, 26.0, 0));
+        assert_eq!(place(hidden, false), (0.0, 32.0, 0));
+
+        // A maximizada logo abaixo da barra (com a sobra invisível de 8 px para
+        // cima) só faz a ilha recolher se ela está sobre os apps.
+        let rect = |top| RECT {
+            left: -8,
+            top,
+            right: 1928,
+            bottom: 1088,
+        };
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let covers = |spot: Spot| {
+            SPOT.set(spot);
+            blocks_top(rect(spot.bar - 8), monitor, 1.0, island_depth())
+        };
+        for floating in [true, false] {
+            set_floating(floating);
+            assert!([30, 32, 48].iter().all(|bar| !covers(spot(*bar))));
+            assert!([spot(0), spot(20), crowded, hidden].into_iter().all(covers));
+            // Uma janela mais abaixo não atrapalha a que está embaixo da barra.
+            SPOT.set(crowded);
+            assert!(!blocks_top(rect(90), monitor, 1.0, island_depth()));
+        }
+    }
+
+    #[test]
+    fn a_hidden_taskbar_is_told_apart_from_the_monitor_above() {
+        let bar = |top, bottom| RECT {
+            left: 0,
+            top,
+            right: 1920,
+            bottom,
+        };
+        let m = bar(1080, 2160);
+        assert!(hides_at_top(bar(1034, 1082), m));
+        assert!(hides_at_top(bar(1080, 1128), m));
+        // Fixa e oculta embaixo do monitor de cima; embaixo deste.
+        assert!(!hides_at_top(bar(1032, 1080), m));
+        assert!(!hides_at_top(bar(1078, 1126), m));
+        assert!(!hides_at_top(bar(2158, 2206), m));
+        // Barra na lateral.
+        assert!(!hides_at_top(RECT { right: 48, ..m }, m));
     }
 
     #[test]

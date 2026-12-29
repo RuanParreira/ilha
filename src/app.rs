@@ -10,10 +10,11 @@ use cosmic::widget::{container, mouse_area};
 use crate::anim::{IslandAnim, Motion};
 use crate::media::{self, Action, Player, Track};
 use crate::native::NativeWindow;
+use crate::native::pill_height;
 use crate::shape::IslandShape;
 use crate::timer::{Kind, Timer};
 
-pub const SURFACE: Size = Size::new(720.0, 348.0);
+pub const SURFACE: Size = Size::new(720.0, 374.0);
 const CLOSED: (f32, f32) = (160.0, 32.0);
 /// Com o mouse em cima, a ilha fechada cresce este tanto.
 const HOVER_GROW: (f32, f32) = (12.0, 4.0);
@@ -33,11 +34,13 @@ const TUCKED: (f32, f32) = (140.0, 10.0);
 /// As mesmas medidas na ilha flutuante: recolhida, uma pílula pequena, e
 /// fechada sem nada a mostrar.
 const FLOAT_LINE: (f32, f32) = (72.0, 10.0);
-const FLOAT_EMPTY: (f32, f32) = (150.0, 32.0);
-/// Quanto a flutuante sobe ao recolher, para cobrir menos das abas (fica a 2 px
-/// da beira), e a altura em que começa: abaixo do balanço da mola ao fechar.
-const FLOAT_RISE: f32 = 4.0;
-const FLOAT_RISE_FROM: f32 = 28.0;
+/// A recolhida numa barra de tarefas de altura padrão: a outra sumia nela.
+const FLOAT_LINE_TALL: (f32, f32) = (96.0, 14.0);
+const FLOAT_EMPTY_W: f32 = 150.0;
+/// A que distância da beira a flutuante sobe ao recolher, para cobrir menos das
+/// abas, e quanto precisa encolher para começar: mais que o balanço da mola.
+const FLOAT_TUCKED_TOP: f32 = 2.0;
+const FLOAT_RISE_AFTER: f32 = 4.0;
 /// Mola da ponta: firme e sem passar do lugar (a `SOFT` levava ~0,6 s).
 const TUCK_MOTION: Motion = Motion {
     stiffness: 220.0,
@@ -85,6 +88,8 @@ struct Island {
     /// Traços da linha recolhida (o da pílula e, menor, o da bolinha), com a
     /// opacidade de cada um.
     marks: [Marked; 2],
+    /// Altura da ilha recolhida, em que os traços ficam centrados.
+    line: f32,
 }
 
 /// O que a linha recolhida mostra: um traço curto no meio ou, no timer, uma
@@ -99,10 +104,9 @@ struct Mark {
 /// Traço com a opacidade dele agora (o pulso do agente).
 type Marked = Option<(Mark, f32)>;
 
-/// Traço da linha recolhida: 2 px a 4 px do topo da linha de 10 (centrado).
-const MARK_TOP: f32 = 4.0;
-const MARK_HEIGHT: f32 = 2.0;
-const MARK_SHORT: f32 = 28.0;
+/// Traço da linha recolhida (largura e altura) e, maior, o da `FLOAT_LINE_TALL`.
+const MARK: (f32, f32) = (28.0, 2.0);
+const MARK_TALL: (f32, f32) = (36.0, 4.0);
 /// Traço da segunda atividade, na ponta direita (onde fica a bolinha), e o
 /// vão entre ele e a barra do timer.
 const MARK_SMALL: f32 = 8.0;
@@ -156,8 +160,6 @@ const PILL_SWAP_SECS: f32 = 0.35;
 /// Quanto a pílula incha enquanto a bolinha sai dela ou volta (largura, altura).
 const SWELL: (f32, f32) = (4.0, 2.0);
 
-pub(crate) const BUBBLE: f32 = 32.0;
-
 /// Mola da bolinha (razão ≈ 0,69): sai devagar, como uma gota esticando a
 /// ponte, passa uns 5% do lugar e assenta. Virando no meio, mantém a
 /// velocidade. Escala 0..100 (`BUBBLE_SPAN`) para o arredondamento da mola.
@@ -185,7 +187,7 @@ impl Island {
             .map_or(0.0, |(x0, side)| x0 + side + 2.0)
             .max(surface_width - left);
         let (x, y) = (left.floor(), (-self.shape.lift - 2.0).floor());
-        let bottom = (self.shape.height - self.shape.lift).max(BUBBLE + BUBBLE_GROW) + 2.0;
+        let bottom = (self.shape.height - self.shape.lift).max(pill_height() + BUBBLE_GROW) + 2.0;
         iced::widget::canvas::Path::rectangle(
             iced::Point::new(x, y),
             iced::Size::new(right.ceil() - x, bottom.ceil() - y),
@@ -237,13 +239,18 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         }
         let center = bounds.width / 2.0;
         let right = center + self.shape.width / 2.0 - MARK_INSET;
+        let (short, thick) = if self.line > FLOAT_LINE.1 {
+            MARK_TALL
+        } else {
+            MARK
+        };
         let [first, second] = self.marks.map(|m| m.filter(|(_, alpha)| *alpha > 0.0));
         let bar = |frame: &mut iced::widget::canvas::Frame, mark: Mark, x: f32, w: f32, a: f32| {
             frame.fill(
                 &iced::widget::canvas::Path::rounded_rectangle(
-                    iced::Point::new(x, MARK_TOP - self.shape.lift),
-                    iced::Size::new(w, MARK_HEIGHT),
-                    (MARK_HEIGHT / 2.0).into(),
+                    iced::Point::new(x, (self.line - thick) / 2.0 - self.shape.lift),
+                    iced::Size::new(w, thick),
+                    (thick / 2.0).into(),
                 ),
                 Color {
                     a: mark.color.a * a,
@@ -268,13 +275,7 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
                     bar(&mut frame, mark, x0, full, 0.22 * alpha);
                     bar(&mut frame, mark, x0, (full * fraction).round(), alpha);
                 }
-                None => bar(
-                    &mut frame,
-                    mark,
-                    center - MARK_SHORT / 2.0,
-                    MARK_SHORT,
-                    alpha,
-                ),
+                None => bar(&mut frame, mark, center - short / 2.0, short, alpha),
             }
         }
         vec![frame.into_geometry()]
@@ -443,14 +444,50 @@ mod tests {
         // Recolhendo, sobe até 2 px da beira, sem a base voltar no caminho.
         let _ = ilha.update(Message::Blocked(true));
         let tucked = run(&mut ilha);
-        assert_eq!(
-            tucked.last(),
-            Some(&(FLOAT_RISE, FLOAT_LINE.1 - FLOAT_RISE))
-        );
+        assert_eq!(tucked.last(), Some(&(4.0, FLOAT_LINE.1 - 4.0)));
         assert!(
             tucked.windows(2).all(|w| w[1].1 <= w[0].1 + 0.1),
             "{tucked:?}"
         );
+    }
+
+    /// Numa barra de tarefas fina, a pílula cresce e recolhe sem sair da tela.
+    #[test]
+    fn a_floating_island_fits_a_thin_taskbar() {
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        crate::native::set_test_bar(32);
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        let mut now = Instant::now();
+        let mut settle = |ilha: &mut Ilha| {
+            for _ in 0..240 {
+                now += Duration::from_millis(16);
+                ilha.step(now);
+                assert!(ilha.top() - ilha.shape().lift >= 0.9);
+            }
+            let shape = ilha.shape();
+            let top = ilha.top() - shape.lift;
+            (top, top + shape.height)
+        };
+        assert_eq!(settle(&mut ilha), (3.0, 29.0));
+        let _ = ilha.update(Message::Hover(true));
+        assert_eq!(settle(&mut ilha), (1.0, 31.0));
+        let _ = ilha.update(Message::Hover(false));
+        assert_eq!(settle(&mut ilha), (3.0, 29.0));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(settle(&mut ilha), (11.0, 21.0));
+        // Na barra padrão, a recolhida é maior e continua no centro.
+        crate::native::set_test_bar(48);
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(settle(&mut ilha), (17.0, 31.0));
+        assert_eq!(ilha.target_size(), FLOAT_LINE_TALL);
+        // Presa ao topo, volta à altura de sempre.
+        let _ = ilha.update(Message::Blocked(false));
+        let _ = ilha.update(Message::Settings(Action::Floating(false)));
+        assert_eq!(ilha.target_size(), CLOSED);
+        // Numa barra ainda mais fina, para na base dela.
+        crate::native::set_test_bar(30);
+        assert_eq!(ilha.target_size(), (CLOSED.0, 30.0));
     }
 
     #[test]
@@ -459,15 +496,15 @@ mod tests {
         use crate::settings::Action;
         let (mut ilha, _) = Ilha::new();
         let _ = ilha.update(Message::Settings(Action::Floating(true)));
-        assert_eq!(ilha.target_size(), FLOAT_EMPTY);
+        assert_eq!(ilha.target_size(), (150.0, 32.0));
         let _ = ilha.update(Message::Blocked(true));
         assert_eq!(ilha.target_size(), FLOAT_LINE);
         let _ = ilha.update(Message::Hover(true));
-        assert_eq!(ilha.target_size(), FLOAT_EMPTY);
+        assert_eq!(ilha.target_size(), (150.0, 32.0));
         let _ = ilha.update(Message::Hover(false));
         let _ = ilha.update(Message::Leave);
         let _ = ilha.update(Message::Blocked(false));
-        assert_eq!(ilha.target_size(), FLOAT_EMPTY);
+        assert_eq!(ilha.target_size(), (150.0, 32.0));
         let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
         assert_eq!(ilha.target_size(), (320.0, 32.0));
         let _ = ilha.update(Message::Blocked(true));
@@ -523,7 +560,7 @@ mod tests {
             let (x0, side) = ilha.bubble_rect().unwrap();
             assert!((x0 + side / 2.0 - center).abs() < 0.001);
         }
-        assert_eq!(ilha.bubble_rect().unwrap().1, BUBBLE + BUBBLE_GROW);
+        assert_eq!(ilha.bubble_rect().unwrap().1, pill_height() + BUBBLE_GROW);
         let _ = ilha.update(Message::Cursor(iced::Point::new(SURFACE.width / 2.0, 0.0)));
         assert!(!ilha.on_bubble);
     }
@@ -647,7 +684,7 @@ mod tests {
         for page in [Page::Calendar, Page::Agents, Page::Todo, Page::Mixer] {
             let height = ilha.page_size(page).1;
             assert!(
-                height + crate::shape::FLOAT_TOP + 4.0 <= SURFACE.height,
+                height + crate::shape::FLOAT_TOP_MAX + 4.0 <= SURFACE.height,
                 "{height}"
             );
         }
@@ -766,7 +803,7 @@ mod tests {
         let (width, _) = ilha.anim.size();
         let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
         assert!(
-            last > spot - 1.0 && last < SURFACE.width / 2.0 + width / 2.0 - BUBBLE / 2.0,
+            last > spot - 1.0 && last < SURFACE.width / 2.0 + width / 2.0 - pill_height() / 2.0,
             "some dentro da pílula: {last} (canto {spot})"
         );
         for frame in 40..80 {
@@ -2280,6 +2317,7 @@ impl Ilha {
                 self.layout()
             }
             Message::Layout => {
+                let before = self.target_size();
                 if let Some(native) = &self.native
                     && let Err(err) = native.position()
                 {
@@ -2287,6 +2325,10 @@ impl Ilha {
                         "Não foi possível posicionar a ilha: {err}"
                     ));
                     return iced::exit();
+                }
+                // Outra barra de tarefas (ou monitor) pode pedir outro tamanho.
+                if !self.open && self.target_size() != before {
+                    self.anim.set_target(self.target_size(), TUCK_MOTION);
                 }
                 self.layout()
             }
@@ -2626,7 +2668,7 @@ impl Ilha {
     fn target_size(&self) -> (f32, f32) {
         if self.fullscreen {
             return if self.settings.config.floating {
-                (FLOAT_LINE.0, 0.0)
+                (self.line_size().0, 0.0)
             } else {
                 HIDDEN
             };
@@ -2661,7 +2703,11 @@ impl Ilha {
     /// Tamanho da ilha recolhida.
     fn line_size(&self) -> (f32, f32) {
         if self.settings.config.floating {
-            FLOAT_LINE
+            if crate::native::in_tall_taskbar() {
+                FLOAT_LINE_TALL
+            } else {
+                FLOAT_LINE
+            }
         } else {
             TUCKED
         }
@@ -2681,18 +2727,28 @@ impl Ilha {
     }
 
     /// Com o mouse em cima, a flutuante cresce do centro: metade para cima.
-    /// Abrindo, volta ao topo dela logo no começo. Recolhendo, sobe.
+    /// Abrindo, volta ao topo dela logo no começo. Recolhendo, sobe (na barra de
+    /// tarefas, fica no centro).
     fn lift(&self) -> f32 {
         let height = self.anim.exact_size().1;
         let up = HOVER_GROW.1 / 2.0;
-        let full = CLOSED.1 + HOVER_GROW.1;
+        let closed = pill_height();
+        let full = closed + HOVER_GROW.1;
+        let rise_from = closed - FLOAT_RISE_AFTER;
         if !self.settings.config.floating {
             0.0
-        } else if height < FLOAT_RISE_FROM {
-            let shrunk = (FLOAT_RISE_FROM - height) / (FLOAT_RISE_FROM - FLOAT_LINE.1);
-            FLOAT_RISE * shrunk.min(1.0)
+        } else if height < rise_from {
+            let line = self.line_size().1;
+            let shrunk = (rise_from - height) / (rise_from - line);
+            let up = if crate::native::in_taskbar() {
+                // Não há abas a liberar: encolhe para o centro da barra.
+                (line - closed) / 2.0
+            } else {
+                self.top() - FLOAT_TUCKED_TOP
+            };
+            up * shrunk.min(1.0)
         } else if height <= full {
-            self.lifted * ((height - CLOSED.1) / 2.0).max(0.0)
+            self.lifted * ((height - closed) / 2.0).max(0.0)
         } else {
             self.lifted * up * (1.0 - crate::anim::smoothstep(full, LIFT_END, height))
         }
@@ -2708,7 +2764,7 @@ impl Ilha {
     /// tela cheia, a bolinha espera a pílula descer: nascendo antes, ficava
     /// pendurada embaixo dela. Só segura o nascimento, não uma bolinha à vista.
     fn rising(&self) -> bool {
-        self.bubble_kind.is_none() && !self.open && self.anim.size().1 < CLOSED.1 - 4.0
+        self.bubble_kind.is_none() && !self.open && self.anim.size().1 < pill_height() - 4.0
     }
 
     /// Traços da linha recolhida, com a opacidade de cada um: o da atividade
@@ -2893,11 +2949,11 @@ impl Ilha {
     /// Fechada, sem o hover.
     fn closed_size(&self) -> (f32, f32) {
         if !self.idle() {
-            (320.0, 32.0)
+            (320.0, pill_height())
         } else if self.settings.config.floating {
-            FLOAT_EMPTY
+            (FLOAT_EMPTY_W, pill_height())
         } else {
-            CLOSED
+            (CLOSED.0, pill_height())
         }
     }
 
@@ -3024,16 +3080,17 @@ impl Ilha {
                 (
                     x0 + side / 2.0,
                     self.bubble_y(side),
-                    crate::view::BUBBLE_ART,
+                    crate::view::bubble_art(),
                 )
             })
-        } else if self.pill_shown == Some(Slot::Media) && self.anim.size().1 >= CLOSED.1 - 4.0 {
+        } else if self.pill_shown == Some(Slot::Media) && self.anim.size().1 >= pill_height() - 4.0
+        {
             // O que a pílula mostrava (não um aviso por cima da música).
             // Capa na pílula: faixa de 320 px centrada, recuo concêntrico.
-            let art = crate::view::PILL_ART;
+            let art = crate::view::pill_art();
             Some((
                 SURFACE.width / 2.0 - 160.0 + crate::ds::pill_inset(art) + art / 2.0,
-                CLOSED.1 / 2.0,
+                pill_height() / 2.0,
                 art,
             ))
         } else {
@@ -3052,7 +3109,7 @@ impl Ilha {
     fn art_morph_rect(&self) -> Option<(f32, f32, f32)> {
         let (fx, fy, fs) = self.art_morph?;
         let (_, height) = self.anim.exact_size();
-        let m = ((height - CLOSED.1) / (OPEN.1 - CLOSED.1)).clamp(0.0, 1.0);
+        let m = ((height - pill_height()) / (OPEN.1 - pill_height())).clamp(0.0, 1.0);
         // Capa da Música: dentro do cartão (PAD), 16 de recuo na página
         // centrada, abaixo das abas.
         let ts = crate::view::MEDIA_ART;
@@ -3093,7 +3150,7 @@ impl Ilha {
             // Parada ou sem viagem ("reduzir animações"): cresce no lugar.
             crate::anim::smoothstep(0.0, 1.0, p)
         };
-        let side = (BUBBLE + grow) * scale;
+        let side = (pill_height() + grow) * scale;
         if side < 1.0 {
             return None;
         }
@@ -3105,15 +3162,15 @@ impl Ilha {
         } else {
             width
         };
-        let home = SURFACE.width / 2.0 + rest / 2.0 + BUBBLE_GAP + BUBBLE / 2.0;
+        let home = SURFACE.width / 2.0 + rest / 2.0 + BUBBLE_GAP + pill_height() / 2.0;
         // Sai de onde o conteúdo fica na pílula (recuo + metade do ícone) ou,
         // pela borda, do mesmo recuo a partir da borda direita.
         let inset = match kind {
             Bubble::Media => {
-                let art = crate::view::PILL_ART;
+                let art = crate::view::pill_art();
                 crate::ds::pill_inset(art) + art / 2.0
             }
-            Bubble::Agents => crate::agents_panel::PILL_PET_INSET + 20.0,
+            Bubble::Agents => crate::agents_panel::pill_pet_inset() + 20.0,
         };
         // Abrindo/fechando, sai da borda da pílula fechada (fixa), não da borda
         // animada: seguindo-a, ia e vinha em zigue-zague.
@@ -3146,14 +3203,14 @@ impl Ilha {
         // Só o hover levanta: fechando sem o mouse, a altura também passa por
         // aqui, e o topo subiria e desceria.
         let height = self.anim.exact_size().1;
-        if !self.open && self.target_size().1 > CLOSED.1 {
+        if !self.open && self.target_size().1 > pill_height() {
             // O mouse chegando no meio do caminho levanta aos poucos.
-            self.lifted = if height <= CLOSED.1 {
+            self.lifted = if height <= pill_height() {
                 1.0
             } else {
                 (self.lifted + dt / LIFT_SECS).min(1.0)
             };
-        } else if height <= CLOSED.1 || (self.open && height >= LIFT_END) {
+        } else if height <= pill_height() || (self.open && height >= LIFT_END) {
             self.lifted = 0.0;
         }
         self.anim.step(now);
@@ -3403,7 +3460,9 @@ impl Ilha {
             return crate::settings::view(&self.settings);
         }
         let (width, height) = self.anim.size();
+        let line = self.line_size().1;
         let background = iced::widget::canvas(Island {
+            line,
             shape: self.shape(),
             bubble: self.bubble_rect(),
             neck: self.bubble_neck(0.0),
@@ -3415,7 +3474,7 @@ impl Ilha {
             alpha: crate::anim::smoothstep(
                 0.0,
                 if self.settings.config.floating {
-                    // Recolhida tem 10 px: a mola passando do lugar não a apaga.
+                    // Recolhida tem 10 px ou mais: a mola passando do lugar não a apaga.
                     FLOAT_LINE.1 / 2.0
                 } else if self.blocked && !self.fullscreen {
                     TUCKED.1
@@ -3426,7 +3485,7 @@ impl Ilha {
             ),
             // Só na linha: somem enquanto ela cresce de volta à pílula.
             marks: {
-                let fade = 1.0 - crate::anim::smoothstep(TUCKED.1, TUCKED.1 + 4.0, height);
+                let fade = 1.0 - crate::anim::smoothstep(line, line + 4.0, height);
                 self.tucked_marks()
                     .map(|m| m.map(|(mark, alpha)| (mark, alpha * fade)))
             },
@@ -3482,7 +3541,7 @@ impl Ilha {
         // Conteúdo da pílula conforme ela desce da linha. A flutuante também
         // cresce muito para os lados: ele espera a largura para não aparecer
         // cortado nas pontas redondas.
-        let grown = crate::anim::smoothstep(TUCKED.1, CLOSED.1, height)
+        let grown = crate::anim::smoothstep(line, pill_height(), height)
             * if self.settings.config.floating {
                 crate::anim::smoothstep(0.85, 1.0, (width + 8.0) / self.closed_size().0)
             } else {
@@ -3501,7 +3560,7 @@ impl Ilha {
             layers.push(
                 container(content)
                     .width(Length::Fill)
-                    .height(CLOSED.1)
+                    .height(pill_height())
                     .align_x(iced::Alignment::Center)
                     .align_y(iced::Alignment::Center)
                     .into(),
@@ -3529,7 +3588,7 @@ impl Ilha {
                 .width(Length::Fill)
                 // Faixa fixa da ilha fechada: no hover ela cresce para baixo e
                 // o conteúdo não se mexe.
-                .height(CLOSED.1)
+                .height(pill_height())
                 .align_x(iced::Alignment::Center)
                 .align_y(iced::Alignment::Center)
                 .into(),
@@ -3542,7 +3601,7 @@ impl Ilha {
                     pill * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
-                .height(CLOSED.1)
+                .height(pill_height())
                 .align_x(iced::Alignment::Center)
                 .align_y(iced::Alignment::Center)
                 .into(),
@@ -3561,8 +3620,9 @@ impl Ilha {
                     pill * grown * self.pill_alpha(),
                 ))
                 .width(Length::Fill)
-                .height(CLOSED.1)
+                .height(pill_height())
                 .align_x(iced::Alignment::Center)
+                .align_y(iced::Alignment::Center)
                 .into(),
             );
         }
@@ -3590,7 +3650,7 @@ impl Ilha {
             // Em pixels inteiros, para não tremer. Crescendo no hover, fica do
             // mesmo tamanho; a sobra em volta é da superfície, que leva o
             // clique à mesma página.
-            let inner = side.min(BUBBLE).round();
+            let inner = side.min(pill_height()).round();
             let content = container(content).center(inner);
             // Aberta, ela só está entrando na ilha: o clique é das abas embaixo.
             let content: cosmic::Element<'_, Message> = if self.open {

@@ -25,6 +25,9 @@ const EAR_HANDLE: f32 = 0.45;
 const EAR_FROM: f32 = 10.0;
 /// Distância da ilha flutuante até o topo da tela.
 pub const FLOAT_TOP: f32 = 6.0;
+/// O máximo dela, centrada numa barra de tarefas alta: mais abaixo, a página
+/// mais alta não caberia na janela.
+pub const FLOAT_TOP_MAX: f32 = 32.0;
 /// Alça que faz de um canto um quarto de círculo.
 const ROUND_HANDLE: f32 = 0.4477;
 
@@ -35,7 +38,8 @@ pub struct IslandShape {
     pub height: f32,
     /// Solta do topo, em vez de presa a ele pelas orelhas.
     pub floating: bool,
-    /// Quanto a flutuante sobe com o mouse em cima (ver `Ilha::lift`).
+    /// Quanto a flutuante sobe (ou, negativo, desce) da posição dela (ver
+    /// `Ilha::lift`).
     pub lift: f32,
 }
 

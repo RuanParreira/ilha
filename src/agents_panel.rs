@@ -42,7 +42,14 @@ const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 const MASCOT_SMALL: f32 = 2.0;
 /// Recuo do mascote na pílula: o corpo começa uma coluna (2 px) depois, então
 /// fica a 8 px da ponta, como o aro do timer.
-pub(crate) const PILL_PET_INSET: f32 = 6.0;
+pub(crate) fn pill_pet_inset() -> f32 {
+    if crate::native::floating() {
+        // O desenho do pet começa 2 px para dentro do espaço dele.
+        crate::ds::PILL_RIGHT - 2.0
+    } else {
+        6.0
+    }
+}
 /// Pet da bolinha: só o corpo (colunas 0..12 do desenho; o balão de ação
 /// fica de fora). Escala inteira: fracionária borra ou deforma o pixel art.
 const BUBBLE_SCALE: f32 = MASCOT_SMALL;
@@ -1032,7 +1039,7 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
         .spacing(4)
         .width(320)
         .padding(cosmic::iced::Padding {
-            left: PILL_PET_INSET,
+            left: pill_pet_inset(),
             ..crate::ds::pill_padding(0.0)
         })
         .align_y(Alignment::Center)
@@ -1194,7 +1201,10 @@ pub fn notice_view<'a>(state: &State, notice: &'a Notice, alpha: f32) -> Element
     ])
     .spacing(8)
     .width(320)
-    .padding([0, 16, 0, 12])
+    .padding(cosmic::iced::Padding {
+        left: pill_pet_inset().max(12.0),
+        ..crate::ds::pill_padding(0.0)
+    })
     .align_y(Alignment::Center)
     .into()
 }

@@ -26,9 +26,17 @@ fn tray_view(count: usize) -> f32 {
     tray_content(count.min(TRAY_SHOWN))
 }
 /// Capa da música na pílula fechada.
-pub(crate) const PILL_ART: f32 = 20.0;
+pub(crate) fn pill_art() -> f32 {
+    if thin_pill() { 16.0 } else { 20.0 }
+}
 /// Capa na bolinha: um pouco menor que a da pílula, que ali parecia cheia.
-pub(crate) const BUBBLE_ART: f32 = 18.0;
+pub(crate) fn bubble_art() -> f32 {
+    if thin_pill() { 16.0 } else { 18.0 }
+}
+/// Numa barra de tarefas fina, a capa normal encostava na curva da ponta.
+fn thin_pill() -> bool {
+    crate::native::pill_height() < 30.0
+}
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 
 fn label(value: impl Into<String>, size: u16, color: Color) -> Element<'static, Message> {
@@ -1490,7 +1498,8 @@ fn art(player: Option<&media::Player>, size: f32, alpha: f32) -> Element<'static
 /// de `art` nos 40 px.
 pub fn morph_art(ilha: &Ilha, (x, y): (f32, f32), size: f32) -> Element<'static, Message> {
     use cosmic::iced::widget::image::Handle;
-    let t = ((size - BUBBLE_ART) / (MEDIA_ART - BUBBLE_ART)).clamp(0.0, 1.0);
+    let from = bubble_art();
+    let t = ((size - from) / (MEDIA_ART - from)).clamp(0.0, 1.0);
     // O renderer corta o raio da capa parada em pixels inteiros.
     let end = (MEDIA_ART * 22.0 / 112.0).floor() / MEDIA_ART;
     let radius = size * (0.3 + (end - 0.3) * t);
@@ -2092,14 +2101,16 @@ fn media_progress(fraction: f32, alpha: f32) -> Element<'static, Message> {
 /// acima e trunca a posição nessa escala: a capa de 18 subia 1 px. Numa caixa
 /// 2 px mais alta, encostada embaixo, ela desce esse 1 px e fica centrada.
 pub fn bubble_media(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
+    let side = bubble_art();
+    let nudge = if side % 4.0 == 0.0 { 0.0 } else { 2.0 };
     // Pausada, a mídia sai da bolinha; enquanto ela some, mostra a capa do
     // player pausado, não o ícone genérico.
     container(art(
         ilha.compact_media().or_else(|| ilha.player()),
-        BUBBLE_ART,
+        side,
         alpha,
     ))
-    .height(BUBBLE_ART + 2.0)
+    .height(side + nudge)
     .align_y(Alignment::End)
     .into()
 }
@@ -2118,7 +2129,7 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         // Voando para a capa grande da Música, a cópia que voa toma o lugar.
         art(
             Some(player),
-            PILL_ART,
+            pill_art(),
             if ilha.art_morphing() { 0.0 } else { alpha },
         ),
         widget::Space::new().width(Length::Fill).into(),
@@ -2132,7 +2143,7 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .into(),
     ])
     .width(320)
-    .padding(ds::pill_padding(PILL_ART))
+    .padding(ds::pill_padding(pill_art()))
     .align_y(Alignment::Center)
     .into()
 }
