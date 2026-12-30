@@ -42,7 +42,8 @@ Texto e superfícies são branco com transparência:
 
 Sobre o vidro (`src/glass`, opção da flutuante), `white()` e `tint()` reforçam sozinhos o
 que é translúcido. Usar sempre as duas, em vez de montar a cor com alpha à mão: é o
-que mantém textos de apoio e cartões legíveis. O teto de luz sob o texto é `CALM`, em
+que mantém textos de apoio e cartões legíveis. Texto colorido usa `colored_ink()`, que
+clareia a cor só sobre o vidro. O teto de luz sob o texto é `CALM`, em
 `glass.hlsl`.
 
 ## Medidas

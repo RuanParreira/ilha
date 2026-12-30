@@ -342,8 +342,9 @@ fn todo_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         right.push(
             text::caption(error)
                 .size(crate::ds::TEXT_SMALL)
-                .class(cosmic::theme::Text::Color(Color::from_rgba(
-                    1.0, 0.4, 0.4, alpha,
+                .class(cosmic::theme::Text::Color(ds::colored_ink(
+                    Color::from_rgb(1.0, 0.4, 0.4),
+                    alpha,
                 )))
                 .ellipsize(ONE_LINE)
                 .into(),
@@ -884,7 +885,7 @@ fn chip_action(
         ..Default::default()
     };
     let text = if danger {
-        Color { a: alpha, ..tint }
+        ds::colored_ink(tint, alpha)
     } else {
         white(0.75 * alpha)
     };
@@ -1342,7 +1343,7 @@ fn home(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
                     calendar::WEEKDAYS[day.weekday().num_days_from_sunday() as usize],
                     ds::TEXT_SMALL,
                     if is_today {
-                        ds::tint(ds::accent(), alpha)
+                        ds::colored_ink(ds::accent(), alpha)
                     } else {
                         white(ds::INK_FAINT * alpha)
                     },
@@ -2230,7 +2231,7 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
             };
             stacked(
                 title,
-                ds::tint(timer_color(timer.kind), alpha),
+                ds::colored_ink(timer_color(timer.kind), alpha),
                 if timer.paused() { "pausado" } else { detail },
             )
             .into()
@@ -2303,7 +2304,7 @@ fn timer_page(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .collect::<Vec<_>>();
     // Faixa do Pomodoro, da altura dos tempos: cérebro e nome no destaque
     // clareado, para se lerem sobre o fundo da mesma cor.
-    let light = ds::lighten(ds::accent());
+    let light = ds::colored_ink(ds::lighten(ds::accent()), 1.0);
     let pomodoro = ds::tile(
         row::with_children(vec![
             tinted_icon(
@@ -2398,7 +2399,7 @@ pub fn countdown(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
         label(
             timer::fmt(timer.left(now)),
             ds::TEXT_EMPHASIS,
-            Color { a: alpha, ..color },
+            ds::colored_ink(color, alpha),
         ),
     ])
     .width(ds::pill_width())
@@ -2447,14 +2448,7 @@ pub fn agenda_notice(
             .class(cosmic::theme::Text::Color(white(alpha)))
             .width(Length::Fill)
             .into(),
-        label(
-            when,
-            ds::TEXT_SMALL,
-            Color {
-                a: alpha,
-                ..ds::accent()
-            },
-        ),
+        label(when, ds::TEXT_SMALL, ds::colored_ink(ds::accent(), alpha)),
     ])
     .spacing(10)
     .width(ds::pill_width())

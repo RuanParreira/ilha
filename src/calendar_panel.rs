@@ -381,10 +381,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
     }
     let grid = column::with_children(rows).spacing(3).width(GRID_W);
     let number = if state.picked == today {
-        Color {
-            a: alpha,
-            ..crate::ds::accent()
-        }
+        ds::colored_ink(ds::accent(), alpha)
     } else {
         white(alpha)
     };
@@ -433,10 +430,7 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         };
         button::custom(
             container(text::body("+ Novo").size(crate::ds::TEXT_LABEL).class(
-                cosmic::theme::Text::Color(Color {
-                    a: alpha,
-                    ..crate::ds::accent()
-                }),
+                cosmic::theme::Text::Color(ds::colored_ink(ds::accent(), alpha)),
             ))
             .center_y(Length::Fill),
         )
@@ -526,14 +520,15 @@ pub fn view(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         side = side.push(
             text::caption("Preencha a hora e os minutos para definir o horário.")
                 .size(crate::ds::TEXT_SMALL)
-                .class(cosmic::theme::Text::Color(Color::from_rgba(
-                    1.0, 0.4, 0.4, alpha,
+                .class(cosmic::theme::Text::Color(ds::colored_ink(
+                    Color::from_rgb(1.0, 0.4, 0.4),
+                    alpha,
                 ))),
         );
     }
     if let Some(error) = &state.storage_error {
         side = side.push(text::caption(error).size(crate::ds::TEXT_SMALL).class(
-            cosmic::theme::Text::Color(Color::from_rgba(1.0, 0.4, 0.4, alpha)),
+            cosmic::theme::Text::Color(ds::colored_ink(Color::from_rgb(1.0, 0.4, 0.4), alpha)),
         ));
     }
     row::with_children(vec![

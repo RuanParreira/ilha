@@ -76,7 +76,11 @@ pub fn accent() -> Color {
 
 /// A cor 40% mais perto do branco.
 pub fn lighten(color: Color) -> Color {
-    let up = |channel: f32| channel + (1.0 - channel) * 0.4;
+    toward_white(color, 0.4)
+}
+
+fn toward_white(color: Color, part: f32) -> Color {
+    let up = |channel: f32| channel + (1.0 - channel) * part;
     Color {
         r: up(color.r),
         g: up(color.g),
@@ -176,6 +180,17 @@ pub fn tint(color: Color, alpha: f32) -> Color {
         alpha
     };
     Color { a, ..color }
+}
+
+/// Texto colorido (destaque, agent, erro). Sobre o vidro com fundo claro atrás,
+/// a cor pura quase some: lá ele fica 25% mais perto do branco.
+pub fn colored_ink(color: Color, alpha: f32) -> Color {
+    let color = if crate::glass::active() {
+        toward_white(color, 0.25)
+    } else {
+        color
+    };
+    tint(color, alpha)
 }
 
 fn card_style(bg: f32, alpha: f32) -> container::Style {
@@ -311,13 +326,26 @@ pub fn tile<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{CARD_BG, INK, INK_DIM, INK_FAINT, on_glass};
+    use super::{Accent, CARD_BG, INK, INK_DIM, INK_FAINT, on_glass, toward_white};
 
     #[test]
     fn glass_strengthens_only_what_is_translucent() {
         assert_eq!((on_glass(0.0), on_glass(1.0)), (0.0, 1.0));
         for alpha in [CARD_BG, INK_FAINT, INK_DIM, INK] {
             assert!(on_glass(alpha) > alpha && on_glass(alpha) < 1.0);
+        }
+    }
+
+    /// 78/255 é o cinza do cartão com branco puro atrás do vidro.
+    #[test]
+    fn colored_text_reads_over_the_brightest_glass() {
+        let light = |c: super::Color| {
+            let [r, g, b, _] = c.into_linear();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let card = light(super::Color::from_rgb8(78, 78, 78));
+        for accent in Accent::ALL {
+            assert!(light(toward_white(accent.color(), 0.25)) / card >= 3.0);
         }
     }
 }

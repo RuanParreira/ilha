@@ -553,7 +553,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 ..crate::ds::AMBER
             }
         } else {
-            accent
+            crate::ds::colored_ink(accent, alpha)
         };
         text::heading(label)
             .size(crate::ds::TEXT_BODY)
@@ -749,7 +749,7 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
                 } else {
                     0.55 * alpha
                 };
-                let color = crate::ds::tint(mascot::body_color(provider), ink);
+                let color = crate::ds::colored_ink(mascot::body_color(provider), ink);
                 let style = move |highlighted: bool| button::Style {
                     background: highlighted.then(|| white(0.12 * alpha).into()),
                     border_radius: 16.0.into(),
@@ -852,25 +852,29 @@ fn meter_bar(bar: Meter) -> Element<'static, Message> {
 
 /// Etiqueta arredondada (ex.: "esgotado") na cor `color`.
 fn badge(label: &'static str, color: Color, alpha: f32) -> Element<'static, Message> {
-    container(text::caption(label).class(cosmic::theme::Text::Color(Color { a: alpha, ..color })))
-        .padding([1, 8])
-        .class(cosmic::theme::Container::custom(move |_| {
-            container::Style {
-                background: Some(
-                    Color {
-                        a: 0.18 * alpha,
-                        ..color
-                    }
-                    .into(),
-                ),
-                border: Border {
-                    radius: 8.0.into(),
-                    ..Default::default()
-                },
+    container(
+        text::caption(label).class(cosmic::theme::Text::Color(crate::ds::colored_ink(
+            color, alpha,
+        ))),
+    )
+    .padding([1, 8])
+    .class(cosmic::theme::Container::custom(move |_| {
+        container::Style {
+            background: Some(
+                Color {
+                    a: 0.18 * alpha,
+                    ..color
+                }
+                .into(),
+            ),
+            border: Border {
+                radius: 8.0.into(),
                 ..Default::default()
-            }
-        }))
-        .into()
+            },
+            ..Default::default()
+        }
+    }))
+    .into()
 }
 
 /// Uma barra do gráfico de tendência, alinhada por baixo, com a letra do dia.
@@ -1046,7 +1050,9 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
             text::caption(elapsed)
                 .size(crate::ds::TEXT_LABEL)
                 .font(cosmic::font::mono())
-                .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
+                .class(cosmic::theme::Text::Color(crate::ds::colored_ink(
+                    color, alpha,
+                )))
                 .into(),
         );
     }
@@ -1212,7 +1218,9 @@ pub fn notice_view<'a>(state: &State, notice: &'a Notice, alpha: f32) -> Element
             text::caption(notice.project.as_str())
                 .size(crate::ds::TEXT_SMALL)
                 .ellipsize(ONE_LINE)
-                .class(cosmic::theme::Text::Color(Color { a: alpha, ..color })),
+                .class(cosmic::theme::Text::Color(crate::ds::colored_ink(
+                    color, alpha,
+                ))),
         )
         .max_width(NOTICE_PROJECT_MAX)
         .into(),
