@@ -160,11 +160,22 @@ pub fn pill_padding(lead: f32) -> cosmic::iced::Padding {
 }
 
 pub fn white(alpha: f32) -> Color {
-    Color::from_rgba(1.0, 1.0, 1.0, alpha)
+    tint(Color::WHITE, alpha)
+}
+
+/// Sobre o vidro, textos de apoio e cartões ficam mais fortes. A curva passa por
+/// 0 e 1: esmaecendo, nada salta.
+fn on_glass(alpha: f32) -> f32 {
+    alpha + 0.5 * alpha * (1.0 - alpha)
 }
 
 pub fn tint(color: Color, alpha: f32) -> Color {
-    Color { a: alpha, ..color }
+    let a = if crate::glass::active() {
+        on_glass(alpha)
+    } else {
+        alpha
+    };
+    Color { a, ..color }
 }
 
 fn card_style(bg: f32, alpha: f32) -> container::Style {
@@ -296,4 +307,17 @@ pub fn tile<'a>(
         hovered: Box::new(move |_, _| style(true)),
         pressed: Box::new(move |_, _| style(true)),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CARD_BG, INK, INK_DIM, INK_FAINT, on_glass};
+
+    #[test]
+    fn glass_strengthens_only_what_is_translucent() {
+        assert_eq!((on_glass(0.0), on_glass(1.0)), (0.0, 1.0));
+        for alpha in [CARD_BG, INK_FAINT, INK_DIM, INK] {
+            assert!(on_glass(alpha) > alpha && on_glass(alpha) < 1.0);
+        }
+    }
 }

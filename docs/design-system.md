@@ -40,6 +40,11 @@ Texto e superfícies são branco com transparência:
 | `CARD_LINE` | 0.05 | borda do cartão |
 | `TILE_BG` / `TILE_HOVER` | 0.07 / 0.13 | blocos dentro do cartão |
 
+Sobre o vidro (`src/glass`, ainda em prova), `white()` e `tint()` reforçam sozinhos o
+que é translúcido. Usar sempre as duas, em vez de montar a cor com alpha à mão: é o
+que mantém textos de apoio e cartões legíveis. O teto de luz sob o texto é `CALM`, em
+`glass.hlsl`.
+
 ## Medidas
 
 - `PAD` 14: respiro dentro do cartão, nos quatro lados.

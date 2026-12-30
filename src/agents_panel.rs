@@ -742,16 +742,14 @@ pub fn view(state: &State, alpha: f32) -> Element<'_, Message> {
             .map(|provider| {
                 let selected = provider == state.selected;
                 let available = state.stats(provider).is_some();
-                let color = Color {
-                    a: if !available {
-                        0.3 * alpha
-                    } else if selected {
-                        alpha
-                    } else {
-                        0.55 * alpha
-                    },
-                    ..mascot::body_color(provider)
+                let ink = if !available {
+                    0.3 * alpha
+                } else if selected {
+                    alpha
+                } else {
+                    0.55 * alpha
                 };
+                let color = crate::ds::tint(mascot::body_color(provider), ink);
                 let style = move |highlighted: bool| button::Style {
                     background: highlighted.then(|| white(0.12 * alpha).into()),
                     border_radius: 16.0.into(),

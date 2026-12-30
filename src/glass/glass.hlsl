@@ -8,9 +8,14 @@ cbuffer Look : register(b0) {
     float bubble_radius; float fuse; float border; float unused;
 };
 Texture2D back : register(t0);
+// O mesmo fundo sem desfoque, só no desenho do vidro.
+Texture2D sharp : register(t1);
 SamplerState smooth : register(s0);
 
 static const float3 LUMA = float3(0.21, 0.72, 0.07);
+// Luz máxima sob o texto (dá uns 3:1 às cores de destaque e 9:1 ao branco) e na
+// beira, onde não há texto.
+static const float CALM = 0.055, VIVID = 0.10;
 
 float4 whole(uint id : SV_VertexID) : SV_Position {
     return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);
@@ -89,8 +94,12 @@ float bend(float t) {
     return tan(enter - inside) * (0.35 + 0.65 * height) / 0.62;
 }
 
-float3 behind(float2 at) {
-    return fetch(at - back_at).rgb;
+// `clear`: quanto do fundo aparece sem desfoque. Na beira ele é nítido, e é o que
+// mostra a lente entortando; no meio, desfocado, não disputa com o texto.
+float3 behind(float2 at, float clear) {
+    float2 to = clamp(at - back_at, 0.5, back_size - 0.5) / texture_size;
+    float3 soft = back.SampleLevel(smooth, to, 0).rgb;
+    return clear > 0 ? lerp(soft, sharp.SampleLevel(smooth, to, 0).rgb, clear) : soft;
 }
 
 float4 glass(float4 pos : SV_Position) : SV_Target {
@@ -112,23 +121,25 @@ float4 glass(float4 pos : SV_Position) : SV_Target {
     // centro. Cada cor quebra um pouco diferente; várias amostras entre elas dão
     // um arco-íris contínuo e alisam o que foi comprimido.
     float push = bend(t) * bezel * 1.6;
+    float calm = smoothstep(0, 9 * s, depth), clear = 0.8 * (1 - calm);
     float3 c;
     if (push < 0.02) {
-        c = behind(at);
+        c = behind(at, clear);
     } else {
         float3 sum = 0, total = 0;
         [unroll] for (int i = 0; i < 9; i++) {
             float k = i / 4.0 - 1;
             float3 w = saturate(1 - abs(k - float3(-0.7, 0, 0.7)) / 0.6);
-            sum += w * behind(at - n * push * (1 + 0.09 * k));
+            sum += w * behind(at - n * push * (1 + 0.09 * k), clear);
             total += w;
         }
         c = sum / total;
     }
-    // Cores mais vivas e escurecidas; a claridade tem teto, e a cor fica.
-    c = lerp(dot(c, LUMA).xxx, c, 1.35) * 0.70;
-    float lum = max(dot(c, LUMA), 1e-3);
-    c /= pow(1 + pow(lum / 0.42, 4), 0.25);
+    // Cores mais vivas e escurecidas; a luz tem teto, e a cor fica. Em luz linear:
+    // nos valores da tela, vermelho e roxo passavam do teto.
+    c = pow(saturate(lerp(dot(c, LUMA).xxx, c, 1.2) * 0.70), 2.2);
+    float most = lerp(VIVID, CALM, calm);
+    c = pow(c / pow(1 + pow(dot(c, LUMA) / most, 4), 0.25), 1 / 2.2);
     // Luz vinda de cima à esquerda; sai pelo canto oposto.
     float face = abs(dot(n, float2(-0.55, -0.835)));
     float curve = saturate(1 - t);

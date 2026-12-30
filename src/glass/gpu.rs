@@ -281,7 +281,7 @@ impl Gpu {
                         size: (u32, u32),
                         shader: &ID3D11PixelShader,
                         from: &[Option<ID3D11ShaderResourceView>]| {
-                ctx.PSSetShaderResources(0, Some(&[None]));
+                ctx.PSSetShaderResources(0, Some(&[None, None]));
                 ctx.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                     Width: size.0 as f32,
@@ -313,7 +313,10 @@ impl Gpu {
                 &self.out_view,
                 self.size,
                 &self.glass,
-                &[Some(self.soft[1].0.view.clone())],
+                &[
+                    Some(self.soft[1].0.view.clone()),
+                    Some(self.back.view.clone()),
+                ],
             );
             // Sem esperar a tela: quem dá o ritmo é a ilha.
             self.swap.Present(0, DXGI_PRESENT(0)).ok()

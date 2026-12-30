@@ -27,7 +27,7 @@ use crate::shape::IslandShape;
 /// Força do desfoque com a ilha fechada, em pixels lógicos; aberta, há mais
 /// texto para ler e ela cresce até `1 + BLUR_OPEN` vezes.
 const BLUR: f32 = 2.0;
-const BLUR_OPEN: f32 = 0.6;
+const BLUR_OPEN: f32 = 1.5;
 /// Alcance da ponte entre a pílula e a bolinha encostadas.
 const FUSE: f32 = 24.0;
 /// Força do contorno com a borda ligada nas configurações.
