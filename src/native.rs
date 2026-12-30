@@ -256,7 +256,14 @@ impl NativeWindow {
                 std::ptr::null(),
             );
             if !owner.is_null() {
-                SetWindowLongPtrW(native.hwnd as HWND, GWLP_HWNDPARENT, owner as isize);
+                let island = native.hwnd as HWND;
+                let scale = GetDpiForWindow(island) as f32 / 96.0;
+                let size = (
+                    (SURFACE.width * scale).round() as i32,
+                    (SURFACE.height * scale).round() as i32,
+                );
+                let below = crate::glass::start(owner, island, size).unwrap_or(owner);
+                SetWindowLongPtrW(island, GWLP_HWNDPARENT, below as isize);
                 // Mensagens para todas as janelas (HWND_BROADCAST) só chegam às
                 // sem dono: o pedido de encerrar e o TaskbarCreated passam pela dona.
                 SetWindowSubclass(owner, Some(owner_proc), 1, 0);
@@ -417,6 +424,7 @@ impl NativeWindow {
             {
                 return Err(error("SetWindowPos"));
             }
+            crate::glass::position(left, top);
         }
         Ok(())
     }

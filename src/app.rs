@@ -84,6 +84,8 @@ struct Island {
     /// A mesma ponte sem a borda (só com ela ligada).
     neck_inner: Option<iced::widget::canvas::Path>,
     border: bool,
+    /// O corpo da ilha é o vidro da janela de trás.
+    glass: bool,
     /// Quanto o desenho fica abaixo do alto da janela.
     top: f32,
     alpha: f32,
@@ -216,7 +218,9 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         frame.fill(&self.repaint(bounds.width), Color::TRANSPARENT);
         let color = Color::from_rgba(0.0, 0.0, 0.0, self.alpha);
         let mut fill = |inset: f32, neck: &Option<iced::widget::canvas::Path>, color: Color| {
-            frame.fill(&self.shape.inset_path(bounds.width, inset), color);
+            if !self.glass {
+                frame.fill(&self.shape.inset_path(bounds.width, inset), color);
+            }
             if let Some((x0, side)) = self.bubble {
                 let y = crate::native::bubble_center(side, self.shape.floating);
                 frame.fill(&crate::native::bubble_path(x0, side, y, -inset), color);
@@ -3354,13 +3358,35 @@ impl Ilha {
         })
     }
 
+    /// Recolhida, a linha fina fica inteira; escondendo para a tela cheia,
+    /// esmaece junto com a altura.
+    fn background_alpha(&self, height: f32) -> f32 {
+        let full = if self.settings.config.floating {
+            // Recolhida tem 10 px ou mais: a mola passando do lugar não a apaga.
+            FLOAT_LINE.1 / 2.0
+        } else if self.blocked && !self.fullscreen {
+            TUCKED.1
+        } else {
+            FADE_HEIGHT
+        };
+        crate::anim::smoothstep(0.0, full, height)
+    }
+
     fn layout(&mut self) -> Result<(), String> {
         let shape = self.shape();
         let bubble = self.bubble_rect();
         // 1 px mais grossa que o desenho: a mesma folga do resto da região.
         let neck = self.bubble_neck(-1.0).or_else(|| self.gap_bridge());
         let hide = self.fullscreen && shape.height < 1.0;
+        let opacity = if hide {
+            0.0
+        } else {
+            self.background_alpha(shape.height)
+        };
+        let top = self.top();
         if let Some(native) = &mut self.native {
+            let scale = crate::native::scale();
+            crate::glass::layout(shape, top, SURFACE.width, scale, opacity);
             native.layout(shape, bubble, neck, hide)?;
         }
         Ok(())
@@ -3482,20 +3508,8 @@ impl Ilha {
             neck_inner: self.bubble_neck(BORDER_WIDTH),
             border: self.settings.config.border,
             top: self.top(),
-            // Recolhida, a linha fina fica inteira; escondendo para a tela
-            // cheia, esmaece junto com a altura.
-            alpha: crate::anim::smoothstep(
-                0.0,
-                if self.settings.config.floating {
-                    // Recolhida tem 10 px ou mais: a mola passando do lugar não a apaga.
-                    FLOAT_LINE.1 / 2.0
-                } else if self.blocked && !self.fullscreen {
-                    TUCKED.1
-                } else {
-                    FADE_HEIGHT
-                },
-                height,
-            ),
+            alpha: self.background_alpha(height),
+            glass: self.settings.config.floating && crate::glass::active(),
             // Só na linha: somem enquanto ela cresce de volta à pílula.
             marks: {
                 let fade = 1.0 - crate::anim::smoothstep(line, line + 4.0, height);

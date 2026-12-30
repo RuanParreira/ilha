@@ -44,6 +44,19 @@ pub struct IslandShape {
 }
 
 impl IslandShape {
+    /// De 0, com a altura da ilha fechada, a 1, com a da aberta.
+    pub fn openness(&self) -> f32 {
+        ((self.height - HEIGHT_CLOSED) / (HEIGHT_OPEN - HEIGHT_CLOSED)).clamp(0.0, 1.0)
+    }
+
+    /// Raio dos cantos da flutuante: pontas redondas até o canto chegar ao do
+    /// painel aberto.
+    pub fn corner(&self) -> f32 {
+        (CORNER_OPEN * CORNER_SPAN)
+            .min(self.height / 2.0)
+            .min(self.width / 2.0)
+    }
+
     /// Mesmo contorno usado no desenho e na região clicável do Windows.
     pub fn path(&self, surface_width: f32) -> Path {
         self.inset_path(surface_width, 0.0)
@@ -56,10 +69,9 @@ impl IslandShape {
         let (w, h) = (self.width, self.height);
         let x0 = (surface_width - w) / 2.0;
         let x1 = x0 + w;
-        let open = ((h - HEIGHT_CLOSED) / (HEIGHT_OPEN - HEIGHT_CLOSED)).clamp(0.0, 1.0);
+        let open = self.openness();
         if self.floating {
-            // Pontas redondas até o canto chegar ao do painel aberto.
-            let r = (CORNER_OPEN * CORNER_SPAN).min(h / 2.0).min(w / 2.0);
+            let r = self.corner();
             let handle = ROUND_HANDLE + (CORNER_HANDLE - ROUND_HANDLE) * open;
             return rounded((x0, x1), (-self.lift, h - self.lift), r, handle, inset);
         }
