@@ -20,11 +20,18 @@ pub struct Look {
     pub scale: f32,
     pub sigma: f32,
     pub opacity: f32,
-    /// Daqui em diante, preenchido em `draw`.
+    /// Estes três, preenchidos em `draw`.
     pub back_at: [f32; 2],
     pub back_size: [f32; 2],
     pub texture_size: [f32; 2],
-    pub unused: [f32; 2],
+    /// Centro da bolinha; raio 0 sem ela.
+    pub bubble: [f32; 2],
+    pub bubble_radius: f32,
+    /// Até que distância a pílula e a bolinha se juntam.
+    pub fuse: f32,
+    /// Força do contorno, de 0 a 1.
+    pub border: f32,
+    pub unused: f32,
 }
 
 struct Texture {

@@ -21,12 +21,17 @@ use windows_sys::core::w;
 use capture::{Area, Capture, Image};
 use gpu::{Gpu, Look};
 
+use crate::app::{BUBBLE_GAP, SURFACE};
 use crate::shape::IslandShape;
 
 /// Força do desfoque com a ilha fechada, em pixels lógicos; aberta, há mais
 /// texto para ler e ela cresce até `1 + BLUR_OPEN` vezes.
 const BLUR: f32 = 2.0;
 const BLUR_OPEN: f32 = 0.6;
+/// Alcance da ponte entre a pílula e a bolinha encostadas.
+const FUSE: f32 = 24.0;
+/// Força do contorno com a borda ligada nas configurações.
+const BORDER: f32 = 0.45;
 /// Fundo além do vidro, para o desfoque da beira.
 const MARGIN: f32 = 16.0;
 /// Intervalo entre capturas com a ilha parada: atrás do desfoque não se nota, e
@@ -144,10 +149,22 @@ pub fn position(left: i32, top: i32) {
     glass.changed.notify_all();
 }
 
-/// O contorno deste quadro da ilha; `top` é a distância até o alto da janela.
-pub fn layout(shape: IslandShape, top: f32, surface: f32, scale: f32, opacity: f32) {
+/// A ilha num quadro, em pixels lógicos.
+pub struct Body {
+    pub shape: IslandShape,
+    /// Bolinha ao lado (`x0`, lado).
+    pub bubble: Option<(f32, f32)>,
+    /// Ela está saindo da pílula ou voltando: as duas se juntam numa ponte.
+    pub joining: bool,
+    /// Distância até o alto da janela.
+    pub top: f32,
+    pub border: bool,
+    pub opacity: f32,
+}
+
+pub fn layout(body: &Body, scale: f32) {
     let Some(glass) = GLASS.get() else { return };
-    let look = (shape.floating && opacity > 0.0).then(|| look(shape, top, surface, scale, opacity));
+    let look = (body.shape.floating && body.opacity > 0.0).then(|| look(body, scale));
     let mut state = glass.lock();
     if state.look == look {
         return;
@@ -158,17 +175,41 @@ pub fn layout(shape: IslandShape, top: f32, surface: f32, scale: f32, opacity: f
     glass.changed.notify_all();
 }
 
-fn look(shape: IslandShape, top: f32, surface: f32, scale: f32, opacity: f32) -> Look {
-    let y = top - shape.lift + shape.height / 2.0;
+fn look(body: &Body, scale: f32) -> Look {
+    let shape = body.shape;
+    let y = body.top - shape.lift + shape.height / 2.0;
+    let edge = (SURFACE.width + shape.width) / 2.0;
+    // Já toda dentro da ilha, não muda o contorno.
+    let bubble = body.bubble.filter(|(x0, side)| x0 + side > edge);
+    let (x0, side) = bubble.unwrap_or_default();
     Look {
-        center: [surface / 2.0 * scale, y * scale],
+        bubble: [
+            (x0 + side / 2.0) * scale,
+            (body.top + crate::native::bubble_center(side, true)) * scale,
+        ],
+        bubble_radius: side / 2.0 * scale,
+        fuse: if body.joining && bubble.is_some() {
+            fuse(x0 - edge, side) * scale
+        } else {
+            0.0
+        },
+        border: if body.border { BORDER } else { 0.0 },
+        center: [SURFACE.width / 2.0 * scale, y * scale],
         size: [shape.width * scale, shape.height * scale],
         radius: shape.corner() * scale,
         scale,
         sigma: BLUR * scale * (1.0 + BLUR_OPEN * shape.openness()),
-        opacity,
+        opacity: body.opacity,
         ..Default::default()
     }
+}
+
+/// Alcance da ponte com a bolinha a `gap` da borda (negativo, já dentro dela):
+/// maior com as duas encostadas. Acaba com ela no lugar e, para a pílula não
+/// inchar em volta, com ela toda dentro.
+fn fuse(gap: f32, side: f32) -> f32 {
+    let reach = if gap > 0.0 { BUBBLE_GAP } else { side };
+    FUSE * (1.0 - gap.abs() / reach).max(0.0)
 }
 
 /// O fundo que o vidro usa: ele e uma folga, sem sair da janela.
@@ -180,8 +221,10 @@ fn area(look: &Look, size: (usize, usize)) -> Area {
         cut(cx - w / 2.0 - margin, size.0),
         cut(cy - h / 2.0 - margin, size.1),
     );
-    let right = cut(cx + w / 2.0 + margin, size.0);
-    let bottom = cut(cy + h / 2.0 + margin, size.1);
+    let end = (cx + w / 2.0).max(look.bubble[0] + look.bubble_radius);
+    let right = cut(end + margin, size.0);
+    let end = (cy + h / 2.0).max(look.bubble[1] + look.bubble_radius);
+    let bottom = cut(end + margin, size.1);
     (x, y, right - x, bottom - y)
 }
 
@@ -295,19 +338,47 @@ impl Glass {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_captured_area_stays_inside_the_window() {
-        let size = (720, 374);
-        for (width, height) in [(72.0, 10.0), (288.0, 32.0), (672.0, 330.0), (700.0, 374.0)] {
-            let shape = IslandShape {
+    fn body(width: f32, height: f32, bubble: Option<(f32, f32)>) -> Body {
+        Body {
+            shape: IslandShape {
                 width,
                 height,
                 floating: true,
                 lift: 0.0,
-            };
-            let (x, y, w, h) = area(&look(shape, 6.0, 720.0, 1.0, 1.0), size);
+            },
+            bubble,
+            joining: true,
+            top: 6.0,
+            border: false,
+            opacity: 1.0,
+        }
+    }
+
+    #[test]
+    fn the_captured_area_covers_the_glass_and_stays_inside_the_window() {
+        let size = (SURFACE.width as usize, SURFACE.height as usize);
+        for (width, height) in [(72.0, 10.0), (288.0, 32.0), (672.0, 330.0), (700.0, 374.0)] {
+            let (x, y, w, h) = area(&look(&body(width, height, None), 1.0), size);
             assert!(x + w <= size.0 && y + h <= size.1);
             assert!(w as f32 >= width && h as f32 >= height.min(368.0));
         }
+        let (x, _, w, _) = area(&look(&body(288.0, 32.0, Some((512.0, 32.0))), 1.0), size);
+        assert!(x + w >= 544, "a bolinha fica dentro do fundo capturado");
+    }
+
+    #[test]
+    fn the_bubble_joins_only_on_its_way() {
+        // A borda da pílula de 288 fica em 504.
+        let fuse = |x0| look(&body(288.0, 32.0, Some((x0, 32.0))), 1.0).fuse;
+        assert_eq!(fuse(504.0), FUSE);
+        assert_eq!(fuse(504.0 + BUBBLE_GAP), 0.0, "no lugar, solta");
+        assert!(fuse(500.0) < FUSE && fuse(500.0) > 0.0);
+        let inside = look(&body(288.0, 32.0, Some((400.0, 32.0))), 1.0);
+        assert_eq!((inside.fuse, inside.bubble_radius), (0.0, 0.0));
+        let still = Body {
+            joining: false,
+            ..body(288.0, 32.0, Some((508.0, 32.0)))
+        };
+        assert_eq!(look(&still, 1.0).fuse, 0.0);
     }
 }

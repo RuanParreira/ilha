@@ -4,7 +4,8 @@ cbuffer Look : register(b0) {
     float2 center; float2 size;
     float radius; float s; float sigma; float opacity;
     float2 back_at; float2 back_size;
-    float2 texture_size; float2 unused;
+    float2 texture_size; float2 bubble;
+    float bubble_radius; float fuse; float border; float unused;
 };
 Texture2D back : register(t0);
 SamplerState smooth : register(s0);
@@ -53,6 +54,30 @@ float3 edge(float2 at) {
     return q.x > q.y ? float3(q.x - radius, side.x, 0) : float3(q.y - radius, 0, side.y);
 }
 
+struct Edge {
+    float d;
+    float2 n;
+    float radius;
+};
+
+// Pílula e bolinha num vidro só: a até `fuse` uma da outra, a borda das duas se
+// junta numa ponte, como gotas.
+Edge body(float2 at) {
+    float3 pill = edge(at);
+    Edge e = { pill.x, pill.yz, radius };
+    if (bubble_radius <= 0) return e;
+    float2 from = at - bubble;
+    float away = max(length(from), 1e-3), round = away - bubble_radius;
+    float near = fuse > 0 ? max(fuse - abs(pill.x - round), 0) / fuse : 0;
+    // Quanto do ponto é da bolinha: metade onde as duas estão à mesma distância.
+    float part = round < pill.x ? 1 - near / 2 : near / 2;
+    float2 n = lerp(pill.yz, from / away, part);
+    e.d = min(pill.x, round) - near * near * fuse / 4;
+    e.n = n / max(length(n), 1e-3);
+    e.radius = lerp(radius, bubble_radius, part);
+    return e;
+}
+
 // Desvio da luz a `t` (0 na borda, 1 onde o vidro fica plano), num perfil
 // "squircle" convexo.
 float bend(float t) {
@@ -70,19 +95,19 @@ float3 behind(float2 at) {
 
 float4 glass(float4 pos : SV_Position) : SV_Target {
     float2 at = pos.xy;
-    float3 e = edge(at);
-    float d = e.x;
-    float2 n = e.yz;
+    Edge e = body(at);
+    float d = e.d;
+    float2 n = e.n;
 
     // Sombra larga e fraca.
-    float far = saturate(1 - max(edge(at - float2(0, 4 * s)).x, 0) / (18 * s));
+    float far = saturate(1 - max(body(at - float2(0, 4 * s)).d, 0) / (18 * s));
     float shadow = 0.20 * far * far * far;
     // Pontilhado: sem ele os degradês suaves formam faixas em 8 bits.
     float grain = (frac(52.9829189 * frac(dot(at, float2(0.06711056, 0.00583715)))) - 0.5) / 255;
     if (d >= 0.5) return float4(0, 0, 0, max(shadow + grain * (shadow > 0.004), 0) * opacity);
 
     float inside = saturate(0.5 - d), depth = max(-d, 0);
-    float bezel = min(radius * 0.95, 36 * s), t = depth / bezel;
+    float bezel = min(e.radius * 0.95, 36 * s), t = depth / bezel;
     // A luz quebra para dentro: na beira aparece, comprimido, o que está mais ao
     // centro. Cada cor quebra um pouco diferente; várias amostras entre elas dão
     // um arco-íris contínuo e alisam o que foi comprimido.
@@ -109,6 +134,8 @@ float4 glass(float4 pos : SV_Position) : SV_Target {
     float curve = saturate(1 - t);
     float inner = curve * curve * curve * (0.05 + 0.14 * face * face);
     float rim = saturate(1 - depth / (1.9 * s)) * (0.16 + 0.70 * face * face * face);
+    // Com a borda ligada, o fio de luz dá a volta toda.
+    rim = max(rim, border * saturate(1 - depth / (1.9 * s)));
     float under = saturate(1 - t * 1.6);
     c *= 1 - under * under * max(n.y, 0) * 0.12;
     c = lerp(c, 1, saturate(inner + rim));

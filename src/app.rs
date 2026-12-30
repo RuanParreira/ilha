@@ -84,7 +84,7 @@ struct Island {
     /// A mesma ponte sem a borda (só com ela ligada).
     neck_inner: Option<iced::widget::canvas::Path>,
     border: bool,
-    /// O corpo da ilha é o vidro da janela de trás.
+    /// O corpo da ilha, com a bolinha, é o vidro da janela de trás.
     glass: bool,
     /// Quanto o desenho fica abaixo do alto da janela.
     top: f32,
@@ -172,7 +172,7 @@ const BUBBLE_MOTION: Motion = Motion {
     damping: 14.5,
 };
 const BUBBLE_SPAN: f32 = 100.0;
-const BUBBLE_GAP: f32 = 8.0;
+pub(crate) const BUBBLE_GAP: f32 = 8.0;
 /// Folga da região clicável da bolinha, para o antialias da borda.
 pub(crate) const BUBBLE_MARGIN: f32 = 2.0;
 /// Com o cursor em cima, a bolinha cresce como a ilha no hover.
@@ -218,9 +218,7 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
         frame.fill(&self.repaint(bounds.width), Color::TRANSPARENT);
         let color = Color::from_rgba(0.0, 0.0, 0.0, self.alpha);
         let mut fill = |inset: f32, neck: &Option<iced::widget::canvas::Path>, color: Color| {
-            if !self.glass {
-                frame.fill(&self.shape.inset_path(bounds.width, inset), color);
-            }
+            frame.fill(&self.shape.inset_path(bounds.width, inset), color);
             if let Some((x0, side)) = self.bubble {
                 let y = crate::native::bubble_center(side, self.shape.floating);
                 frame.fill(&crate::native::bubble_path(x0, side, y, -inset), color);
@@ -229,7 +227,9 @@ impl<Message> iced::widget::canvas::Program<Message, cosmic::Theme, cosmic::Rend
                 frame.fill(neck, color);
             }
         };
-        if self.border {
+        if self.glass {
+            // A janela de trás desenha tudo, com a borda.
+        } else if self.border {
             // Tudo na cor da borda e, por cima, tudo em preto para dentro dela:
             // sobra só o contorno do conjunto, sem linha onde as peças se
             // juntam. Sem `stroke`: o renderer não conta a espessura dele na
@@ -2497,7 +2497,12 @@ impl Ilha {
                 crate::ds::set_accent(accent);
                 self.settings.config.accent = accent;
             }
-            Action::Border(on) => self.settings.config.border = on,
+            Action::Border(on) => {
+                self.settings.config.border = on;
+                self.settings.save();
+                // No vidro, quem desenha a borda é a janela de trás.
+                return self.reposition();
+            }
             Action::Floating(on) => {
                 self.settings.config.floating = on;
                 crate::native::set_floating(on);
@@ -3386,7 +3391,15 @@ impl Ilha {
         let top = self.top();
         if let Some(native) = &mut self.native {
             let scale = crate::native::scale();
-            crate::glass::layout(shape, top, SURFACE.width, scale, opacity);
+            let body = crate::glass::Body {
+                shape,
+                bubble,
+                joining: self.bubble_travel,
+                top,
+                border: self.settings.config.border,
+                opacity,
+            };
+            crate::glass::layout(&body, scale);
             native.layout(shape, bubble, neck, hide)?;
         }
         Ok(())
