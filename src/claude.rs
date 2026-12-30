@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -23,6 +23,8 @@ use serde::Deserialize;
 
 /// Arquivos sem escrita há mais que isso não entram na leitura inicial.
 const HISTORY: Duration = Duration::from_secs(8 * 24 * 3600);
+/// Quanto do log é lido do disco por vez.
+pub(crate) const LOG_BUFFER: usize = 256 * 1024;
 /// Por quantos dias guardamos os totais diários.
 const HISTORY_DAYS: u64 = 8;
 /// Subagentes não fecham turno: sem escrita deles por este tempo = parados.
@@ -235,7 +237,7 @@ struct FileState {
     /// Bytes já lidos.
     offset: u64,
     /// Linha incompleta no fim da última leitura.
-    partial: String,
+    partial: Vec<u8>,
     project: Option<String>,
     desktop: bool,
     /// Título da sessão (linha `ai-title` ou `custom-title`).
@@ -386,32 +388,19 @@ impl Tracker {
         if len == state.offset {
             return;
         }
-        let mut buf = String::new();
-        if file.seek(SeekFrom::Start(state.offset)).is_err()
-            || file.read_to_string(&mut buf).is_err()
-        {
+        if file.seek(SeekFrom::Start(state.offset)).is_err() {
             return;
         }
-        // O que foi lido de fato: o arquivo pode ter crescido depois do `len`.
-        state.offset += buf.len() as u64;
-
-        // Sem resto anterior (o caso comum), usa a leitura sem copiar: a
-        // concatenação duplicava na memória um log inteiro na partida.
-        let text = if state.partial.is_empty() {
-            buf
-        } else {
-            std::mem::take(&mut state.partial) + &buf
-        };
-        let (complete, rest) = match text.rfind('\n') {
-            Some(i) => text.split_at(i + 1),
-            None => ("", text.as_str()),
-        };
-        state.partial = rest.to_owned();
+        let mut log = BufReader::with_capacity(LOG_BUFFER, file);
+        let mut bytes = std::mem::take(&mut state.partial);
 
         let oldest = Local::now().date_naive() - chrono::Days::new(HISTORY_DAYS);
         let pulse = self.pulses.entry(session_id(path)).or_default();
         let mut interrupted_at: Option<SystemTime> = None;
-        for line in complete.lines() {
+        while next_line(&mut log, &mut bytes, &mut state.offset) {
+            let Ok(line) = std::str::from_utf8(&bytes) else {
+                continue;
+            };
             // Cópias do pedido à API repetem a conversa inteira (inclusive
             // interrupções antigas): nada a aprender delas.
             if line.contains("\"type\":\"api-request") {
@@ -538,6 +527,8 @@ impl Tracker {
                 },
             );
         }
+        bytes.shrink_to_fit();
+        state.partial = bytes;
         if let (Some(at), Some(dir)) = (interrupted_at, &self.waiting_dir) {
             clear_waiting(dir, &session_id(path), at);
         }
@@ -909,6 +900,20 @@ impl Tracker {
             leaving: leaving.into_values().max(),
         }
     }
+}
+
+/// Lê a próxima linha inteira do log para `line`, uma por vez: há sessões de
+/// centenas de MB. `false` no fim (ou num erro), com a linha incompleta, se
+/// houver, em `line`: passada de volta depois, ela continua de onde parou.
+pub(crate) fn next_line(log: &mut impl BufRead, line: &mut Vec<u8>, offset: &mut u64) -> bool {
+    if line.ends_with(b"\n") {
+        line.clear();
+    }
+    let had = line.len();
+    // Num erro, o que já veio está em `line` e conta no `offset`.
+    let _ = log.read_until(b'\n', line);
+    *offset += (line.len() - had) as u64;
+    line.ends_with(b"\n")
 }
 
 fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
@@ -1418,6 +1423,22 @@ mod tests {
         let empty = std::env::temp_dir().join("ilha-path-test-vazia");
         assert_eq!(find_claude([empty, dir.clone()].into_iter()), Some(cmd));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_line_cut_anywhere_continues_in_the_next_read() {
+        let log = "ação\n{}\n".as_bytes();
+        for cut in 0..=log.len() {
+            let (mut line, mut offset, mut lines) = (Vec::new(), 0, Vec::new());
+            for mut part in [&log[..cut], &log[cut..]] {
+                while next_line(&mut part, &mut line, &mut offset) {
+                    lines.push(line.clone());
+                }
+            }
+            assert_eq!(lines.concat(), log, "corte em {cut}");
+            assert_eq!((lines.len(), offset), (2, log.len() as u64));
+            assert!(line.is_empty());
+        }
     }
 
     #[test]

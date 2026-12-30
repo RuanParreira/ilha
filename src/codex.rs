@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -13,7 +13,7 @@ use notify::{RecursiveMode, Watcher};
 use serde_json::Value;
 
 use crate::agents::{AgentStats, Doing, LiveSession, Provider, Session, Tool, Usage};
-use crate::claude::{Limits, Window};
+use crate::claude::{LOG_BUFFER, Limits, Window, next_line};
 
 const HISTORY: Duration = Duration::from_secs(8 * 86400);
 const TURN_CAP: Duration = Duration::from_secs(30 * 60);
@@ -296,42 +296,24 @@ impl Tracker {
             self.files.insert(path.to_owned(), state);
             return;
         }
-        let mut bytes = Vec::new();
-        if file.read_to_end(&mut bytes).is_err() {
-            self.files.insert(path.to_owned(), state);
-            return;
-        }
-        state.offset += bytes.len() as u64;
-        // Sem resto anterior (o caso comum), usa a leitura sem copiar.
-        if state.partial.is_empty() {
-            state.partial = bytes;
-        } else {
-            state.partial.extend(bytes);
-        }
-        if let Some(end) = state.partial.iter().rposition(|b| *b == b'\n') {
-            // O resto fica num buffer novo e pequeno: com `drain`, o `partial`
-            // guardava para sempre a capacidade do log inteiro (dezenas de MB).
-            let rest = state.partial.split_off(end + 1);
-            let complete = std::mem::replace(&mut state.partial, rest);
-            state.modern_usage |= complete
-                .windows(b"\"token_usage_record\"".len())
-                .any(|w| w == b"\"token_usage_record\"");
-            for line in complete
-                .split(|b| *b == b'\n')
-                .filter(|line| !line.is_empty())
-            {
-                // Descarta mensagens e saídas antes do JSON: só metadados interessam.
-                let Ok(text) = std::str::from_utf8(line) else {
-                    continue;
-                };
-                if !KINDS.iter().any(|kind| text.contains(kind)) {
-                    continue;
-                }
-                if let Ok(value) = serde_json::from_slice::<Value>(line) {
-                    self.consume(value, &mut state);
-                }
+        let mut log = BufReader::with_capacity(LOG_BUFFER, file);
+        let mut line = std::mem::take(&mut state.partial);
+        while next_line(&mut log, &mut line, &mut state.offset) {
+            // Descarta mensagens e saídas antes do JSON: só metadados interessam.
+            let Ok(text) = std::str::from_utf8(&line) else {
+                continue;
+            };
+            if !KINDS.iter().any(|kind| text.contains(kind)) {
+                continue;
+            }
+            // Os totais antigos lidos antes deste saem em `consume`.
+            state.modern_usage |= text.contains("\"token_usage_record\"");
+            if let Ok(value) = serde_json::from_str::<Value>(text) {
+                self.consume(value, &mut state);
             }
         }
+        line.shrink_to_fit();
+        state.partial = line;
         self.files.insert(path.to_owned(), state);
         let oldest = Local::now().date_naive() - chrono::Days::new(8);
         self.records
