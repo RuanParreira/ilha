@@ -1733,6 +1733,7 @@ impl Ilha {
                 if self.settings.window.is_some() {
                     self.settings.refresh();
                 }
+                self.apply_glass();
                 return self.reposition();
             }
             Message::Ready(Ok(native)) => {
@@ -1749,6 +1750,7 @@ impl Ilha {
                 crate::native::refresh_cover();
                 self.native = Some(native);
                 self.apply_hide();
+                self.apply_glass();
                 self.calendar.load();
                 self.tray.load();
                 self.todo.load();
@@ -2479,6 +2481,11 @@ impl Ilha {
         task
     }
 
+    fn apply_glass(&self) {
+        let config = &self.settings.config;
+        crate::glass::set(config.floating && config.glass && crate::native::transparency());
+    }
+
     fn settings_action(&mut self, action: crate::settings::Action) -> Task<Message> {
         use crate::settings::Action;
         match action {
@@ -2506,6 +2513,7 @@ impl Ilha {
             Action::Floating(on) => {
                 self.settings.config.floating = on;
                 crate::native::set_floating(on);
+                self.apply_glass();
                 if !self.open {
                     self.anim.set_target(self.target_size(), TUCK_MOTION);
                 }
@@ -2513,6 +2521,10 @@ impl Ilha {
                 // Do mesmo tamanho nos dois estilos, a ilha não anima: a região
                 // da janela precisa descer (ou subir) com ela agora.
                 return self.reposition();
+            }
+            Action::Glass(on) => {
+                self.settings.config.glass = on;
+                self.apply_glass();
             }
             Action::Agents(on) => {
                 self.settings.config.agents = on;

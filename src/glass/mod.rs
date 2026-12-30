@@ -1,7 +1,8 @@
 //! Vidro atrás da ilha flutuante: outra janela, logo abaixo da dela, desenhada
 //! pela placa de vídeo. A ilha só deixa de pintar o fundo.
 //!
-//! Em prova: ligado só com a variável de ambiente `ILHA_VIDRO=1`.
+//! A janela existe sempre, vazia; a placa e a captura, só com o vidro ligado. Se
+//! uma das duas falhar, a ilha volta a pintar o próprio fundo.
 mod capture;
 mod gpu;
 
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GWLP_HINSTANCE, GetWindowLongPtrW, LWA_ALPHA, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindowAsync, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SWP_NOACTIVATE, SWP_NOZORDER, SetLayeredWindowAttributes, SetWindowPos, ShowWindowAsync,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_sys::core::w;
 
@@ -42,11 +43,28 @@ const PACE_STILL: Duration = Duration::from_millis(30);
 const STILL: u32 = 20;
 /// Até quando, depois do último movimento, a ilha conta como animando.
 const MOVING: Duration = Duration::from_millis(60);
-/// Capturas falhas seguidas até desistir do vidro.
+/// Capturas falhas seguidas até a ilha voltar ao preto; daí em diante, uma
+/// tentativa a cada `RETRY`.
 const MISSES: u32 = 60;
+/// Vezes que a placa é refeita depois de falhar (driver atualizado, computador
+/// voltando da suspensão) antes de desistir.
+const TRIES: u32 = 5;
+const RETRY: Duration = Duration::from_secs(1);
+/// Desenhando por este tempo, uma falha nova volta a ter todas as tentativas.
+const STEADY: Duration = Duration::from_secs(60);
+/// Tempo para a ilha pintar o próprio fundo antes de o vidro sumir.
+const SWAP: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct State {
+    on: bool,
+    /// Muda ao ligar, desligar ou trocar de tamanho: as threads da vez anterior
+    /// terminam.
+    run: u32,
+    /// Tamanho da janela, em pixels.
+    size: (i32, i32),
+    /// A placa ou a captura não funcionou.
+    failed: bool,
     /// Canto da janela na tela, em pixels.
     at: (i32, i32),
     /// `None` com a ilha escondida ou presa ao topo.
@@ -57,6 +75,7 @@ struct State {
 
 struct Glass {
     window: isize,
+    island: isize,
     state: Mutex<State>,
     changed: Condvar,
     /// Já há vidro na tela.
@@ -64,19 +83,34 @@ struct Glass {
 }
 
 static GLASS: OnceLock<Glass> = OnceLock::new();
+/// Uma captura e uma placa por vez: as novas esperam as antigas terminarem.
+static CAPTURING: Mutex<()> = Mutex::new(());
+static DRAWING: Mutex<()> = Mutex::new(());
 
 /// O vidro está na tela, e a ilha não deve pintar o próprio fundo.
 pub fn active() -> bool {
     GLASS.get().is_some_and(|glass| glass.ready.load(Relaxed))
 }
 
+/// Ligado, mas sem funcionar.
+pub fn failed() -> bool {
+    GLASS.get().is_some_and(|glass| glass.lock().failed)
+}
+
+/// Liga ou desliga; ligar de novo tenta outra vez depois de uma falha.
+pub fn set(on: bool) {
+    let Some(glass) = GLASS.get() else { return };
+    let mut state = glass.lock();
+    if state.on != on {
+        state.on = on;
+        glass.restart(&mut state);
+    }
+}
+
 /// Cria a janela do vidro, na thread da ilha: em outra, o Windows juntaria as
 /// filas de mensagens das duas. Quem a possui é `owner`, e ela possui a ilha: é o
 /// que a mantém sempre logo abaixo.
 pub fn start(owner: HWND, island: HWND, size: (i32, i32)) -> Option<HWND> {
-    if std::env::var_os("ILHA_VIDRO").is_none_or(|on| on != "1") {
-        return None;
-    }
     // SAFETY: classe do sistema; a janela vive o programa todo.
     let window = unsafe {
         let window = CreateWindowExW(
@@ -108,44 +142,41 @@ pub fn start(owner: HWND, island: HWND, size: (i32, i32)) -> Option<HWND> {
     };
     let glass = Glass {
         window: window as isize,
-        state: Mutex::default(),
+        island: island as isize,
+        state: Mutex::new(State {
+            size,
+            ..Default::default()
+        }),
         changed: Condvar::new(),
         ready: AtomicBool::new(false),
     };
     GLASS.set(glass).ok()?;
-    let (island, size) = (island as isize, (size.0 as usize, size.1 as usize));
-    std::thread::spawn(move || {
-        let glass = GLASS.get().expect("criado acima");
-        glass.capture(island, size);
-        glass.fail("a captura parou");
-    });
-    std::thread::spawn(move || {
-        let glass = GLASS.get().expect("criado acima");
-        if let Err(err) = glass.draw((size.0 as u32, size.1 as u32)) {
-            glass.fail(&err.to_string());
-        }
-    });
     Some(window)
 }
 
 /// Acompanha a janela da ilha.
-// shortcut: placa e captura ficam no tamanho em que nasceram; refazer as duas
-// quando a escala da tela mudar, antes de o vidro virar opção.
-pub fn position(left: i32, top: i32) {
+pub fn position(at: (i32, i32), size: (i32, i32)) {
     let Some(glass) = GLASS.get() else { return };
     // SAFETY: janela viva, desta thread.
     unsafe {
         SetWindowPos(
             glass.window as HWND,
             std::ptr::null_mut(),
-            left,
-            top,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+            at.0,
+            at.1,
+            size.0,
+            size.1,
+            SWP_NOACTIVATE | SWP_NOZORDER,
         );
     }
-    glass.lock().at = (left, top);
+    let mut state = glass.lock();
+    state.at = at;
+    // Outra escala: placa e captura nascem do tamanho da janela.
+    if state.size != size {
+        state.size = size;
+        glass.restart(&mut state);
+    }
+    drop(state);
     glass.changed.notify_all();
 }
 
@@ -233,10 +264,32 @@ impl Glass {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Sem vidro, a ilha volta a pintar o próprio fundo.
-    fn fail(&self, why: &str) {
-        tracing::error!(why, "vidro desligado");
-        self.ready.store(false, Relaxed);
+    /// Encerra as threads atuais e, ligado, começa outras.
+    fn restart(&'static self, state: &mut State) {
+        state.run += 1;
+        state.back = None;
+        state.failed = false;
+        self.changed.notify_all();
+        if state.on {
+            let (run, size) = (state.run, state.size);
+            std::thread::spawn(move || self.capture(run, (size.0 as usize, size.1 as usize)));
+            std::thread::spawn(move || self.draw(run, (size.0 as u32, size.1 as u32)));
+        }
+    }
+
+    /// Avisa a ilha: ela passa a pintar o próprio fundo, ou deixa de pintar.
+    fn set_ready(&self, on: bool) {
+        if self.ready.swap(on, Relaxed) != on {
+            crate::native::displays_changed();
+        }
+    }
+
+    /// Tira o vidro da tela, com a ilha visível só depois de ela se pintar.
+    fn retire(&self) {
+        self.set_ready(false);
+        if self.lock().look.is_some() {
+            std::thread::sleep(SWAP);
+        }
         self.show(false);
     }
 
@@ -251,15 +304,25 @@ impl Glass {
     }
 
     /// Em thread própria: cada captura espera a tela, e a animação não pode
-    /// esperar junto. Volta se a captura falhar.
-    fn capture(&self, island: isize, size: (usize, usize)) {
-        let Some(mut capture) = Capture::new([self.window as HWND, island as HWND], size) else {
+    /// esperar junto.
+    fn capture(&self, run: u32, size: (usize, usize)) {
+        let _turn = CAPTURING.lock();
+        if self.lock().run != run {
+            return;
+        }
+        let Some(mut capture) = Capture::new([self.window as HWND, self.island as HWND], size)
+        else {
+            tracing::error!("vidro sem captura");
+            self.give_up(run);
             return;
         };
         let (mut still, mut misses) = (0, 0);
-        while misses < MISSES {
+        loop {
             let begin = Instant::now();
             let state = self.lock();
+            if state.run != run {
+                return;
+            }
             let moving = state.moved.is_some_and(|at| at.elapsed() < MOVING);
             let Some(look) = state.look else {
                 // Escondida: nada a capturar, mas a Lupa ainda recebe mensagens.
@@ -274,22 +337,34 @@ impl Glass {
             } else {
                 area(&look, size)
             };
-            match capture.grab(at, part) {
+            let image = capture.grab(at, part);
+            let mut state = self.lock();
+            if state.run != run {
+                return;
+            }
+            match image {
                 Some(image) => {
                     misses = 0;
-                    let mut state = self.lock();
+                    state.failed = false;
                     if state.back.as_deref() == Some(&image) {
                         still += 1;
                     } else {
                         still = 0;
                         state.back = Some(Arc::new(image));
-                        drop(state);
                         self.changed.notify_all();
                     }
                 }
                 None => misses += 1,
             }
+            if misses == MISSES {
+                tracing::warn!("a captura do vidro parou");
+                state.failed = true;
+                state.back = None;
+                self.changed.notify_all();
+            }
+            drop(state);
             let pace = match () {
+                () if misses >= MISSES => RETRY,
                 () if moving && still <= STILL => Duration::ZERO,
                 () if moving || still <= STILL => PACE,
                 () => PACE_STILL,
@@ -299,14 +374,49 @@ impl Glass {
         }
     }
 
-    fn draw(&self, size: (u32, u32)) -> windows::core::Result<()> {
-        let mut gpu = Gpu::new(
-            windows::Win32::Foundation::HWND(self.window as *mut _),
-            size,
-        )?;
+    fn draw(&self, run: u32, size: (u32, u32)) {
+        let _turn = DRAWING.lock();
+        let window = windows::Win32::Foundation::HWND(self.window as *mut _);
+        let mut tries = 0;
+        while self.lock().run == run {
+            let begin = Instant::now();
+            let result = Gpu::new(window, size).and_then(|mut gpu| {
+                let result = self.render(&mut gpu, run);
+                // Antes de a placa ir embora, e a imagem com ela.
+                self.retire();
+                result
+            });
+            let Err(err) = result else { return };
+            tracing::error!(%err, "vidro sem placa de vídeo");
+            tries = if begin.elapsed() > STEADY {
+                1
+            } else {
+                tries + 1
+            };
+            if tries == TRIES {
+                return self.give_up(run);
+            }
+            std::thread::sleep(RETRY);
+        }
+    }
+
+    /// As duas threads param; ligar de novo recomeça.
+    fn give_up(&self, run: u32) {
+        let mut state = self.lock();
+        if state.run == run {
+            state.run += 1;
+            state.failed = true;
+            drop(state);
+            self.changed.notify_all();
+            crate::native::displays_changed();
+        }
+    }
+
+    /// Volta sem erro quando a vez acaba.
+    fn render(&self, gpu: &mut Gpu, run: u32) -> windows::core::Result<()> {
         let mut seen: Option<(Look, Arc<Image>)> = None;
         let mut state = self.lock();
-        loop {
+        while state.run == run {
             if let (Some(look), Some(back)) = (state.look, state.back.clone()) {
                 let same = seen.as_ref().is_some_and(|(_, b)| Arc::ptr_eq(b, &back));
                 if !same || seen.as_ref().is_some_and(|(l, _)| *l != look) {
@@ -317,20 +427,23 @@ impl Glass {
                     gpu.draw(&look)?;
                     if seen.is_none() {
                         self.show(true);
-                        self.ready.store(true, Relaxed);
+                        self.set_ready(true);
                     }
                     seen = Some((look, back));
                     state = self.lock();
                     continue;
                 }
             } else if seen.take().is_some() {
-                self.show(false);
-                self.ready.store(false, Relaxed);
                 // Ao voltar, o fundo é outro.
                 state.back = None;
+                drop(state);
+                self.retire();
+                state = self.lock();
+                continue;
             }
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        Ok(())
     }
 }
 

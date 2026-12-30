@@ -42,6 +42,8 @@ pub struct Config {
     pub border: bool,
     /// Solta do topo da tela, em vez de presa a ele.
     pub floating: bool,
+    /// Fundo de vidro em vez de preto; só na flutuante.
+    pub glass: bool,
 }
 
 impl Default for Config {
@@ -53,6 +55,7 @@ impl Default for Config {
             accent: Accent::default(),
             border: false,
             floating: false,
+            glass: false,
         }
     }
 }
@@ -77,6 +80,7 @@ mod tests {
             accent: Accent::Pink,
             border: true,
             floating: true,
+            glass: true,
         };
         let text = serde_json::to_string(&all).unwrap();
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), all);

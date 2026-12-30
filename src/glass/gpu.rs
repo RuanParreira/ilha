@@ -2,13 +2,12 @@
 //! tela pelo DirectComposition, com transparência por pixel.
 use super::capture::Image;
 use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::core::{Interface, PCSTR, Result, s};
+use windows::core::{Error, Interface, Result};
 
 /// Igual ao `Look` do shader; tudo em pixels da janela.
 #[repr(C)]
@@ -62,34 +61,11 @@ pub struct Gpu {
     blurred: Option<f32>,
 }
 
-fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
-    let source = include_str!("glass.hlsl");
-    let (mut code, mut errors) = (None, None);
-    // SAFETY: ponteiros válidos durante a chamada; o blob é copiado.
-    unsafe {
-        let done = D3DCompile(
-            source.as_ptr().cast(),
-            source.len(),
-            s!("glass.hlsl"),
-            None,
-            None,
-            entry,
-            target,
-            D3DCOMPILE_OPTIMIZATION_LEVEL3,
-            0,
-            &mut code,
-            Some(&mut errors),
-        );
-        let bytes = |b: &ID3DBlob| {
-            std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize())
-                .to_vec()
-        };
-        if let (Err(_), Some(e)) = (&done, &errors) {
-            tracing::error!("{}", String::from_utf8_lossy(&bytes(e)));
-        }
-        done?;
-        Ok(bytes(&code.expect("código do shader")))
-    }
+/// Compilado pelo `build.rs`.
+macro_rules! shader {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))
+    };
 }
 
 fn describe(w: u32, h: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> D3D11_TEXTURE2D_DESC {
@@ -142,6 +118,11 @@ impl Gpu {
             };
 
             let dxgi: IDXGIDevice1 = device.cast()?;
+            // Sem driver, o Windows desenha pelo processador: pesado demais.
+            let adapter: IDXGIAdapter1 = dxgi.GetAdapter()?.cast()?;
+            if adapter.GetDesc1()?.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                return Err(Error::new(DXGI_ERROR_UNSUPPORTED, "sem placa de vídeo"));
+            }
             // Um quadro na fila só: menos atraso atrás do mouse.
             dxgi.SetMaximumFrameLatency(1)?;
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
@@ -169,12 +150,8 @@ impl Gpu {
             let out: ID3D11Texture2D = chain.GetBuffer(0)?;
             let out_view = target(&out)?;
 
-            let pixel = |entry| -> Result<ID3D11PixelShader> {
-                let code = compile(entry, s!("ps_5_0"))?;
-                made(|o| device.CreatePixelShader(&code, None, Some(o)))
-            };
-            let code = compile(s!("whole"), s!("vs_5_0"))?;
-            let vertex = made(|o| device.CreateVertexShader(&code, None, Some(o)))?;
+            let pixel = |code: &[u8]| made(|o| device.CreatePixelShader(code, None, Some(o)));
+            let vertex = made(|o| device.CreateVertexShader(shader!("whole"), None, Some(o)))?;
             let desc = D3D11_BUFFER_DESC {
                 ByteWidth: size_of::<Look>() as u32,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
@@ -212,8 +189,8 @@ impl Gpu {
                 Ok((t, view))
             };
             Ok(Self {
-                blur: [pixel(s!("blur_x"))?, pixel(s!("blur_y"))?],
-                glass: pixel(s!("glass"))?,
+                blur: [pixel(shader!("blur_x"))?, pixel(shader!("blur_y"))?],
+                glass: pixel(shader!("glass"))?,
                 soft: [soft()?, soft()?],
                 ctx,
                 out_view,

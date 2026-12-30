@@ -13,7 +13,7 @@ use crate::ds::{self, Accent, white};
 use crate::native::Monitor;
 use crate::startup::Startup;
 
-const SIZE: Size = Size::new(460.0, 625.0);
+const SIZE: Size = Size::new(460.0, 680.0);
 /// Fundo da janela; a barra de título usa o mesmo (`native::dress_settings`).
 pub const BACKGROUND: u8 = 0x12;
 
@@ -28,6 +28,7 @@ pub enum Action {
     Accent(Accent),
     Border(bool),
     Floating(bool),
+    Glass(bool),
 }
 
 pub struct State {
@@ -35,6 +36,8 @@ pub struct State {
     pub window: Option<window::Id>,
     pub monitors: Vec<Monitor>,
     pub startup: Startup,
+    /// Efeitos de transparência do Windows ligados.
+    pub transparency: bool,
     pub error: Option<String>,
     /// `None` até `load`: nos testes nada é gravado.
     path: Option<PathBuf>,
@@ -47,6 +50,7 @@ impl Default for State {
             window: None,
             monitors: Vec::new(),
             startup: Startup::Off,
+            transparency: true,
             error: None,
             path: None,
         }
@@ -77,10 +81,12 @@ impl State {
             .map(|err| format!("Não foi possível gravar as preferências: {err}"));
     }
 
-    /// O que muda por fora da ilha: monitores ligados e o atalho de início.
+    /// O que muda por fora da ilha: monitores ligados, o atalho de início e os
+    /// efeitos de transparência.
     pub fn refresh(&mut self) {
         self.monitors = crate::native::monitors();
         self.startup = crate::startup::read();
+        self.transparency = crate::native::transparency();
     }
 }
 
@@ -169,6 +175,18 @@ pub fn view(state: &State) -> Element<'_, Message> {
         config.floating,
         Some(Action::Floating(!config.floating)),
     );
+    let glass = toggle(
+        "Vidro",
+        if !state.transparency {
+            "Precisa dos efeitos de transparência, nas configurações de cores do Windows."
+        } else if config.glass && crate::glass::failed() {
+            "Não funcionou agora; a ilha segue preta. Desligue e ligue para tentar de novo."
+        } else {
+            "Mostra o que está atrás da ilha; usa a placa de vídeo."
+        },
+        config.glass && state.transparency,
+        state.transparency.then_some(Action::Glass(!config.glass)),
+    );
     let disabled = state.startup == Startup::Disabled;
     let startup = toggle(
         "Iniciar com o Windows",
@@ -186,9 +204,13 @@ pub fn view(state: &State) -> Element<'_, Message> {
         config.agents,
         Some(Action::Agents(!config.agents)),
     );
+    let mut look = vec![floating, accent, border];
+    if config.floating {
+        look.insert(1, glass);
+    }
     let mut parts = vec![
         group(vec![hiding, monitor]),
-        group(vec![floating, accent, border]),
+        group(look),
         group(vec![startup, agents]),
         widget::Space::new().height(Length::Fill).into(),
     ];

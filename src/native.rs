@@ -424,7 +424,7 @@ impl NativeWindow {
             {
                 return Err(error("SetWindowPos"));
             }
-            crate::glass::position(left, top);
+            crate::glass::position((left, top), (width, height));
         }
         Ok(())
     }
@@ -676,6 +676,27 @@ fn rest_for(spot: Spot, floating: bool) -> Rest {
     }
 }
 
+/// "Efeitos de transparência" do Windows; ligados se ele não diz nada.
+pub fn transparency() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::core::w;
+    let mut on = 1u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: textos estáticos terminados em zero; variáveis locais com o tamanho.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("EnableTransparency"),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut on as *mut u32).cast(),
+            &mut size,
+        )
+    };
+    read != 0 || on != 0
+}
+
 /// Os ícones da barra de tarefas ficam no centro: o padrão do Windows 11, que
 /// só grava a escolha quando ela muda.
 fn icons_centered() -> bool {
@@ -803,7 +824,8 @@ pub fn display_changes() -> UnboundedReceiver<()> {
     rx
 }
 
-fn displays_changed() {
+/// Pede à ilha que se posicione e se pinte de novo; de qualquer thread.
+pub fn displays_changed() {
     if let Some(tx) = &*DISPLAYS.lock().unwrap_or_else(|e| e.into_inner()) {
         let _ = tx.unbounded_send(());
     }
@@ -1651,7 +1673,8 @@ unsafe extern "system" fn owner_proc(
         return 0;
     }
     // Barra de tarefas trocou de lado, de altura ou passou a se ocultar.
-    if msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA as usize {
+    // Sem número, é um aviso com nome: entre eles, o da transparência.
+    if msg == WM_SETTINGCHANGE && matches!(wparam as u32, SPI_SETWORKAREA | 0) {
         displays_changed();
     }
     // Explorer reiniciado: a bandeja nova não conhece o ícone.

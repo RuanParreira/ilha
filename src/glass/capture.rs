@@ -7,11 +7,11 @@ use windows_sys::Win32::Graphics::Gdi::HRGN;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Magnification::{
     MAGIMAGEHEADER, MW_FILTERMODE_EXCLUDE, MagInitialize, MagSetImageScalingCallback,
-    MagSetWindowFilterList, MagSetWindowSource, WC_MAGNIFIER,
+    MagSetWindowFilterList, MagSetWindowSource, MagUninitialize, WC_MAGNIFIER,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WS_CHILD,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows_sys::core::{BOOL, w};
 
@@ -71,6 +71,7 @@ unsafe extern "system" fn on_frame(
 /// Uma Lupa só, porque cada uma pesa uns 50 MB, e de tamanho fixo, porque
 /// redimensioná-la derruba o programa.
 pub struct Capture {
+    host: HWND,
     lens: HWND,
     exclude: [HWND; 2],
     size: (usize, usize),
@@ -114,13 +115,15 @@ impl Capture {
                 instance,
                 std::ptr::null(),
             );
-            (!lens.is_null() && MagSetImageScalingCallback(lens, Some(on_frame)) != 0).then_some(
-                Self {
-                    lens,
-                    exclude,
-                    size,
-                },
-            )
+            // Daqui em diante o `Drop` desfaz tudo, também se a Lupa não veio.
+            let capture = Self {
+                host,
+                lens,
+                exclude,
+                size,
+            };
+            (!lens.is_null() && MagSetImageScalingCallback(lens, Some(on_frame)) != 0)
+                .then_some(capture)
         }
     }
 
@@ -157,5 +160,15 @@ impl Capture {
             );
         }
         FRAME.lock().ok()?.take()
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        // SAFETY: na thread que criou as janelas; a Lupa vai junto com `host`.
+        unsafe {
+            DestroyWindow(self.host);
+            MagUninitialize();
+        }
     }
 }

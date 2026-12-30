@@ -53,6 +53,9 @@ bandeja (clique direito, ao lado de "Encerrar a ilha"). Preferências em
 - [x] **Borda** da ilha (desligada por padrão).
 - [x] **Estilo da ilha:** presa ao topo (padrão) ou **flutuante**, solta da
       borda, como nos Macs novos.
+- [x] **Vidro** na flutuante (desligado por padrão): mostra o que está atrás da
+      ilha. Sem placa de vídeo, ou com os efeitos de transparência do Windows
+      desligados, ela volta ao preto.
 - [x] **Cor de destaque:** seis tons prontos, azul por padrão.
 - [x] **Iniciar com o Windows:** o mesmo atalho que o instalador cria.
 - [x] **Desativar os agents** (esconde a aba e para de ler os logs).

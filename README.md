@@ -62,8 +62,8 @@ some.
 
 Nas **configurações** (menu do ícone da bandeja ou o botão no canto da ilha
 aberta) você escolhe quando a ilha se oculta, em qual monitor ela fica, a cor
-de destaque, a borda, se ela fica presa ao topo ou flutuante, se inicia com o
-Windows e se mostra os agents.
+de destaque, a borda, se ela fica presa ao topo ou flutuante, se a flutuante é de
+vidro, se inicia com o Windows e se mostra os agents.
 
 O player funciona com qualquer app que publique controles de mídia no Windows
 (Spotify, navegadores, etc.).
@@ -74,6 +74,8 @@ A ilha não faz nenhuma conexão de rede. Tudo o que ela mostra vem do próprio
 Windows ou de arquivos locais:
 
 - agenda, tarefas, bandeja e preferências ficam em `%LOCALAPPDATA%\Ilha`;
+- com o vidro ligado, a ilha lê a imagem da tela atrás dela só para desenhá-lo;
+  nada disso é gravado;
 - capas e controles de mídia vêm das sessões de mídia do Windows;
 - os dados dos agentes vêm dos logs locais em `%USERPROFILE%\.claude` e
   `%USERPROFILE%\.codex`, lidos só para contar tokens e saber o estado da
