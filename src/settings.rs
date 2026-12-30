@@ -165,18 +165,21 @@ pub fn view(state: &State) -> Element<'_, Message> {
     );
     let border = toggle(
         "Borda",
+        false,
         "Um contorno fino, para a ilha não sumir sobre um fundo escuro.",
         config.border,
         Some(Action::Border(!config.border)),
     );
     let floating = toggle(
         "Ilha flutuante",
+        false,
         "Solta do topo da tela, com os quatro cantos redondos.",
         config.floating,
         Some(Action::Floating(!config.floating)),
     );
     let glass = toggle(
         "Vidro",
+        true,
         if !state.transparency {
             "Precisa dos efeitos de transparência, nas configurações de cores do Windows."
         } else if config.glass && crate::glass::failed() {
@@ -190,6 +193,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     let disabled = state.startup == Startup::Disabled;
     let startup = toggle(
         "Iniciar com o Windows",
+        false,
         if disabled {
             "Desativado no Gerenciador de Tarefas: ative em Aplicativos de inicialização."
         } else {
@@ -200,6 +204,7 @@ pub fn view(state: &State) -> Element<'_, Message> {
     );
     let agents = toggle(
         "Agents",
+        false,
         "Mostra as sessões do Claude Code e do Codex. Desligado, a ilha não lê os logs deles.",
         config.agents,
         Some(Action::Agents(!config.agents)),
@@ -248,14 +253,23 @@ fn group(parts: Vec<Element<'_, Message>>) -> Element<'_, Message> {
         .into()
 }
 
-/// Título com a explicação embaixo.
-fn heading<'a>(title: &'a str, detail: &'a str) -> Element<'a, Message> {
-    column::with_children(vec![
+/// Título com a explicação embaixo; `beta` marca o que ainda está em teste.
+fn heading<'a>(title: &'a str, beta: bool, detail: &'a str) -> Element<'a, Message> {
+    let mut name = vec![
         text::body(title)
             .size(ds::TEXT_BODY)
             .line_height(1.3)
             .font(cosmic::font::semibold())
             .class(cosmic::theme::Text::Color(white(ds::INK)))
+            .into(),
+    ];
+    if beta {
+        name.push(badge("Beta"));
+    }
+    column::with_children(vec![
+        row::with_children(name)
+            .spacing(8)
+            .align_y(Alignment::Center)
             .into(),
         line(detail, ds::TEXT_SMALL, white(ds::INK_DIM)),
     ])
@@ -264,23 +278,41 @@ fn heading<'a>(title: &'a str, detail: &'a str) -> Element<'a, Message> {
     .into()
 }
 
+fn badge(label: &'static str) -> Element<'static, Message> {
+    let color = ds::accent();
+    container(line(label, ds::TEXT_TINY, ds::lighten(color)))
+        .padding([1, 7])
+        .class(cosmic::theme::Container::custom(move |_| {
+            container::Style {
+                background: Some(Color { a: 0.2, ..color }.into()),
+                border: Border {
+                    radius: 7.5.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        }))
+        .into()
+}
+
 fn section<'a>(
     title: &'a str,
     detail: &'a str,
     choices: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    column::with_children(vec![heading(title, detail), choices])
+    column::with_children(vec![heading(title, false, detail), choices])
         .spacing(8)
         .into()
 }
 
 fn toggle<'a>(
     title: &'a str,
+    beta: bool,
     detail: &'a str,
     on: bool,
     action: Option<Action>,
 ) -> Element<'a, Message> {
-    row::with_children(vec![heading(title, detail), switch(on, action)])
+    row::with_children(vec![heading(title, beta, detail), switch(on, action)])
         .spacing(16)
         .align_y(Alignment::Center)
         .into()
