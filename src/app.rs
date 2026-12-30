@@ -357,1024 +357,6 @@ pub fn run() -> iced::Result {
         .run()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn opening_over_an_agenda_notice_shows_the_calendar() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.notice = Some(Notice::Agenda(crate::calendar_panel::Alert::Now(
-            "Dentista".into(),
-        )));
-        ilha.set_open(true).unwrap();
-        assert_eq!(ilha.page, Page::Calendar);
-        assert_eq!(ilha.calendar.picked, Local::now().date_naive());
-        ilha.set_open(false).unwrap();
-        ilha.set_open(true).unwrap();
-        assert_ne!(ilha.page, Page::Calendar, "sem aviso, abre como sempre");
-    }
-
-    #[test]
-    fn events_of_the_settings_window_do_not_reach_the_island() {
-        let (mut ilha, _) = Ilha::new();
-        let settings = window::Id::unique();
-        ilha.settings.window = Some(settings);
-        ilha.set_open(true).unwrap();
-        let send = |ilha: &mut Ilha, id, message| {
-            let _ = ilha.update(Message::Window(id, Box::new(message)));
-        };
-        send(&mut ilha, settings, Message::Unfocused);
-        send(&mut ilha, settings, Message::Hover(true));
-        send(&mut ilha, settings, Message::TrayEnter);
-        assert!(ilha.open && !ilha.hovered && !ilha.tray.hovered);
-        send(&mut ilha, settings, Message::Escape);
-        assert!(ilha.open && ilha.settings.window.is_none());
-        send(&mut ilha, settings, Message::Unfocused);
-        assert!(ilha.open, "eco da janela já fechada");
-        let id = ilha.id;
-        send(&mut ilha, id, Message::Unfocused);
-        assert!(!ilha.open);
-    }
-
-    #[test]
-    fn the_hiding_choice_applies_at_once() {
-        use crate::config::Hide;
-        use crate::settings::Action;
-        let (mut ilha, _) = Ilha::new();
-        let mut size = |message| {
-            let _ = ilha.update(message);
-            ilha.target_size()
-        };
-        assert_eq!(size(Message::Blocked(true)), TUCKED);
-        assert_eq!(size(Message::Settings(Action::Hide(Hide::Never))), CLOSED);
-        assert_eq!(size(Message::Settings(Action::Hide(Hide::Covered))), TUCKED);
-        assert_eq!(size(Message::Blocked(false)), CLOSED);
-        assert_eq!(size(Message::Settings(Action::Hide(Hide::Always))), TUCKED);
-        assert_eq!(size(Message::Hover(true)), CLOSED);
-    }
-
-    /// O topo sobe com o mouse e nem a base nem o conteúdo voltam no caminho;
-    /// fechando o painel sem o mouse, o topo não se mexe.
-    #[test]
-    fn hovering_a_floating_island_grows_it_from_the_center() {
-        use crate::settings::Action;
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Settings(Action::Floating(true)));
-        let mut now = Instant::now();
-        let mut run = |ilha: &mut Ilha| {
-            (0..240)
-                .map(|_| {
-                    now += Duration::from_millis(16);
-                    ilha.step(now);
-                    let shape = ilha.shape();
-                    (shape.lift, shape.height - shape.lift)
-                })
-                .collect::<Vec<_>>()
-        };
-        run(&mut ilha);
-        let _ = ilha.update(Message::Hover(true));
-        let grown = run(&mut ilha);
-        assert_eq!(grown.last(), Some(&(2.0, 34.0)));
-        assert!(
-            grown.windows(2).all(|w| w[1].1 >= w[0].1 - 0.1),
-            "{grown:?}"
-        );
-        let _ = ilha.update(Message::Hover(false));
-        assert_eq!(run(&mut ilha).last(), Some(&(0.0, 32.0)));
-        ilha.set_open(true).unwrap();
-        run(&mut ilha);
-        ilha.set_open(false).unwrap();
-        assert!(run(&mut ilha).iter().all(|(lift, _)| *lift == 0.0));
-        // Recolhendo, sobe até 2 px da beira, sem a base voltar no caminho.
-        let _ = ilha.update(Message::Blocked(true));
-        let tucked = run(&mut ilha);
-        assert_eq!(tucked.last(), Some(&(4.0, FLOAT_LINE.1 - 4.0)));
-        assert!(
-            tucked.windows(2).all(|w| w[1].1 <= w[0].1 + 0.1),
-            "{tucked:?}"
-        );
-    }
-
-    /// Numa barra de tarefas fina, a pílula cresce e recolhe sem sair da tela.
-    #[test]
-    fn a_floating_island_fits_a_thin_taskbar() {
-        use crate::settings::Action;
-        let (mut ilha, _) = Ilha::new();
-        crate::native::set_test_bar(32);
-        let _ = ilha.update(Message::Settings(Action::Floating(true)));
-        let mut now = Instant::now();
-        let mut settle = |ilha: &mut Ilha| {
-            for _ in 0..240 {
-                now += Duration::from_millis(16);
-                ilha.step(now);
-                assert!(ilha.top() - ilha.shape().lift >= 0.9);
-            }
-            let shape = ilha.shape();
-            let top = ilha.top() - shape.lift;
-            (top, top + shape.height)
-        };
-        assert_eq!(settle(&mut ilha), (3.0, 29.0));
-        let _ = ilha.update(Message::Hover(true));
-        assert_eq!(settle(&mut ilha), (1.0, 31.0));
-        let _ = ilha.update(Message::Hover(false));
-        assert_eq!(settle(&mut ilha), (3.0, 29.0));
-        let _ = ilha.update(Message::Blocked(true));
-        assert_eq!(settle(&mut ilha), (11.0, 21.0));
-        assert_eq!(ilha.closed_size(), (124.0, 26.0));
-        ilha.notice = Some(Notice::Timer("Foco concluído"));
-        assert_eq!(ilha.closed_size(), (288.0, 26.0));
-        ilha.notice = None;
-        // Na barra padrão, a recolhida é maior e continua no centro.
-        crate::native::set_test_bar(48);
-        let _ = ilha.update(Message::Blocked(true));
-        assert_eq!(settle(&mut ilha), (17.0, 31.0));
-        assert_eq!(ilha.target_size(), FLOAT_LINE_TALL);
-        // Presa ao topo, volta à altura de sempre.
-        let _ = ilha.update(Message::Blocked(false));
-        let _ = ilha.update(Message::Settings(Action::Floating(false)));
-        assert_eq!(ilha.target_size(), CLOSED);
-        // Numa barra ainda mais fina, para na base dela.
-        crate::native::set_test_bar(30);
-        assert_eq!(ilha.target_size(), (CLOSED.0, 30.0));
-    }
-
-    #[test]
-    fn a_floating_island_shrinks_only_when_it_hides() {
-        use crate::media::tests::{player, update};
-        use crate::settings::Action;
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Settings(Action::Floating(true)));
-        assert_eq!(ilha.target_size(), (150.0, 32.0));
-        let _ = ilha.update(Message::Blocked(true));
-        assert_eq!(ilha.target_size(), FLOAT_LINE);
-        let _ = ilha.update(Message::Hover(true));
-        assert_eq!(ilha.target_size(), (150.0, 32.0));
-        let _ = ilha.update(Message::Hover(false));
-        let _ = ilha.update(Message::Leave);
-        let _ = ilha.update(Message::Blocked(false));
-        assert_eq!(ilha.target_size(), (150.0, 32.0));
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        assert_eq!(ilha.target_size(), (320.0, 32.0));
-        let _ = ilha.update(Message::Blocked(true));
-        assert_eq!(ilha.target_size(), FLOAT_LINE);
-        let _ = ilha.update(Message::Fullscreen(true));
-        assert_eq!(ilha.target_size(), (FLOAT_LINE.0, 0.0));
-        let _ = ilha.update(Message::Settings(Action::Floating(false)));
-        assert_eq!(ilha.target_size(), HIDDEN);
-    }
-
-    /// O mouse chegando com o painel ainda fechando levanta a ilha sem salto, e
-    /// a bolinha cresce no lugar, sem o centro nem o conteúdo andarem.
-    #[test]
-    fn a_floating_island_never_jumps() {
-        use crate::media::tests::{player, update};
-        use crate::settings::Action;
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Settings(Action::Floating(true)));
-        let mut now = Instant::now();
-        let mut step = |ilha: &mut Ilha| {
-            now += Duration::from_millis(7);
-            let before = ilha.shape().lift;
-            ilha.step(now);
-            assert!((ilha.shape().lift - before).abs() < 0.2);
-        };
-        ilha.set_open(true).unwrap();
-        (0..300).for_each(|_| step(&mut ilha));
-        ilha.set_open(false).unwrap();
-        while ilha.anim.size().1 > 50.0 {
-            step(&mut ilha);
-        }
-        let _ = ilha.update(Message::Hover(true));
-        (0..300).for_each(|_| step(&mut ilha));
-        assert_eq!(ilha.shape().lift, 2.0);
-        let _ = ilha.update(Message::Hover(false));
-        (0..300).for_each(|_| step(&mut ilha));
-        assert_eq!(ilha.shape().lift, 0.0);
-
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.timer = Some(Timer::start(
-            Kind::Plain,
-            Duration::from_secs(900),
-            SystemTime::now(),
-        ));
-        (0..600).for_each(|_| step(&mut ilha));
-        let (x0, side) = ilha.bubble_rect().unwrap();
-        let center = x0 + side / 2.0;
-        // No vão acima dela, junto da beira da tela, o mouse também é dela.
-        let _ = ilha.update(Message::Cursor(iced::Point::new(center, 0.0)));
-        assert!(ilha.on_bubble);
-        for _ in 0..60 {
-            step(&mut ilha);
-            let (x0, side) = ilha.bubble_rect().unwrap();
-            assert!((x0 + side / 2.0 - center).abs() < 0.001);
-        }
-        assert_eq!(ilha.bubble_rect().unwrap().1, pill_height() + BUBBLE_GROW);
-        let _ = ilha.update(Message::Cursor(iced::Point::new(SURFACE.width / 2.0, 0.0)));
-        assert!(!ilha.on_bubble);
-    }
-
-    /// Desenhada pelo renderer, a capa segue o lugar pedido: arredondando nele,
-    /// oscilava 1 px a cada quadro.
-    #[test]
-    fn the_flying_cover_lands_where_it_should_in_every_frame() {
-        use crate::media::tests::{player, update};
-        use iced::advanced::{layout, renderer, widget::Tree};
-        use renderer::Headless;
-        let mut canvas = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(14.0),
-            Some("tiny-skia"),
-        ))
-        .expect("tiny-skia");
-        let mut song = player("a", true);
-        song.art = Some(media::Art {
-            handle: iced::widget::image::Handle::from_rgba(
-                224,
-                224,
-                [255, 0, 0, 255].repeat(224 * 224),
-            ),
-            accent: Color::WHITE,
-            is_app_icon: false,
-        });
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![song])));
-        for step in 0..=30 {
-            let height = CLOSED.1 + (OPEN.1 - CLOSED.1) * step as f32 / 30.0;
-            ilha.anim = IslandAnim::new((PAGE_W, height));
-            ilha.art_morph = Some((544.0, 16.0, 18.0));
-            let (x0, y0, side) = ilha.art_morph_rect().unwrap();
-            let mut view = crate::view::morph_art(&ilha, (x0, y0), side);
-            let mut tree = Tree::new(&view);
-            let limits = layout::Limits::new(Size::ZERO, SURFACE);
-            let node = view.as_widget_mut().layout(&mut tree, &canvas, &limits);
-            let bounds = iced::Rectangle::with_size(SURFACE);
-            renderer::Renderer::reset(&mut canvas, bounds);
-            view.as_widget().draw(
-                &tree,
-                &mut canvas,
-                &cosmic::Theme::dark(),
-                &renderer::Style {
-                    icon_color: Color::WHITE,
-                    text_color: Color::WHITE,
-                    scale_factor: 1.0,
-                },
-                layout::Layout::new(&node),
-                mouse::Cursor::Unavailable,
-                &bounds,
-            );
-            let size = Size::new(SURFACE.width as u32, SURFACE.height as u32);
-            let shot = canvas.screenshot(size, 1.0, Color::BLACK);
-            let (mut sum, mut cx, mut cy) = (0.0f64, 0.0, 0.0);
-            for (i, [red, ..]) in shot.as_chunks::<4>().0.iter().enumerate() {
-                let red = f64::from(*red);
-                sum += red;
-                cx += red * (f64::from(i as u32 % size.width) + 0.5);
-                cy += red * (f64::from(i as u32 / size.width) + 0.5);
-            }
-            let off = (
-                cx / sum - f64::from(x0 + side / 2.0),
-                cy / sum - f64::from(y0 + side / 2.0),
-            );
-            assert!(off.0.abs() < 0.1 && off.1.abs() < 0.1, "{step}: {off:?}");
-        }
-    }
-
-    /// A página que sai, mais baixa, não espreme a que entra.
-    #[test]
-    fn the_incoming_page_has_its_full_height_from_the_first_frame() {
-        use iced::advanced::{layout, renderer::Headless, widget::Tree};
-        let renderer = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            iced::Pixels(14.0),
-            Some("tiny-skia"),
-        ))
-        .expect("tiny-skia");
-        let (mut ilha, _) = Ilha::new();
-        ilha.set_open(true).unwrap();
-        let _ = ilha.update(Message::Page(Page::Timer));
-        let start = Instant::now();
-        (0..200).for_each(|i| ilha.step(start + Duration::from_millis(i * 16)));
-        let _ = ilha.update(Message::Page(Page::Agents));
-        assert_eq!(ilha.leaving, Some(Page::Timer));
-        // Já quase do tamanho novo, com a antiga ainda sumindo.
-        ilha.anim.h = crate::anim::Spring::new(ilha.page_size(Page::Agents).1);
-        let mut view = ilha.view(ilha.id);
-        let mut tree = Tree::new(&view);
-        let node = view.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, SURFACE),
-        );
-        fn heights(node: &layout::Node, width: f32, found: &mut Vec<f32>) {
-            if node.size().width == width {
-                found.push(node.size().height);
-            }
-            node.children()
-                .iter()
-                .for_each(|child| heights(child, width, found));
-        }
-        let mut found = Vec::new();
-        heights(&node, PAGE_W, &mut found);
-        for page in [Page::Timer, Page::Agents] {
-            assert!(
-                found.contains(&ilha.page_size(page).1),
-                "{page:?}: {found:?}"
-            );
-        }
-    }
-
-    /// Seis semanas é a página mais alta: descida, ainda cabe na janela.
-    #[test]
-    fn the_tallest_page_fits_the_window_when_floating() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.calendar =
-            crate::calendar_panel::State::new(NaiveDate::from_ymd_opt(2026, 8, 1).unwrap());
-        for page in [Page::Calendar, Page::Agents, Page::Todo, Page::Mixer] {
-            let height = ilha.page_size(page).1;
-            assert!(
-                height + crate::shape::FLOAT_TOP_MAX + 4.0 <= SURFACE.height,
-                "{height}"
-            );
-        }
-    }
-
-    #[test]
-    fn turning_agents_off_clears_them_and_ignores_late_updates() {
-        use crate::settings::Action;
-        let (mut ilha, _) = Ilha::new();
-        ilha.agents.set_claude(Default::default());
-        ilha.page = Page::Agents;
-        assert!(ilha.agents.available());
-        let _ = ilha.update(Message::Settings(Action::Agents(false)));
-        assert!(!ilha.agents.available());
-        assert_eq!(ilha.page, Page::Home);
-        let _ = ilha.update(Message::Claude(Default::default()));
-        assert!(!ilha.agents.available());
-    }
-
-    #[test]
-    fn escape_closes_the_event_form_before_the_island() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.set_open(true).unwrap();
-        let _ = ilha.update(Message::Page(Page::Calendar));
-        let _ = ilha.update(Message::CalendarCompose(true));
-        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
-        let _ = ilha.update(Message::Escape);
-        assert!(ilha.open && !ilha.calendar.composing);
-        assert!(
-            ilha.calendar.draft_title.is_empty(),
-            "cancelar descarta o rascunho"
-        );
-        let _ = ilha.update(Message::Escape);
-        assert!(!ilha.open);
-    }
-
-    #[test]
-    fn page_switch_crossfades_from_the_old_page_only_while_open() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.set_open(true).unwrap();
-        let _ = ilha.update(Message::Page(Page::Timer));
-        assert_eq!(ilha.leaving, Some(Page::Home));
-        assert_eq!(ilha.anim.fade_out(), 1.0);
-        ilha.set_open(false).unwrap();
-        ilha.set_open(true).unwrap();
-        assert_eq!(ilha.leaving, None, "abrir não esmaece página antiga");
-        let _ = ilha.update(Message::Close);
-        let _ = ilha.update(Message::TrayEnter);
-        assert_eq!(ilha.page, Page::Tray);
-        assert_eq!(ilha.leaving, None, "bandeja aberta pelo arrasto");
-    }
-
-    #[test]
-    fn the_second_activity_goes_to_the_bubble() {
-        use Bubble::{Agents, Media};
-        // (timer, agents, mídia) -> bolinha
-        for (timer, agents, media, bubble) in [
-            (false, false, false, None),
-            (true, false, false, None),
-            (false, true, false, None),
-            (false, false, true, None),
-            (true, true, false, Some(Agents)),
-            (true, false, true, Some(Media)),
-            (false, true, true, Some(Media)),
-            (true, true, true, Some(Agents)),
-        ] {
-            assert_eq!(
-                bubble_for(timer, agents, media),
-                bubble,
-                "{timer} {agents} {media}"
-            );
-        }
-    }
-
-    #[test]
-    fn bubble_travels_into_the_pill_when_its_content_takes_the_pill() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        // Ilha parada no tamanho fechado, como na tela.
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        // O timer acabou: a música, que estava na bolinha, volta para a pílula.
-        ilha.pill_shown = Some(Slot::Timer);
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
-        let start = Instant::now();
-        ilha.step(start);
-        assert_eq!(
-            ilha.pill_alpha(),
-            0.0,
-            "a música só entra quando a bolinha encosta"
-        );
-        let home = ilha
-            .bubble_rect()
-            .map(|(x0, side)| x0 + side / 2.0)
-            .unwrap();
-        let (width, _) = ilha.anim.size();
-        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
-        let mut last = home;
-        for frame in 1..40 {
-            ilha.step(start + Duration::from_millis(frame * 16));
-            assert!(ilha.bubble_travel || ilha.bubble_kind.is_none());
-            match ilha.bubble_rect() {
-                Some((x0, side)) => {
-                    let center = x0 + side / 2.0;
-                    // Toma impulso (recua um pouco) e então vai para a pílula.
-                    assert!(
-                        center <= home + 0.08 * (home - spot),
-                        "recua pouco: {center} (de {home})"
-                    );
-                    last = center;
-                }
-                None => break,
-            }
-        }
-        let (width, _) = ilha.anim.size();
-        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
-        assert!(
-            last > spot - 1.0 && last < SURFACE.width / 2.0 + width / 2.0 - pill_height() / 2.0,
-            "some dentro da pílula: {last} (canto {spot})"
-        );
-        for frame in 40..80 {
-            ilha.step(start + Duration::from_millis(frame * 16));
-        }
-        assert_eq!(ilha.bubble_kind, None);
-        assert!(!ilha.bubble_travel);
-        assert_eq!(ilha.pill_alpha(), 1.0, "a capa entra na pílula");
-    }
-
-    #[test]
-    fn a_leaving_bubble_melts_into_the_pill_edge_and_the_pill_swells() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        // Sem segunda atividade, a bolinha sobra e sai sem trocar de lugar.
-        ilha.pill_shown = ilha.pill_slot();
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
-        let start = Instant::now();
-        ilha.step(start);
-        assert!(ilha.bubble_travel && ilha.travel_edge, "volta pela borda");
-        let home = ilha
-            .bubble_rect()
-            .map(|(x0, side)| x0 + side / 2.0)
-            .unwrap();
-        let mut swelled = false;
-        for frame in 1..120 {
-            ilha.step(start + Duration::from_millis(frame * 16));
-            swelled |= ilha.swell() > 0.5;
-            if let Some((x0, side)) = ilha.bubble_rect() {
-                assert!(x0 + side / 2.0 <= home + 3.0, "não se afasta");
-            }
-        }
-        assert_eq!(ilha.bubble_kind, None);
-        assert!(swelled, "a pílula reage");
-        assert_eq!(ilha.swell(), 0.0, "e assenta");
-    }
-
-    #[test]
-    fn turning_back_mid_way_or_a_pill_change_does_not_make_the_bubble_jump() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        ilha.pill_shown = ilha.pill_slot();
-        // Saindo pela borda, até a metade; agora ela não é mais pedida e volta.
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN / 2.0);
-        ilha.bubble_travel = true;
-        ilha.travel_edge = true;
-        let center = |ilha: &Ilha| {
-            ilha.bubble_rect()
-                .map(|(x0, side)| x0 + side / 2.0)
-                .unwrap()
-        };
-        let before = center(&ilha);
-        let start = Instant::now();
-        // Quadro sem tempo: só a virada, que não pode mover a bolinha (antes, ~14 px).
-        ilha.last_frame = Some(start);
-        ilha.step(start);
-        assert!((center(&ilha) - before).abs() <= 1.0, "virou sem saltar");
-        // O conteúdo da pílula muda sem troca de lugar: a viagem continua.
-        ilha.bubble_kind = Some(Bubble::Agents);
-        ilha.pill_shown = Some(Slot::Timer);
-        ilha.step(start + Duration::from_millis(16));
-        assert!(ilha.bubble_travel && ilha.travel_edge, "segue pela borda");
-    }
-
-    #[test]
-    fn reduced_motion_grows_the_bubble_in_place() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        crate::native::TEST_ANIMATIONS.set(false);
-        ilha.pill_shown = ilha.pill_slot();
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
-        let home = ilha
-            .bubble_rect()
-            .map(|(x0, side)| x0 + side / 2.0)
-            .unwrap();
-        let start = Instant::now();
-        for frame in 0..120 {
-            ilha.step(start + Duration::from_millis(frame * 16));
-            assert!(!ilha.bubble_travel && ilha.bubble_neck(0.0).is_none());
-            assert_eq!(ilha.swell(), 0.0, "sem pulso");
-            if let Some((x0, side)) = ilha.bubble_rect() {
-                assert!((x0 + side / 2.0 - home).abs() <= 1.0, "no lugar");
-            }
-        }
-        assert_eq!(ilha.bubble_kind, None);
-    }
-
-    #[test]
-    fn the_flying_art_goes_from_the_bubble_to_the_music_cover() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.anim = crate::anim::IslandAnim::new(CLOSED);
-        ilha.art_morph = Some((900.0, 16.0, 16.0));
-        assert_eq!(ilha.art_morph_rect(), Some((892.0, 8.0, 16.0)));
-        ilha.anim = crate::anim::IslandAnim::new(OPEN);
-        let (x0, y0, side) = ilha.art_morph_rect().unwrap();
-        assert_eq!(side, crate::view::MEDIA_ART);
-        // Canto da capa da página: dentro do cartão, na página centrada.
-        let inset = f32::from(crate::ds::PAD);
-        assert_eq!(x0, (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset);
-        assert_eq!(y0, TABS + PAGE_TOP + inset);
-        // Abrindo pela mola: só cresce e anda para o lugar, sem passar e voltar.
-        ilha.anim = crate::anim::IslandAnim::new(CLOSED);
-        ilha.anim.set_target(OPEN, Motion::SNAPPY);
-        let start = Instant::now();
-        let mut last = ilha.art_morph_rect().unwrap();
-        for frame in 1..120 {
-            ilha.anim.step(start + Duration::from_millis(frame * 16));
-            let now = ilha.art_morph_rect().unwrap();
-            assert!(
-                now.0 <= last.0 && now.1 >= last.1 && now.2 >= last.2,
-                "{last:?} -> {now:?}"
-            );
-            assert!(now.2 <= crate::view::MEDIA_ART);
-            last = now;
-        }
-    }
-
-    #[test]
-    fn closing_brings_the_bubble_back_without_shaking() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.open = true;
-        ilha.reveal = 1.0;
-        ilha.anim = crate::anim::IslandAnim::new(OPEN);
-        ilha.bubble_kind = Some(Bubble::Media);
-        let _ = ilha.set_open(false);
-        // Um aviso segura a bolinha (a música sozinha iria para a pílula).
-        ilha.notice = Some(Notice::Timer("Fim"));
-        let start = Instant::now();
-        let mut xs = Vec::new();
-        for frame in 0..90 {
-            ilha.step(start + Duration::from_millis(frame * 16));
-            assert_eq!(ilha.swell(), 0.0, "fechar não incha a pílula");
-            // O centro: a borda esquerda recua enquanto a bolinha cresce.
-            xs.extend(ilha.bubble_rect().map(|(x0, side)| x0 + side / 2.0));
-        }
-        // Sai da pílula para a direita e assenta com no máximo uma volta da
-        // mola (antes ia e vinha, tremendo).
-        let turns = xs
-            .windows(3)
-            .filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0)
-            .count();
-        assert!(turns <= 1, "{xs:?}");
-        assert!(xs.last() > xs.first(), "sai para a direita: {xs:?}");
-    }
-
-    #[test]
-    fn opening_mid_swap_keeps_the_bubble_where_it_is() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN / 2.0);
-        ilha.bubble_travel = true;
-        ilha.travel_edge = false;
-        let before = ilha.bubble_rect();
-        ilha.set_open(true).unwrap();
-        assert!(!ilha.travel_edge, "segue pelo canto");
-        assert_eq!(ilha.bubble_rect(), before, "sem salto");
-    }
-
-    #[test]
-    fn a_swap_never_replaces_a_travel_in_progress() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        // A capa nascendo pela borda quando a pílula passa a mostrar a mídia.
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN * 0.4);
-        ilha.bubble_travel = true;
-        ilha.travel_edge = true;
-        ilha.pill_shown = None;
-        let before = ilha.bubble_rect().unwrap().0;
-        ilha.step(Instant::now());
-        assert!(ilha.travel_edge, "continua pela borda");
-        let after = ilha.bubble_rect().map_or(before, |(x0, _)| x0);
-        assert!((after - before).abs() <= 4.0, "{before} -> {after}");
-    }
-
-    #[test]
-    fn the_tucked_line_shows_what_the_pill_would() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        assert_eq!(
-            ilha.tucked_marks(),
-            [None, None],
-            "fora da linha, sem traço"
-        );
-        let _ = ilha.update(Message::Blocked(true));
-        let [first, second] = ilha.tucked_marks();
-        let (mark, alpha) = first.expect("música tocando");
-        assert_eq!((mark.fraction, alpha, second), (None, 1.0, None));
-        ilha.timer = Some(crate::timer::Timer::start(
-            crate::timer::Kind::Plain,
-            Duration::from_secs(60),
-            SystemTime::now(),
-        ));
-        let [first, second] = ilha.tucked_marks();
-        let (mark, _) = first.expect("timer na frente");
-        assert!(mark.fraction.is_some_and(|f| f > 0.9 && f <= 1.0));
-        let (mark, _) = second.expect("a música vai para o traço menor");
-        assert_eq!(mark.fraction, None);
-    }
-
-    #[test]
-    fn a_maximized_app_tucks_the_island_until_the_mouse_or_a_notice() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        let _ = ilha.update(Message::Blocked(true));
-        assert_eq!(ilha.target_size(), TUCKED);
-        assert_eq!(ilha.bubble_wanted(), None, "a bolinha entra junto");
-        let _ = ilha.update(Message::Hover(true));
-        assert_eq!(ilha.target_size(), ilha.closed_size(), "volta sem inchar");
-        // Saindo, espera um instante: voltando logo (o vão até a bolinha),
-        // nem começa a recolher.
-        let _ = ilha.update(Message::Hover(false));
-        assert_eq!(ilha.target_size(), ilha.closed_size(), "ainda não recolhe");
-        let _ = ilha.update(Message::Hover(true));
-        let _ = ilha.update(Message::Leave);
-        assert_eq!(ilha.target_size(), ilha.closed_size(), "voltou a tempo");
-        let _ = ilha.update(Message::Hover(false));
-        let _ = ilha.update(Message::Leave);
-        assert_eq!(ilha.target_size(), TUCKED);
-        ilha.notice = Some(Notice::Timer("Fim"));
-        assert_eq!(ilha.target_size(), ilha.closed_size(), "o aviso aparece");
-        ilha.notice = None;
-        let _ = ilha.update(Message::Blocked(false));
-        assert_eq!(ilha.target_size(), ilha.closed_size());
-    }
-
-    #[test]
-    fn tucking_merges_the_bubble_first_and_rising_waits_for_the_pill() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
-        ilha.pill_shown = ilha.pill_slot();
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
-        let _ = ilha.update(Message::Blocked(true));
-        assert_eq!(ilha.target_size(), ilha.closed_size(), "a pílula espera");
-        let start = Instant::now();
-        let mut frame = 0;
-        while ilha.bubble_kind.is_some() {
-            frame += 1;
-            assert!(frame < 120, "a bolinha se funde");
-            assert!(ilha.anim.size().1 >= CLOSED.1, "sem subir antes");
-            ilha.step(start + Duration::from_millis(frame * 16));
-        }
-        for frame in frame + 1..frame + 120 {
-            ilha.step(start + Duration::from_millis(frame * 16));
-        }
-        assert_eq!(ilha.anim.size(), TUCKED, "depois sobe até a ponta");
-        // Voltando, a bolinha só nasce com a pílula já embaixo.
-        let _ = ilha.update(Message::Hover(true));
-        assert!(ilha.rising());
-        assert_eq!(ilha.bubble_wanted(), None);
-        // Idem quando o app deixa de atrapalhar (Alt+Tab, desmaximizar).
-        let _ = ilha.update(Message::Hover(false));
-        let _ = ilha.update(Message::Blocked(false));
-        assert!(ilha.rising());
-        assert_eq!(ilha.bubble_wanted(), None);
-    }
-
-    #[test]
-    fn leaving_a_trend_bar_late_keeps_the_next_one() {
-        let (mut ilha, _) = Ilha::new();
-        let (monday, tuesday) = (
-            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
-            chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
-        );
-        let _ = ilha.update(Message::TrendHover(monday, true));
-        let _ = ilha.update(Message::TrendHover(tuesday, true));
-        let _ = ilha.update(Message::TrendHover(monday, false));
-        assert_eq!(ilha.agents.trend_hover, Some(tuesday));
-        let _ = ilha.update(Message::TrendHover(tuesday, false));
-        assert_eq!(ilha.agents.trend_hover, None);
-    }
-
-    #[test]
-    fn the_bubble_does_not_open_the_island_while_hiding_for_fullscreen() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.fullscreen = true;
-        let _ = ilha.update(Message::OpenAt(Page::Media));
-        assert!(!ilha.open);
-    }
-
-    #[test]
-    fn a_notice_keeps_the_bubble_until_it_passes() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
-        ilha.notice = Some(Notice::Timer("Fim"));
-        assert_eq!(ilha.bubble_wanted(), Some(Bubble::Media), "fica no aviso");
-        ilha.bubble_kind = Some(Bubble::Agents);
-        assert_eq!(ilha.bubble_wanted(), None, "sem agents, não volta");
-        ilha.bubble_kind = Some(Bubble::Media);
-        ilha.notice = None;
-        assert_eq!(ilha.bubble_wanted(), None, "depois, vai para a pílula");
-    }
-
-    #[test]
-    fn opening_with_media_in_the_pill_shows_the_music_page() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
-        ilha.set_open(true).unwrap();
-        assert_eq!(ilha.page, Page::Media);
-    }
-
-    #[test]
-    fn manual_player_choice_applies_only_while_open() {
-        use crate::media::tests::{player, update};
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Media(update(vec![
-            player("a", true),
-            player("b", false),
-        ])));
-        ilha.set_open(true).unwrap();
-        let _ = ilha.update(Message::NextPlayer);
-        assert_eq!(ilha.player().unwrap().id, "b");
-        ilha.set_open(false).unwrap();
-        assert_eq!(ilha.player().unwrap().id, "a");
-        assert!(
-            ilha.compact_media()
-                .is_some_and(|p| p.id == "a" && p.playing)
-        );
-        // Pausado, a escolha não volta ao reabrir.
-        ilha.set_open(true).unwrap();
-        assert_eq!(ilha.player().unwrap().id, "a");
-    }
-
-    #[test]
-    fn released_seek_shows_the_new_position_until_the_player_confirms() {
-        use crate::media::tests::{at, player, update};
-        let (mut ilha, _) = Ilha::new();
-        let paused = player("a", false);
-        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
-        ilha.set_open(true).unwrap();
-        let _ = ilha.update(Message::Seek(0.5));
-        let _ = ilha.update(Message::SeekReleased);
-        let shown = |ilha: &Ilha| ilha.seek_position(ilha.player().unwrap());
-        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
-        // Leitura antiga (20 s) não desfaz o seek.
-        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
-        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
-        let _ = ilha.update(Message::Media(update(vec![at(
-            paused,
-            Duration::from_secs(60),
-        )])));
-        assert_eq!(shown(&ilha), None);
-        // Sem confirmação, o tique encerra a espera depois de SEEK_CONFIRM.
-        let _ = ilha.update(Message::Seek(0.9));
-        let _ = ilha.update(Message::SeekReleased);
-        assert!(ilha.seek_sent.is_some());
-        if let Some((.., at)) = &mut ilha.seek_sent {
-            *at -= SEEK_CONFIRM;
-        }
-        let _ = ilha.update(Message::MediaTick);
-        assert!(ilha.seek_sent.is_none());
-    }
-
-    #[test]
-    fn opening_and_closing_settle_without_continuous_animation() {
-        let (mut ilha, _) = Ilha::new();
-        let start = Instant::now();
-        for (open, size) in [(true, OPEN), (false, CLOSED)] {
-            ilha.set_open(open).unwrap();
-            for frame in 0..180 {
-                ilha.step(start + Duration::from_millis(frame * 16));
-            }
-            assert_eq!(ilha.anim.size(), size);
-            assert!(!ilha.running());
-            ilha.set_open(open).unwrap();
-            assert!(!ilha.running());
-        }
-    }
-
-    #[test]
-    fn fullscreen_closes_hides_and_restores() {
-        let (mut ilha, _) = Ilha::new();
-        let start = Instant::now();
-        let settle = |ilha: &mut Ilha, from: u64| {
-            for frame in from..from + 300 {
-                ilha.step(start + Duration::from_millis(frame * 16));
-            }
-        };
-        let _ = ilha.update(Message::Toggle);
-        let _ = ilha.update(Message::Hover(true));
-        let _ = ilha.update(Message::Fullscreen(true));
-        assert!(!ilha.open);
-        let _ = ilha.update(Message::Toggle);
-        let _ = ilha.update(Message::Hover(true));
-        assert!(!ilha.open);
-        settle(&mut ilha, 0);
-        assert_eq!(ilha.anim.size(), HIDDEN);
-        let _ = ilha.update(Message::Fullscreen(false));
-        assert!(ilha.fullscreen, "a volta espera o Restore");
-        // Voltar à tela cheia antes do atraso cancela a volta.
-        let _ = ilha.update(Message::Fullscreen(true));
-        let _ = ilha.update(Message::Restore);
-        assert!(ilha.fullscreen);
-        let _ = ilha.update(Message::Fullscreen(false));
-        let _ = ilha.update(Message::Restore);
-        settle(&mut ilha, 300);
-        assert_eq!(ilha.anim.size(), CLOSED);
-    }
-
-    #[test]
-    fn tray_icon_opens_and_closes_the_island() {
-        let (mut ilha, _) = Ilha::new();
-        // Fechada com o foco (outro app fechou): o clique no ícone abre.
-        let _ = ilha.update(Message::Unfocused);
-        let _ = ilha.update(Message::TrayIcon);
-        assert!(ilha.open);
-        // Aberta: clicar na barra tira o foco e fecha; o clique não reabre.
-        let _ = ilha.update(Message::Unfocused);
-        let _ = ilha.update(Message::TrayIcon);
-        assert!(!ilha.open);
-        // Alt+F4 fecha o painel sem encerrar.
-        let _ = ilha.update(Message::Toggle);
-        let _ = ilha.update(Message::Quit);
-        assert!(!ilha.open);
-    }
-
-    #[test]
-    fn quick_toggles_never_jump_content_opacity() {
-        let (mut ilha, _) = Ilha::new();
-        let start = Instant::now();
-        let mut frame = 0;
-        let mut last = ilha.reveal_alpha();
-        for toggles in 0..12 {
-            ilha.set_open(toggles % 2 == 0).unwrap();
-            for _ in 0..(3 + toggles * 2) {
-                frame += 1;
-                ilha.step(start + Duration::from_millis(frame * 16));
-                let alpha = ilha.reveal_alpha();
-                // Passo máximo de um quadro de 16 ms no fade de saída (+ folga do easing).
-                assert!((alpha - last).abs() < 0.15, "{last} -> {alpha}");
-                last = alpha;
-                // A pílula e as abas nunca aparecem juntas.
-                assert!(alpha < 0.36 || ilha.pill_reveal() == 0.0);
-            }
-        }
-    }
-
-    #[test]
-    fn finished_timer_notifies_without_opening_and_pomodoro_chains_break() {
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
-        let _ = ilha.update(Message::Tick);
-        assert!(ilha.timer.is_none());
-        assert_eq!(ilha.notice, Some(Notice::Timer("Tempo esgotado")));
-        assert!(!ilha.open);
-        assert_eq!(ilha.target_size().0, 320.0, "o aviso usa a ilha larga");
-        let _ = ilha.update(Message::NoticeExpired);
-        assert_eq!(ilha.notice, None);
-
-        let _ = ilha.update(Message::Start(Kind::Focus, Duration::ZERO));
-        let _ = ilha.update(Message::Tick);
-        assert_eq!(ilha.timer.map(|timer| timer.kind), Some(Kind::Break));
-        assert_eq!(ilha.notice, Some(Notice::Timer("Hora da pausa")));
-
-        // Aberta, a página já mostra: sem aviso.
-        ilha.set_open(true).unwrap();
-        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
-        let _ = ilha.update(Message::Tick);
-        assert_eq!(ilha.notice, None);
-    }
-
-    #[test]
-    fn calendar_resizes_and_navigation_preserves_the_agenda_and_draft() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.set_open(true).unwrap();
-        let start = Instant::now();
-        for (index, page, size) in [
-            (0, Page::Calendar, ilha.page_size(Page::Calendar)),
-            (1, Page::Home, OPEN),
-            (2, Page::Calendar, ilha.page_size(Page::Calendar)),
-        ] {
-            let _ = ilha.update(Message::Page(page));
-            for frame in 0..180 {
-                ilha.step(start + Duration::from_millis((index * 180 + frame) * 16));
-            }
-            assert_eq!(ilha.anim.size(), size);
-            assert!(!ilha.running());
-        }
-        let day = Local::now().date_naive();
-        ilha.calendar.agenda.add(crate::agenda::Entry {
-            date: day,
-            time: None,
-            title: "Compromisso existente".into(),
-            lead: None,
-        });
-        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
-        let _ = ilha.update(Message::CalendarMonth(1));
-        let _ = ilha.update(Message::CalendarToday);
-        assert_eq!(ilha.calendar.picked, day);
-        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
-        let _ = ilha.update(Message::Page(Page::Home));
-        let _ = ilha.update(Message::Page(Page::Calendar));
-        assert_eq!(ilha.calendar.draft_title, "Rascunho");
-        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
-    }
-
-    #[test]
-    fn echo_of_our_own_drag_out_neither_reopens_nor_readds() {
-        let (mut ilha, _) = Ilha::new();
-        ilha.drag_out_end = Some(Instant::now());
-        let _ = ilha.update(Message::TrayEnter);
-        let _ = ilha.update(Message::TrayDrop(vec![PathBuf::from(r"C:\x.txt")]));
-        assert!(!ilha.open && !ilha.tray.hovered);
-        assert!(ilha.tray.files.items.is_empty());
-        ilha.drag_out_end = Some(Instant::now() - OWN_DRAG_ECHO);
-        let _ = ilha.update(Message::TrayEnter);
-        assert!(
-            ilha.open,
-            "depois do eco, arrastar para a ilha volta a abrir"
-        );
-    }
-
-    #[test]
-    fn file_hover_opens_the_tray_without_focus_and_cancelled_drag_closes_it() {
-        let (mut ilha, _) = Ilha::new();
-        let _ = ilha.update(Message::TrayEnter);
-        assert!(ilha.open && ilha.tray.auto_opened && ilha.tray.hovered);
-        assert_eq!(ilha.page, Page::Tray);
-        let _ = ilha.update(Message::Close);
-        assert!(ilha.open, "o arrasto ainda está sobre a ilha");
-        let _ = ilha.update(Message::TrayLeave);
-        let _ = ilha.update(Message::TrayEnter);
-        let _ = ilha.update(Message::TrayLeaveExpired);
-        assert!(ilha.open, "reentrar cancela o fechamento atrasado");
-        let _ = ilha.update(Message::TrayLeave);
-        let _ = ilha.update(Message::TrayLeaveExpired);
-        assert!(!ilha.open);
-        ilha.tray
-            .files
-            .add([PathBuf::from(r"C:\arquivo de teste.txt")]);
-        assert_eq!(ilha.closed_size(), (320.0, 32.0));
-        ilha.set_open(true).unwrap();
-        assert_eq!(ilha.page, Page::Tray);
-    }
-}
-
 /// O que um evento da janela pede (a ilha e as configurações usam o mesmo).
 fn window_event(event: Event) -> Option<Message> {
     match event {
@@ -3764,5 +2746,1023 @@ impl Ilha {
                 .interaction(mouse::Interaction::Pointer)
                 .into()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn opening_over_an_agenda_notice_shows_the_calendar() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.notice = Some(Notice::Agenda(crate::calendar_panel::Alert::Now(
+            "Dentista".into(),
+        )));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Calendar);
+        assert_eq!(ilha.calendar.picked, Local::now().date_naive());
+        ilha.set_open(false).unwrap();
+        ilha.set_open(true).unwrap();
+        assert_ne!(ilha.page, Page::Calendar, "sem aviso, abre como sempre");
+    }
+
+    #[test]
+    fn events_of_the_settings_window_do_not_reach_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        let settings = window::Id::unique();
+        ilha.settings.window = Some(settings);
+        ilha.set_open(true).unwrap();
+        let send = |ilha: &mut Ilha, id, message| {
+            let _ = ilha.update(Message::Window(id, Box::new(message)));
+        };
+        send(&mut ilha, settings, Message::Unfocused);
+        send(&mut ilha, settings, Message::Hover(true));
+        send(&mut ilha, settings, Message::TrayEnter);
+        assert!(ilha.open && !ilha.hovered && !ilha.tray.hovered);
+        send(&mut ilha, settings, Message::Escape);
+        assert!(ilha.open && ilha.settings.window.is_none());
+        send(&mut ilha, settings, Message::Unfocused);
+        assert!(ilha.open, "eco da janela já fechada");
+        let id = ilha.id;
+        send(&mut ilha, id, Message::Unfocused);
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn the_hiding_choice_applies_at_once() {
+        use crate::config::Hide;
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let mut size = |message| {
+            let _ = ilha.update(message);
+            ilha.target_size()
+        };
+        assert_eq!(size(Message::Blocked(true)), TUCKED);
+        assert_eq!(size(Message::Settings(Action::Hide(Hide::Never))), CLOSED);
+        assert_eq!(size(Message::Settings(Action::Hide(Hide::Covered))), TUCKED);
+        assert_eq!(size(Message::Blocked(false)), CLOSED);
+        assert_eq!(size(Message::Settings(Action::Hide(Hide::Always))), TUCKED);
+        assert_eq!(size(Message::Hover(true)), CLOSED);
+    }
+
+    /// O topo sobe com o mouse e nem a base nem o conteúdo voltam no caminho;
+    /// fechando o painel sem o mouse, o topo não se mexe.
+    #[test]
+    fn hovering_a_floating_island_grows_it_from_the_center() {
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        let mut now = Instant::now();
+        let mut run = |ilha: &mut Ilha| {
+            (0..240)
+                .map(|_| {
+                    now += Duration::from_millis(16);
+                    ilha.step(now);
+                    let shape = ilha.shape();
+                    (shape.lift, shape.height - shape.lift)
+                })
+                .collect::<Vec<_>>()
+        };
+        run(&mut ilha);
+        let _ = ilha.update(Message::Hover(true));
+        let grown = run(&mut ilha);
+        assert_eq!(grown.last(), Some(&(2.0, 34.0)));
+        assert!(
+            grown.windows(2).all(|w| w[1].1 >= w[0].1 - 0.1),
+            "{grown:?}"
+        );
+        let _ = ilha.update(Message::Hover(false));
+        assert_eq!(run(&mut ilha).last(), Some(&(0.0, 32.0)));
+        ilha.set_open(true).unwrap();
+        run(&mut ilha);
+        ilha.set_open(false).unwrap();
+        assert!(run(&mut ilha).iter().all(|(lift, _)| *lift == 0.0));
+        // Recolhendo, sobe até 2 px da beira, sem a base voltar no caminho.
+        let _ = ilha.update(Message::Blocked(true));
+        let tucked = run(&mut ilha);
+        assert_eq!(tucked.last(), Some(&(4.0, FLOAT_LINE.1 - 4.0)));
+        assert!(
+            tucked.windows(2).all(|w| w[1].1 <= w[0].1 + 0.1),
+            "{tucked:?}"
+        );
+    }
+
+    /// Numa barra de tarefas fina, a pílula cresce e recolhe sem sair da tela.
+    #[test]
+    fn a_floating_island_fits_a_thin_taskbar() {
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        crate::native::set_test_bar(32);
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        let mut now = Instant::now();
+        let mut settle = |ilha: &mut Ilha| {
+            for _ in 0..240 {
+                now += Duration::from_millis(16);
+                ilha.step(now);
+                assert!(ilha.top() - ilha.shape().lift >= 0.9);
+            }
+            let shape = ilha.shape();
+            let top = ilha.top() - shape.lift;
+            (top, top + shape.height)
+        };
+        assert_eq!(settle(&mut ilha), (3.0, 29.0));
+        let _ = ilha.update(Message::Hover(true));
+        assert_eq!(settle(&mut ilha), (1.0, 31.0));
+        let _ = ilha.update(Message::Hover(false));
+        assert_eq!(settle(&mut ilha), (3.0, 29.0));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(settle(&mut ilha), (11.0, 21.0));
+        assert_eq!(ilha.closed_size(), (124.0, 26.0));
+        ilha.notice = Some(Notice::Timer("Foco concluído"));
+        assert_eq!(ilha.closed_size(), (288.0, 26.0));
+        ilha.notice = None;
+        // Na barra padrão, a recolhida é maior e continua no centro.
+        crate::native::set_test_bar(48);
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(settle(&mut ilha), (17.0, 31.0));
+        assert_eq!(ilha.target_size(), FLOAT_LINE_TALL);
+        // Presa ao topo, volta à altura de sempre.
+        let _ = ilha.update(Message::Blocked(false));
+        let _ = ilha.update(Message::Settings(Action::Floating(false)));
+        assert_eq!(ilha.target_size(), CLOSED);
+        // Numa barra ainda mais fina, para na base dela.
+        crate::native::set_test_bar(30);
+        assert_eq!(ilha.target_size(), (CLOSED.0, 30.0));
+    }
+
+    #[test]
+    fn a_floating_island_shrinks_only_when_it_hides() {
+        use crate::media::tests::{player, update};
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        assert_eq!(ilha.target_size(), (150.0, 32.0));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), FLOAT_LINE);
+        let _ = ilha.update(Message::Hover(true));
+        assert_eq!(ilha.target_size(), (150.0, 32.0));
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Leave);
+        let _ = ilha.update(Message::Blocked(false));
+        assert_eq!(ilha.target_size(), (150.0, 32.0));
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        assert_eq!(ilha.target_size(), (320.0, 32.0));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), FLOAT_LINE);
+        let _ = ilha.update(Message::Fullscreen(true));
+        assert_eq!(ilha.target_size(), (FLOAT_LINE.0, 0.0));
+        let _ = ilha.update(Message::Settings(Action::Floating(false)));
+        assert_eq!(ilha.target_size(), HIDDEN);
+    }
+
+    /// O mouse chegando com o painel ainda fechando levanta a ilha sem salto, e
+    /// a bolinha cresce no lugar, sem o centro nem o conteúdo andarem.
+    #[test]
+    fn a_floating_island_never_jumps() {
+        use crate::media::tests::{player, update};
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Settings(Action::Floating(true)));
+        let mut now = Instant::now();
+        let mut step = |ilha: &mut Ilha| {
+            now += Duration::from_millis(7);
+            let before = ilha.shape().lift;
+            ilha.step(now);
+            assert!((ilha.shape().lift - before).abs() < 0.2);
+        };
+        ilha.set_open(true).unwrap();
+        (0..300).for_each(|_| step(&mut ilha));
+        ilha.set_open(false).unwrap();
+        while ilha.anim.size().1 > 50.0 {
+            step(&mut ilha);
+        }
+        let _ = ilha.update(Message::Hover(true));
+        (0..300).for_each(|_| step(&mut ilha));
+        assert_eq!(ilha.shape().lift, 2.0);
+        let _ = ilha.update(Message::Hover(false));
+        (0..300).for_each(|_| step(&mut ilha));
+        assert_eq!(ilha.shape().lift, 0.0);
+
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.timer = Some(Timer::start(
+            Kind::Plain,
+            Duration::from_secs(900),
+            SystemTime::now(),
+        ));
+        (0..600).for_each(|_| step(&mut ilha));
+        let (x0, side) = ilha.bubble_rect().unwrap();
+        let center = x0 + side / 2.0;
+        // No vão acima dela, junto da beira da tela, o mouse também é dela.
+        let _ = ilha.update(Message::Cursor(iced::Point::new(center, 0.0)));
+        assert!(ilha.on_bubble);
+        for _ in 0..60 {
+            step(&mut ilha);
+            let (x0, side) = ilha.bubble_rect().unwrap();
+            assert!((x0 + side / 2.0 - center).abs() < 0.001);
+        }
+        assert_eq!(ilha.bubble_rect().unwrap().1, pill_height() + BUBBLE_GROW);
+        let _ = ilha.update(Message::Cursor(iced::Point::new(SURFACE.width / 2.0, 0.0)));
+        assert!(!ilha.on_bubble);
+    }
+
+    /// Desenhada pelo renderer, a capa segue o lugar pedido: arredondando nele,
+    /// oscilava 1 px a cada quadro.
+    #[test]
+    fn the_flying_cover_lands_where_it_should_in_every_frame() {
+        use crate::media::tests::{player, update};
+        use iced::advanced::{layout, renderer, widget::Tree};
+        use renderer::Headless;
+        let mut canvas = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("tiny-skia");
+        let mut song = player("a", true);
+        song.art = Some(media::Art {
+            handle: iced::widget::image::Handle::from_rgba(
+                224,
+                224,
+                [255, 0, 0, 255].repeat(224 * 224),
+            ),
+            accent: Color::WHITE,
+            is_app_icon: false,
+        });
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![song])));
+        for step in 0..=30 {
+            let height = CLOSED.1 + (OPEN.1 - CLOSED.1) * step as f32 / 30.0;
+            ilha.anim = IslandAnim::new((PAGE_W, height));
+            ilha.art_morph = Some((544.0, 16.0, 18.0));
+            let (x0, y0, side) = ilha.art_morph_rect().unwrap();
+            let mut view = crate::view::morph_art(&ilha, (x0, y0), side);
+            let mut tree = Tree::new(&view);
+            let limits = layout::Limits::new(Size::ZERO, SURFACE);
+            let node = view.as_widget_mut().layout(&mut tree, &canvas, &limits);
+            let bounds = iced::Rectangle::with_size(SURFACE);
+            renderer::Renderer::reset(&mut canvas, bounds);
+            view.as_widget().draw(
+                &tree,
+                &mut canvas,
+                &cosmic::Theme::dark(),
+                &renderer::Style {
+                    icon_color: Color::WHITE,
+                    text_color: Color::WHITE,
+                    scale_factor: 1.0,
+                },
+                layout::Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &bounds,
+            );
+            let size = Size::new(SURFACE.width as u32, SURFACE.height as u32);
+            let shot = canvas.screenshot(size, 1.0, Color::BLACK);
+            let (mut sum, mut cx, mut cy) = (0.0f64, 0.0, 0.0);
+            for (i, [red, ..]) in shot.as_chunks::<4>().0.iter().enumerate() {
+                let red = f64::from(*red);
+                sum += red;
+                cx += red * (f64::from(i as u32 % size.width) + 0.5);
+                cy += red * (f64::from(i as u32 / size.width) + 0.5);
+            }
+            let off = (
+                cx / sum - f64::from(x0 + side / 2.0),
+                cy / sum - f64::from(y0 + side / 2.0),
+            );
+            assert!(off.0.abs() < 0.1 && off.1.abs() < 0.1, "{step}: {off:?}");
+        }
+    }
+
+    /// A página que sai, mais baixa, não espreme a que entra.
+    #[test]
+    fn the_incoming_page_has_its_full_height_from_the_first_frame() {
+        use iced::advanced::{layout, renderer::Headless, widget::Tree};
+        let renderer = futures::executor::block_on(<cosmic::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(14.0),
+            Some("tiny-skia"),
+        ))
+        .expect("tiny-skia");
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Timer));
+        let start = Instant::now();
+        (0..200).for_each(|i| ilha.step(start + Duration::from_millis(i * 16)));
+        let _ = ilha.update(Message::Page(Page::Agents));
+        assert_eq!(ilha.leaving, Some(Page::Timer));
+        // Já quase do tamanho novo, com a antiga ainda sumindo.
+        ilha.anim.h = crate::anim::Spring::new(ilha.page_size(Page::Agents).1);
+        let mut view = ilha.view(ilha.id);
+        let mut tree = Tree::new(&view);
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, SURFACE),
+        );
+        fn heights(node: &layout::Node, width: f32, found: &mut Vec<f32>) {
+            if node.size().width == width {
+                found.push(node.size().height);
+            }
+            node.children()
+                .iter()
+                .for_each(|child| heights(child, width, found));
+        }
+        let mut found = Vec::new();
+        heights(&node, PAGE_W, &mut found);
+        for page in [Page::Timer, Page::Agents] {
+            assert!(
+                found.contains(&ilha.page_size(page).1),
+                "{page:?}: {found:?}"
+            );
+        }
+    }
+
+    /// Seis semanas é a página mais alta: descida, ainda cabe na janela.
+    #[test]
+    fn the_tallest_page_fits_the_window_when_floating() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.calendar =
+            crate::calendar_panel::State::new(NaiveDate::from_ymd_opt(2026, 8, 1).unwrap());
+        for page in [Page::Calendar, Page::Agents, Page::Todo, Page::Mixer] {
+            let height = ilha.page_size(page).1;
+            assert!(
+                height + crate::shape::FLOAT_TOP_MAX + 4.0 <= SURFACE.height,
+                "{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn turning_agents_off_clears_them_and_ignores_late_updates() {
+        use crate::settings::Action;
+        let (mut ilha, _) = Ilha::new();
+        ilha.agents.set_claude(Default::default());
+        ilha.page = Page::Agents;
+        assert!(ilha.agents.available());
+        let _ = ilha.update(Message::Settings(Action::Agents(false)));
+        assert!(!ilha.agents.available());
+        assert_eq!(ilha.page, Page::Home);
+        let _ = ilha.update(Message::Claude(Default::default()));
+        assert!(!ilha.agents.available());
+    }
+
+    #[test]
+    fn escape_closes_the_event_form_before_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Calendar));
+        let _ = ilha.update(Message::CalendarCompose(true));
+        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
+        let _ = ilha.update(Message::Escape);
+        assert!(ilha.open && !ilha.calendar.composing);
+        assert!(
+            ilha.calendar.draft_title.is_empty(),
+            "cancelar descarta o rascunho"
+        );
+        let _ = ilha.update(Message::Escape);
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn page_switch_crossfades_from_the_old_page_only_while_open() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Page(Page::Timer));
+        assert_eq!(ilha.leaving, Some(Page::Home));
+        assert_eq!(ilha.anim.fade_out(), 1.0);
+        ilha.set_open(false).unwrap();
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.leaving, None, "abrir não esmaece página antiga");
+        let _ = ilha.update(Message::Close);
+        let _ = ilha.update(Message::TrayEnter);
+        assert_eq!(ilha.page, Page::Tray);
+        assert_eq!(ilha.leaving, None, "bandeja aberta pelo arrasto");
+    }
+
+    #[test]
+    fn the_second_activity_goes_to_the_bubble() {
+        use Bubble::{Agents, Media};
+        // (timer, agents, mídia) -> bolinha
+        for (timer, agents, media, bubble) in [
+            (false, false, false, None),
+            (true, false, false, None),
+            (false, true, false, None),
+            (false, false, true, None),
+            (true, true, false, Some(Agents)),
+            (true, false, true, Some(Media)),
+            (false, true, true, Some(Media)),
+            (true, true, true, Some(Agents)),
+        ] {
+            assert_eq!(
+                bubble_for(timer, agents, media),
+                bubble,
+                "{timer} {agents} {media}"
+            );
+        }
+    }
+
+    #[test]
+    fn bubble_travels_into_the_pill_when_its_content_takes_the_pill() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        // Ilha parada no tamanho fechado, como na tela.
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // O timer acabou: a música, que estava na bolinha, volta para a pílula.
+        ilha.pill_shown = Some(Slot::Timer);
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let start = Instant::now();
+        ilha.step(start);
+        assert_eq!(
+            ilha.pill_alpha(),
+            0.0,
+            "a música só entra quando a bolinha encosta"
+        );
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let (width, _) = ilha.anim.size();
+        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
+        let mut last = home;
+        for frame in 1..40 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert!(ilha.bubble_travel || ilha.bubble_kind.is_none());
+            match ilha.bubble_rect() {
+                Some((x0, side)) => {
+                    let center = x0 + side / 2.0;
+                    // Toma impulso (recua um pouco) e então vai para a pílula.
+                    assert!(
+                        center <= home + 0.08 * (home - spot),
+                        "recua pouco: {center} (de {home})"
+                    );
+                    last = center;
+                }
+                None => break,
+            }
+        }
+        let (width, _) = ilha.anim.size();
+        let spot = SURFACE.width / 2.0 - width / 2.0 + 26.0;
+        assert!(
+            last > spot - 1.0 && last < SURFACE.width / 2.0 + width / 2.0 - pill_height() / 2.0,
+            "some dentro da pílula: {last} (canto {spot})"
+        );
+        for frame in 40..80 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        assert_eq!(ilha.bubble_kind, None);
+        assert!(!ilha.bubble_travel);
+        assert_eq!(ilha.pill_alpha(), 1.0, "a capa entra na pílula");
+    }
+
+    #[test]
+    fn a_leaving_bubble_melts_into_the_pill_edge_and_the_pill_swells() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // Sem segunda atividade, a bolinha sobra e sai sem trocar de lugar.
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let start = Instant::now();
+        ilha.step(start);
+        assert!(ilha.bubble_travel && ilha.travel_edge, "volta pela borda");
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let mut swelled = false;
+        for frame in 1..120 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            swelled |= ilha.swell() > 0.5;
+            if let Some((x0, side)) = ilha.bubble_rect() {
+                assert!(x0 + side / 2.0 <= home + 3.0, "não se afasta");
+            }
+        }
+        assert_eq!(ilha.bubble_kind, None);
+        assert!(swelled, "a pílula reage");
+        assert_eq!(ilha.swell(), 0.0, "e assenta");
+    }
+
+    #[test]
+    fn turning_back_mid_way_or_a_pill_change_does_not_make_the_bubble_jump() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.pill_shown = ilha.pill_slot();
+        // Saindo pela borda, até a metade; agora ela não é mais pedida e volta.
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN / 2.0);
+        ilha.bubble_travel = true;
+        ilha.travel_edge = true;
+        let center = |ilha: &Ilha| {
+            ilha.bubble_rect()
+                .map(|(x0, side)| x0 + side / 2.0)
+                .unwrap()
+        };
+        let before = center(&ilha);
+        let start = Instant::now();
+        // Quadro sem tempo: só a virada, que não pode mover a bolinha (antes, ~14 px).
+        ilha.last_frame = Some(start);
+        ilha.step(start);
+        assert!((center(&ilha) - before).abs() <= 1.0, "virou sem saltar");
+        // O conteúdo da pílula muda sem troca de lugar: a viagem continua.
+        ilha.bubble_kind = Some(Bubble::Agents);
+        ilha.pill_shown = Some(Slot::Timer);
+        ilha.step(start + Duration::from_millis(16));
+        assert!(ilha.bubble_travel && ilha.travel_edge, "segue pela borda");
+    }
+
+    #[test]
+    fn reduced_motion_grows_the_bubble_in_place() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        crate::native::TEST_ANIMATIONS.set(false);
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let home = ilha
+            .bubble_rect()
+            .map(|(x0, side)| x0 + side / 2.0)
+            .unwrap();
+        let start = Instant::now();
+        for frame in 0..120 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert!(!ilha.bubble_travel && ilha.bubble_neck(0.0).is_none());
+            assert_eq!(ilha.swell(), 0.0, "sem pulso");
+            if let Some((x0, side)) = ilha.bubble_rect() {
+                assert!((x0 + side / 2.0 - home).abs() <= 1.0, "no lugar");
+            }
+        }
+        assert_eq!(ilha.bubble_kind, None);
+    }
+
+    #[test]
+    fn the_flying_art_goes_from_the_bubble_to_the_music_cover() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.anim = crate::anim::IslandAnim::new(CLOSED);
+        ilha.art_morph = Some((900.0, 16.0, 16.0));
+        assert_eq!(ilha.art_morph_rect(), Some((892.0, 8.0, 16.0)));
+        ilha.anim = crate::anim::IslandAnim::new(OPEN);
+        let (x0, y0, side) = ilha.art_morph_rect().unwrap();
+        assert_eq!(side, crate::view::MEDIA_ART);
+        // Canto da capa da página: dentro do cartão, na página centrada.
+        let inset = f32::from(crate::ds::PAD);
+        assert_eq!(x0, (SURFACE.width - PAGE_W) / 2.0 + 16.0 + inset);
+        assert_eq!(y0, TABS + PAGE_TOP + inset);
+        // Abrindo pela mola: só cresce e anda para o lugar, sem passar e voltar.
+        ilha.anim = crate::anim::IslandAnim::new(CLOSED);
+        ilha.anim.set_target(OPEN, Motion::SNAPPY);
+        let start = Instant::now();
+        let mut last = ilha.art_morph_rect().unwrap();
+        for frame in 1..120 {
+            ilha.anim.step(start + Duration::from_millis(frame * 16));
+            let now = ilha.art_morph_rect().unwrap();
+            assert!(
+                now.0 <= last.0 && now.1 >= last.1 && now.2 >= last.2,
+                "{last:?} -> {now:?}"
+            );
+            assert!(now.2 <= crate::view::MEDIA_ART);
+            last = now;
+        }
+    }
+
+    #[test]
+    fn closing_brings_the_bubble_back_without_shaking() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.open = true;
+        ilha.reveal = 1.0;
+        ilha.anim = crate::anim::IslandAnim::new(OPEN);
+        ilha.bubble_kind = Some(Bubble::Media);
+        let _ = ilha.set_open(false);
+        // Um aviso segura a bolinha (a música sozinha iria para a pílula).
+        ilha.notice = Some(Notice::Timer("Fim"));
+        let start = Instant::now();
+        let mut xs = Vec::new();
+        for frame in 0..90 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+            assert_eq!(ilha.swell(), 0.0, "fechar não incha a pílula");
+            // O centro: a borda esquerda recua enquanto a bolinha cresce.
+            xs.extend(ilha.bubble_rect().map(|(x0, side)| x0 + side / 2.0));
+        }
+        // Sai da pílula para a direita e assenta com no máximo uma volta da
+        // mola (antes ia e vinha, tremendo).
+        let turns = xs
+            .windows(3)
+            .filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0)
+            .count();
+        assert!(turns <= 1, "{xs:?}");
+        assert!(xs.last() > xs.first(), "sai para a direita: {xs:?}");
+    }
+
+    #[test]
+    fn opening_mid_swap_keeps_the_bubble_where_it_is() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN / 2.0);
+        ilha.bubble_travel = true;
+        ilha.travel_edge = false;
+        let before = ilha.bubble_rect();
+        ilha.set_open(true).unwrap();
+        assert!(!ilha.travel_edge, "segue pelo canto");
+        assert_eq!(ilha.bubble_rect(), before, "sem salto");
+    }
+
+    #[test]
+    fn a_swap_never_replaces_a_travel_in_progress() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        // A capa nascendo pela borda quando a pílula passa a mostrar a mídia.
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN * 0.4);
+        ilha.bubble_travel = true;
+        ilha.travel_edge = true;
+        ilha.pill_shown = None;
+        let before = ilha.bubble_rect().unwrap().0;
+        ilha.step(Instant::now());
+        assert!(ilha.travel_edge, "continua pela borda");
+        let after = ilha.bubble_rect().map_or(before, |(x0, _)| x0);
+        assert!((after - before).abs() <= 4.0, "{before} -> {after}");
+    }
+
+    #[test]
+    fn the_tucked_line_shows_what_the_pill_would() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        assert_eq!(
+            ilha.tucked_marks(),
+            [None, None],
+            "fora da linha, sem traço"
+        );
+        let _ = ilha.update(Message::Blocked(true));
+        let [first, second] = ilha.tucked_marks();
+        let (mark, alpha) = first.expect("música tocando");
+        assert_eq!((mark.fraction, alpha, second), (None, 1.0, None));
+        ilha.timer = Some(crate::timer::Timer::start(
+            crate::timer::Kind::Plain,
+            Duration::from_secs(60),
+            SystemTime::now(),
+        ));
+        let [first, second] = ilha.tucked_marks();
+        let (mark, _) = first.expect("timer na frente");
+        assert!(mark.fraction.is_some_and(|f| f > 0.9 && f <= 1.0));
+        let (mark, _) = second.expect("a música vai para o traço menor");
+        assert_eq!(mark.fraction, None);
+    }
+
+    #[test]
+    fn a_maximized_app_tucks_the_island_until_the_mouse_or_a_notice() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), TUCKED);
+        assert_eq!(ilha.bubble_wanted(), None, "a bolinha entra junto");
+        let _ = ilha.update(Message::Hover(true));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "volta sem inchar");
+        // Saindo, espera um instante: voltando logo (o vão até a bolinha),
+        // nem começa a recolher.
+        let _ = ilha.update(Message::Hover(false));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "ainda não recolhe");
+        let _ = ilha.update(Message::Hover(true));
+        let _ = ilha.update(Message::Leave);
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "voltou a tempo");
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Leave);
+        assert_eq!(ilha.target_size(), TUCKED);
+        ilha.notice = Some(Notice::Timer("Fim"));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "o aviso aparece");
+        ilha.notice = None;
+        let _ = ilha.update(Message::Blocked(false));
+        assert_eq!(ilha.target_size(), ilha.closed_size());
+    }
+
+    #[test]
+    fn tucking_merges_the_bubble_first_and_rising_waits_for_the_pill() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.anim = crate::anim::IslandAnim::new(ilha.closed_size());
+        ilha.pill_shown = ilha.pill_slot();
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        let _ = ilha.update(Message::Blocked(true));
+        assert_eq!(ilha.target_size(), ilha.closed_size(), "a pílula espera");
+        let start = Instant::now();
+        let mut frame = 0;
+        while ilha.bubble_kind.is_some() {
+            frame += 1;
+            assert!(frame < 120, "a bolinha se funde");
+            assert!(ilha.anim.size().1 >= CLOSED.1, "sem subir antes");
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        for frame in frame + 1..frame + 120 {
+            ilha.step(start + Duration::from_millis(frame * 16));
+        }
+        assert_eq!(ilha.anim.size(), TUCKED, "depois sobe até a ponta");
+        // Voltando, a bolinha só nasce com a pílula já embaixo.
+        let _ = ilha.update(Message::Hover(true));
+        assert!(ilha.rising());
+        assert_eq!(ilha.bubble_wanted(), None);
+        // Idem quando o app deixa de atrapalhar (Alt+Tab, desmaximizar).
+        let _ = ilha.update(Message::Hover(false));
+        let _ = ilha.update(Message::Blocked(false));
+        assert!(ilha.rising());
+        assert_eq!(ilha.bubble_wanted(), None);
+    }
+
+    #[test]
+    fn leaving_a_trend_bar_late_keeps_the_next_one() {
+        let (mut ilha, _) = Ilha::new();
+        let (monday, tuesday) = (
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 7).unwrap(),
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap(),
+        );
+        let _ = ilha.update(Message::TrendHover(monday, true));
+        let _ = ilha.update(Message::TrendHover(tuesday, true));
+        let _ = ilha.update(Message::TrendHover(monday, false));
+        assert_eq!(ilha.agents.trend_hover, Some(tuesday));
+        let _ = ilha.update(Message::TrendHover(tuesday, false));
+        assert_eq!(ilha.agents.trend_hover, None);
+    }
+
+    #[test]
+    fn the_bubble_does_not_open_the_island_while_hiding_for_fullscreen() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.fullscreen = true;
+        let _ = ilha.update(Message::OpenAt(Page::Media));
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn a_notice_keeps_the_bubble_until_it_passes() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.bubble = crate::anim::Spring::new(BUBBLE_SPAN);
+        ilha.notice = Some(Notice::Timer("Fim"));
+        assert_eq!(ilha.bubble_wanted(), Some(Bubble::Media), "fica no aviso");
+        ilha.bubble_kind = Some(Bubble::Agents);
+        assert_eq!(ilha.bubble_wanted(), None, "sem agents, não volta");
+        ilha.bubble_kind = Some(Bubble::Media);
+        ilha.notice = None;
+        assert_eq!(ilha.bubble_wanted(), None, "depois, vai para a pílula");
+    }
+
+    #[test]
+    fn opening_with_media_in_the_pill_shows_the_music_page() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![player("a", true)])));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Media);
+    }
+
+    #[test]
+    fn manual_player_choice_applies_only_while_open() {
+        use crate::media::tests::{player, update};
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Media(update(vec![
+            player("a", true),
+            player("b", false),
+        ])));
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::NextPlayer);
+        assert_eq!(ilha.player().unwrap().id, "b");
+        ilha.set_open(false).unwrap();
+        assert_eq!(ilha.player().unwrap().id, "a");
+        assert!(
+            ilha.compact_media()
+                .is_some_and(|p| p.id == "a" && p.playing)
+        );
+        // Pausado, a escolha não volta ao reabrir.
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.player().unwrap().id, "a");
+    }
+
+    #[test]
+    fn released_seek_shows_the_new_position_until_the_player_confirms() {
+        use crate::media::tests::{at, player, update};
+        let (mut ilha, _) = Ilha::new();
+        let paused = player("a", false);
+        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Seek(0.5));
+        let _ = ilha.update(Message::SeekReleased);
+        let shown = |ilha: &Ilha| ilha.seek_position(ilha.player().unwrap());
+        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
+        // Leitura antiga (20 s) não desfaz o seek.
+        let _ = ilha.update(Message::Media(update(vec![paused.clone()])));
+        assert_eq!(shown(&ilha), Some(Duration::from_secs(60)));
+        let _ = ilha.update(Message::Media(update(vec![at(
+            paused,
+            Duration::from_secs(60),
+        )])));
+        assert_eq!(shown(&ilha), None);
+        // Sem confirmação, o tique encerra a espera depois de SEEK_CONFIRM.
+        let _ = ilha.update(Message::Seek(0.9));
+        let _ = ilha.update(Message::SeekReleased);
+        assert!(ilha.seek_sent.is_some());
+        if let Some((.., at)) = &mut ilha.seek_sent {
+            *at -= SEEK_CONFIRM;
+        }
+        let _ = ilha.update(Message::MediaTick);
+        assert!(ilha.seek_sent.is_none());
+    }
+
+    #[test]
+    fn opening_and_closing_settle_without_continuous_animation() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        for (open, size) in [(true, OPEN), (false, CLOSED)] {
+            ilha.set_open(open).unwrap();
+            for frame in 0..180 {
+                ilha.step(start + Duration::from_millis(frame * 16));
+            }
+            assert_eq!(ilha.anim.size(), size);
+            assert!(!ilha.running());
+            ilha.set_open(open).unwrap();
+            assert!(!ilha.running());
+        }
+    }
+
+    #[test]
+    fn fullscreen_closes_hides_and_restores() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        let settle = |ilha: &mut Ilha, from: u64| {
+            for frame in from..from + 300 {
+                ilha.step(start + Duration::from_millis(frame * 16));
+            }
+        };
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Hover(true));
+        let _ = ilha.update(Message::Fullscreen(true));
+        assert!(!ilha.open);
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Hover(true));
+        assert!(!ilha.open);
+        settle(&mut ilha, 0);
+        assert_eq!(ilha.anim.size(), HIDDEN);
+        let _ = ilha.update(Message::Fullscreen(false));
+        assert!(ilha.fullscreen, "a volta espera o Restore");
+        // Voltar à tela cheia antes do atraso cancela a volta.
+        let _ = ilha.update(Message::Fullscreen(true));
+        let _ = ilha.update(Message::Restore);
+        assert!(ilha.fullscreen);
+        let _ = ilha.update(Message::Fullscreen(false));
+        let _ = ilha.update(Message::Restore);
+        settle(&mut ilha, 300);
+        assert_eq!(ilha.anim.size(), CLOSED);
+    }
+
+    #[test]
+    fn tray_icon_opens_and_closes_the_island() {
+        let (mut ilha, _) = Ilha::new();
+        // Fechada com o foco (outro app fechou): o clique no ícone abre.
+        let _ = ilha.update(Message::Unfocused);
+        let _ = ilha.update(Message::TrayIcon);
+        assert!(ilha.open);
+        // Aberta: clicar na barra tira o foco e fecha; o clique não reabre.
+        let _ = ilha.update(Message::Unfocused);
+        let _ = ilha.update(Message::TrayIcon);
+        assert!(!ilha.open);
+        // Alt+F4 fecha o painel sem encerrar.
+        let _ = ilha.update(Message::Toggle);
+        let _ = ilha.update(Message::Quit);
+        assert!(!ilha.open);
+    }
+
+    #[test]
+    fn quick_toggles_never_jump_content_opacity() {
+        let (mut ilha, _) = Ilha::new();
+        let start = Instant::now();
+        let mut frame = 0;
+        let mut last = ilha.reveal_alpha();
+        for toggles in 0..12 {
+            ilha.set_open(toggles % 2 == 0).unwrap();
+            for _ in 0..(3 + toggles * 2) {
+                frame += 1;
+                ilha.step(start + Duration::from_millis(frame * 16));
+                let alpha = ilha.reveal_alpha();
+                // Passo máximo de um quadro de 16 ms no fade de saída (+ folga do easing).
+                assert!((alpha - last).abs() < 0.15, "{last} -> {alpha}");
+                last = alpha;
+                // A pílula e as abas nunca aparecem juntas.
+                assert!(alpha < 0.36 || ilha.pill_reveal() == 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn finished_timer_notifies_without_opening_and_pomodoro_chains_break() {
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert!(ilha.timer.is_none());
+        assert_eq!(ilha.notice, Some(Notice::Timer("Tempo esgotado")));
+        assert!(!ilha.open);
+        assert_eq!(ilha.target_size().0, 320.0, "o aviso usa a ilha larga");
+        let _ = ilha.update(Message::NoticeExpired);
+        assert_eq!(ilha.notice, None);
+
+        let _ = ilha.update(Message::Start(Kind::Focus, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert_eq!(ilha.timer.map(|timer| timer.kind), Some(Kind::Break));
+        assert_eq!(ilha.notice, Some(Notice::Timer("Hora da pausa")));
+
+        // Aberta, a página já mostra: sem aviso.
+        ilha.set_open(true).unwrap();
+        let _ = ilha.update(Message::Start(Kind::Plain, Duration::ZERO));
+        let _ = ilha.update(Message::Tick);
+        assert_eq!(ilha.notice, None);
+    }
+
+    #[test]
+    fn calendar_resizes_and_navigation_preserves_the_agenda_and_draft() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.set_open(true).unwrap();
+        let start = Instant::now();
+        for (index, page, size) in [
+            (0, Page::Calendar, ilha.page_size(Page::Calendar)),
+            (1, Page::Home, OPEN),
+            (2, Page::Calendar, ilha.page_size(Page::Calendar)),
+        ] {
+            let _ = ilha.update(Message::Page(page));
+            for frame in 0..180 {
+                ilha.step(start + Duration::from_millis((index * 180 + frame) * 16));
+            }
+            assert_eq!(ilha.anim.size(), size);
+            assert!(!ilha.running());
+        }
+        let day = Local::now().date_naive();
+        ilha.calendar.agenda.add(crate::agenda::Entry {
+            date: day,
+            time: None,
+            title: "Compromisso existente".into(),
+            lead: None,
+        });
+        let _ = ilha.update(Message::CalendarTitle("Rascunho".into()));
+        let _ = ilha.update(Message::CalendarMonth(1));
+        let _ = ilha.update(Message::CalendarToday);
+        assert_eq!(ilha.calendar.picked, day);
+        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+        let _ = ilha.update(Message::Page(Page::Home));
+        let _ = ilha.update(Message::Page(Page::Calendar));
+        assert_eq!(ilha.calendar.draft_title, "Rascunho");
+        assert_eq!(ilha.calendar.agenda.on(day).count(), 1);
+    }
+
+    #[test]
+    fn echo_of_our_own_drag_out_neither_reopens_nor_readds() {
+        let (mut ilha, _) = Ilha::new();
+        ilha.drag_out_end = Some(Instant::now());
+        let _ = ilha.update(Message::TrayEnter);
+        let _ = ilha.update(Message::TrayDrop(vec![PathBuf::from(r"C:\x.txt")]));
+        assert!(!ilha.open && !ilha.tray.hovered);
+        assert!(ilha.tray.files.items.is_empty());
+        ilha.drag_out_end = Some(Instant::now() - OWN_DRAG_ECHO);
+        let _ = ilha.update(Message::TrayEnter);
+        assert!(
+            ilha.open,
+            "depois do eco, arrastar para a ilha volta a abrir"
+        );
+    }
+
+    #[test]
+    fn file_hover_opens_the_tray_without_focus_and_cancelled_drag_closes_it() {
+        let (mut ilha, _) = Ilha::new();
+        let _ = ilha.update(Message::TrayEnter);
+        assert!(ilha.open && ilha.tray.auto_opened && ilha.tray.hovered);
+        assert_eq!(ilha.page, Page::Tray);
+        let _ = ilha.update(Message::Close);
+        assert!(ilha.open, "o arrasto ainda está sobre a ilha");
+        let _ = ilha.update(Message::TrayLeave);
+        let _ = ilha.update(Message::TrayEnter);
+        let _ = ilha.update(Message::TrayLeaveExpired);
+        assert!(ilha.open, "reentrar cancela o fechamento atrasado");
+        let _ = ilha.update(Message::TrayLeave);
+        let _ = ilha.update(Message::TrayLeaveExpired);
+        assert!(!ilha.open);
+        ilha.tray
+            .files
+            .add([PathBuf::from(r"C:\arquivo de teste.txt")]);
+        assert_eq!(ilha.closed_size(), (320.0, 32.0));
+        ilha.set_open(true).unwrap();
+        assert_eq!(ilha.page, Page::Tray);
     }
 }
