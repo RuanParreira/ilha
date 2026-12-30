@@ -1382,6 +1382,13 @@ unsafe extern "system" fn tray_changed(
         return;
     }
     let class = class_name(hwnd);
+    // Janela aberta sem permissão para tomar a frente: o Windows avisa a troca
+    // de primeiro plano ao abrir, com ela ainda atrás, e não repete quando o
+    // clique a traz à frente. Só esta reordenação chega nessa hora.
+    if class == "#32769" {
+        watch_foreground_process();
+        check_fullscreen();
+    }
     // Só se a barra passou à frente: subir a ilha também gera este aviso.
     if (class == "#32769" || is_taskbar(&class))
         && taskbar_above(ISLAND.load(Ordering::Relaxed) as HWND)
