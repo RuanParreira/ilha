@@ -127,6 +127,18 @@ impl Capture {
         }
     }
 
+    /// Atende o Windows: sem isto, um aviso a todas as janelas espera por esta
+    /// thread, e quem o mandou trava junto.
+    pub fn answer(&self) {
+        // SAFETY: mensagens das janelas desta thread.
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
     /// O pedaço `part` do que está atrás da janela, que começa em `at` na tela.
     pub fn grab(&mut self, at: (i32, i32), part: Area) -> Option<Image> {
         *WANTED.lock().ok()? = (self.size, part);
@@ -134,10 +146,6 @@ impl Capture {
         // SAFETY: a Lupa vive enquanto a captura existir; o quadro chega antes
         // de `MagSetWindowSource` voltar.
         unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-                DispatchMessageW(&msg);
-            }
             // A cada quadro: registrada antes de a janela aparecer, a exclusão é
             // ignorada sem erro e o vidro captura a si mesmo.
             if MagSetWindowFilterList(

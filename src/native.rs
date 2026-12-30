@@ -41,14 +41,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     GetWindowThreadProcessId, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow,
     IsWindowVisible, LoadImageW, MB_ICONERROR, MB_OK, MF_STRING, MONITORINFOF_PRIMARY, MessageBoxW,
-    OBJID_WINDOW, PostMessageW, RegisterWindowMessageW, SM_CXICON, SM_CXSMICON, SM_CYICON,
-    SM_CYSMICON, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SendMessageW, SetClassLongPtrW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_SETICON, WM_SETTINGCHANGE,
-    WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW, RegisterWindowMessageW, SM_CXICON,
+    SM_CXSMICON, SM_CYICON, SM_CYSMICON, SPI_SETWORKAREA, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetClassLongPtrW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CLOSE,
+    WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_NCACTIVATE, WM_NCPAINT, WM_NULL, WM_POWERBROADCAST,
+    WM_SETICON, WM_SETTINGCHANGE, WM_WTSSESSION_CHANGE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use crate::app::SURFACE;
@@ -1796,11 +1796,20 @@ unsafe extern "system" fn no_frame(
             WM_WTSSESSION_CHANGE
                 if matches!(wparam as u32, WTS_SESSION_LOCK | WTS_SESSION_UNLOCK) =>
             {
-                LOCKED.store(wparam as u32 == WTS_SESSION_LOCK, Ordering::Relaxed);
+                let locked = wparam as u32 == WTS_SESSION_LOCK;
+                LOCKED.store(locked, Ordering::Relaxed);
                 check_fullscreen();
+                if !locked {
+                    crate::glass::retry();
+                }
                 0
             }
+            WM_POWERBROADCAST if wparam as u32 == PBT_APMRESUMEAUTOMATIC => {
+                crate::glass::retry();
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
             WM_DISPLAYCHANGE => {
+                crate::glass::retry();
                 displays_changed();
                 DefSubclassProc(hwnd, msg, wparam, lparam)
             }

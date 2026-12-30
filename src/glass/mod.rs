@@ -44,8 +44,9 @@ const STILL: u32 = 20;
 /// Até quando, depois do último movimento, a ilha conta como animando.
 const MOVING: Duration = Duration::from_millis(60);
 /// Capturas falhas seguidas até a ilha voltar ao preto; daí em diante, uma
-/// tentativa a cada `RETRY`.
+/// tentativa a cada `PACE_MISSED`.
 const MISSES: u32 = 60;
+const PACE_MISSED: Duration = Duration::from_millis(100);
 /// Vezes que a placa é refeita depois de falhar (driver atualizado, computador
 /// voltando da suspensão) antes de desistir.
 const TRIES: u32 = 5;
@@ -103,6 +104,16 @@ pub fn set(on: bool) {
     let mut state = glass.lock();
     if state.on != on {
         state.on = on;
+        glass.restart(&mut state);
+    }
+}
+
+/// Sessão desbloqueada, computador de volta da suspensão ou tela trocada: a placa
+/// que faltou pode ter voltado.
+pub fn retry() {
+    let Some(glass) = GLASS.get() else { return };
+    let mut state = glass.lock();
+    if state.failed {
         glass.restart(&mut state);
     }
 }
@@ -325,8 +336,9 @@ impl Glass {
             }
             let moving = state.moved.is_some_and(|at| at.elapsed() < MOVING);
             let Some(look) = state.look else {
-                // Escondida: nada a capturar, mas a Lupa ainda recebe mensagens.
-                drop(self.changed.wait_timeout(state, Duration::from_millis(250)));
+                // Escondida: nada a capturar, só mensagens a atender.
+                drop(self.changed.wait_timeout(state, PACE_STILL));
+                capture.answer();
                 continue;
             };
             let at = state.at;
@@ -337,6 +349,7 @@ impl Glass {
             } else {
                 area(&look, size)
             };
+            capture.answer();
             let image = capture.grab(at, part);
             let mut state = self.lock();
             if state.run != run {
@@ -364,7 +377,7 @@ impl Glass {
             }
             drop(state);
             let pace = match () {
-                () if misses >= MISSES => RETRY,
+                () if misses >= MISSES => PACE_MISSED,
                 () if moving && still <= STILL => Duration::ZERO,
                 () if moving || still <= STILL => PACE,
                 () => PACE_STILL,
