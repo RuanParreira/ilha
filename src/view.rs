@@ -25,17 +25,14 @@ fn tray_content(count: usize) -> f32 {
 fn tray_view(count: usize) -> f32 {
     tray_content(count.min(TRAY_SHOWN))
 }
-/// Capa da música na pílula fechada.
+/// Capa da música na pílula fechada. Na compacta, a de 20 encostava na curva
+/// da ponta.
 pub(crate) fn pill_art() -> f32 {
-    if thin_pill() { 16.0 } else { 20.0 }
+    if ds::thin_pill() { 16.0 } else { 20.0 }
 }
 /// Capa na bolinha: um pouco menor que a da pílula, que ali parecia cheia.
 pub(crate) fn bubble_art() -> f32 {
-    if thin_pill() { 16.0 } else { 18.0 }
-}
-/// Numa barra de tarefas fina, a capa normal encostava na curva da ponta.
-fn thin_pill() -> bool {
-    crate::native::pill_height() < 30.0
+    if ds::thin_pill() { 16.0 } else { 18.0 }
 }
 const ONE_LINE: Ellipsize = Ellipsize::End(EllipsizeHeightLimit::Lines(1));
 
@@ -1268,7 +1265,7 @@ pub fn compact_tray(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
         symbol(include_bytes!("../assets/icons/tray/text.svg"), 12, alpha),
     ])
     .spacing(4)
-    .width(320)
+    .width(ds::pill_width())
     .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
@@ -2142,7 +2139,7 @@ pub fn compact_player(ilha: &Ilha, alpha: f32) -> Element<'_, Message> {
         .height(wave::HEIGHT)
         .into(),
     ])
-    .width(320)
+    .width(ds::pill_width())
     .padding(ds::pill_padding(pill_art()))
     .align_y(Alignment::Center)
     .into()
@@ -2404,7 +2401,7 @@ pub fn countdown(ilha: &Ilha, alpha: f32) -> Element<'static, Message> {
             Color { a: alpha, ..color },
         ),
     ])
-    .width(320)
+    .width(ds::pill_width())
     .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
@@ -2422,7 +2419,7 @@ pub fn timer_notice(text: &str, alpha: f32) -> Element<'static, Message> {
         widget::Space::new().width(Length::Fill).into(),
         label(text, ds::TEXT_EMPHASIS, white(alpha)),
     ])
-    .width(320)
+    .width(ds::pill_width())
     .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()
@@ -2460,7 +2457,7 @@ pub fn agenda_notice(
         ),
     ])
     .spacing(10)
-    .width(320)
+    .width(ds::pill_width())
     .padding(ds::pill_padding(16.0))
     .align_y(Alignment::Center)
     .into()

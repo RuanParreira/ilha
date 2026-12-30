@@ -60,7 +60,8 @@ Texto e superfícies são branco com transparência:
   os quatro cantos do painel iguais. Fechada sem nada a mostrar, 150 × 32;
   recolhida, 72 × 10 e a 2 px do topo. O vão de cima é invisível, mas recebe o mouse.
   Com a barra de tarefas em cima, fica centrada nela e, na barra fina, mais
-  baixa (`native::rest_for`): 26 px numa barra de 32. Recolhida, também fica no
+  baixa (`native::rest_for`): 26 px numa barra de 32,
+  com 124 de largura vazia e 288 com conteúdo (`pill_width`). Recolhida, também fica no
   centro da barra, com 96 × 14 se ela tem a altura padrão.
 - Barra de tarefas em cima com os ícones no centro, ou com menos de 30 px: a
   ilha fica embaixo dela, como se a tela começasse ali (`Rest::below`).

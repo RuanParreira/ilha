@@ -50,6 +50,14 @@ pub(crate) fn pill_pet_inset() -> f32 {
         6.0
     }
 }
+/// Espaço entre as peças da pílula.
+const PILL_SPACING: f32 = 4.0;
+/// Largura máxima do nome do projeto na pílula e no aviso, onde ele não pode
+/// cortar o que aconteceu ("Claude terminou").
+const PROJECT_MAX: f32 = 120.0;
+const NOTICE_PROJECT_MAX: f32 = 90.0;
+/// O ponto e o tempo da sessão ("59m 59s") à direita do projeto, com os vãos.
+const ELAPSED_ROOM: f32 = 82.0;
 /// Pet da bolinha: só o corpo (colunas 0..12 do desenho; o balão de ação
 /// fica de fora). Escala inteira: fracionária borra ou deforma o pixel art.
 const BUBBLE_SCALE: f32 = MASCOT_SMALL;
@@ -967,6 +975,7 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
             })
             .collect()
     };
+    let pets = items.len() as f32 * (mascot::size(MASCOT_SMALL).0 + PILL_SPACING);
     items.push(widget::Space::new().width(Length::Fill).into());
     let turns: Vec<_> = stats
         .sessions
@@ -1014,7 +1023,15 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
                         ..Color::WHITE
                     })),
             )
-            .max_width(120)
+            // O tempo nunca perde o lugar dele para um nome comprido.
+            .max_width(
+                (crate::ds::pill_width()
+                    - pill_pet_inset()
+                    - crate::ds::PILL_RIGHT
+                    - pets
+                    - ELAPSED_ROOM)
+                    .min(PROJECT_MAX),
+            )
             .into(),
         );
         items.push(
@@ -1036,8 +1053,8 @@ pub fn compact(state: &State, alpha: f32) -> Element<'_, Message> {
         );
     }
     row::with_children(items)
-        .spacing(4)
-        .width(320)
+        .spacing(PILL_SPACING)
+        .width(crate::ds::pill_width())
         .padding(cosmic::iced::Padding {
             left: pill_pet_inset(),
             ..crate::ds::pill_padding(0.0)
@@ -1193,14 +1210,17 @@ pub fn notice_view<'a>(state: &State, notice: &'a Notice, alpha: f32) -> Element
             .class(cosmic::theme::Text::Color(white(alpha)))
             .width(Length::Fill)
             .into(),
-        text::caption(notice.project.as_str())
-            .size(crate::ds::TEXT_SMALL)
-            .ellipsize(ONE_LINE)
-            .class(cosmic::theme::Text::Color(Color { a: alpha, ..color }))
-            .into(),
+        container(
+            text::caption(notice.project.as_str())
+                .size(crate::ds::TEXT_SMALL)
+                .ellipsize(ONE_LINE)
+                .class(cosmic::theme::Text::Color(Color { a: alpha, ..color })),
+        )
+        .max_width(NOTICE_PROJECT_MAX)
+        .into(),
     ])
     .spacing(8)
-    .width(320)
+    .width(crate::ds::pill_width())
     .padding(cosmic::iced::Padding {
         left: pill_pet_inset().max(12.0),
         ..crate::ds::pill_padding(0.0)

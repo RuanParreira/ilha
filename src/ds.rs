@@ -127,6 +127,17 @@ pub const TEXT_TINY: u16 = 10;
 pub const PILL_HEIGHT: f32 = 32.0;
 pub const PILL_RIGHT: f32 = 16.0;
 
+/// Pílula mais baixa, numa barra de tarefas compacta.
+pub fn thin_pill() -> bool {
+    crate::native::pill_height() < 30.0
+}
+
+/// Largura da pílula com conteúdo. Na compacta encolhe menos que a altura: os
+/// textos e os mascotes continuam do mesmo tamanho.
+pub fn pill_width() -> f32 {
+    if thin_pill() { 288.0 } else { 320.0 }
+}
+
 /// Recuo à esquerda de um ícone de `lead` px na pílula: o mesmo de cima e de
 /// baixo, para a capa ou o aro ficarem concêntricos com a ponta da pílula. Na
 /// ponta redonda da flutuante isso parecia colado: lá é o mesmo da direita.

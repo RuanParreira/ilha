@@ -37,6 +37,8 @@ const FLOAT_LINE: (f32, f32) = (72.0, 10.0);
 /// A recolhida numa barra de tarefas de altura padrão: a outra sumia nela.
 const FLOAT_LINE_TALL: (f32, f32) = (96.0, 14.0);
 const FLOAT_EMPTY_W: f32 = 150.0;
+/// Na barra de tarefas compacta, na proporção da altura menor.
+const FLOAT_EMPTY_THIN_W: f32 = 124.0;
 /// A que distância da beira a flutuante sobe ao recolher, para cobrir menos das
 /// abas, e quanto precisa encolher para começar: mais que o balanço da mola.
 const FLOAT_TUCKED_TOP: f32 = 2.0;
@@ -476,6 +478,10 @@ mod tests {
         assert_eq!(settle(&mut ilha), (3.0, 29.0));
         let _ = ilha.update(Message::Blocked(true));
         assert_eq!(settle(&mut ilha), (11.0, 21.0));
+        assert_eq!(ilha.closed_size(), (124.0, 26.0));
+        ilha.notice = Some(Notice::Timer("Foco concluído"));
+        assert_eq!(ilha.closed_size(), (288.0, 26.0));
+        ilha.notice = None;
         // Na barra padrão, a recolhida é maior e continua no centro.
         crate::native::set_test_bar(48);
         let _ = ilha.update(Message::Blocked(true));
@@ -2949,9 +2955,14 @@ impl Ilha {
     /// Fechada, sem o hover.
     fn closed_size(&self) -> (f32, f32) {
         if !self.idle() {
-            (320.0, pill_height())
+            (crate::ds::pill_width(), pill_height())
         } else if self.settings.config.floating {
-            (FLOAT_EMPTY_W, pill_height())
+            let width = if crate::ds::thin_pill() {
+                FLOAT_EMPTY_THIN_W
+            } else {
+                FLOAT_EMPTY_W
+            };
+            (width, pill_height())
         } else {
             (CLOSED.0, pill_height())
         }
@@ -3086,10 +3097,12 @@ impl Ilha {
         } else if self.pill_shown == Some(Slot::Media) && self.anim.size().1 >= pill_height() - 4.0
         {
             // O que a pílula mostrava (não um aviso por cima da música).
-            // Capa na pílula: faixa de 320 px centrada, recuo concêntrico.
+            // Capa na pílula: faixa da largura dela, centrada.
             let art = crate::view::pill_art();
             Some((
-                SURFACE.width / 2.0 - 160.0 + crate::ds::pill_inset(art) + art / 2.0,
+                (SURFACE.width - crate::ds::pill_width()) / 2.0
+                    + crate::ds::pill_inset(art)
+                    + art / 2.0,
                 pill_height() / 2.0,
                 art,
             ))
